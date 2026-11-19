@@ -269,14 +269,76 @@ class PushDaemon:
     def _prune(self) -> None:
         """Keep the newest `keep_remote` step/rescue files. `_final`, `_failed_`
         and SIDE_FILES are never candidates. Pruned names stay in `pushed`:
-        they were mirrored, and re-uploading a still-local copy would loop."""
+        they were mirrored, and re-uploading a still-local copy would loop.
+
+        Deleting a file from the repo tree leaves its LFS object counted
+        against HF's private storage allowance (~1 TB) until permanently
+        deleted, so after pruning any tree files we purge unreferenced LFS
+        objects belonging to this sync prefix."""
         if self.keep_remote < 1:
             return
         remote = [f for f in (_list_remote(self.api, self.repo_id) or [])
                   if _is_sync_name(f, self.prefix) and not _is_protected(f)]
-        for old in sorted(remote, key=_step_of)[:-self.keep_remote]:
+        pruned = sorted(remote, key=_step_of)[:-self.keep_remote]
+        for old in pruned:
             self.api.delete_file(old, self.repo_id, repo_type="model")
             print(f"[hf-sync] pruned remote {old}", flush=True)
+        if pruned:
+            self._purge_unreferenced_lfs()
+
+    def _purge_unreferenced_lfs(self) -> None:
+        """Permanently delete unreferenced LFS objects for pruned checkpoints.
+
+        Fail-safe: if the repo listing has live sync checkpoints but reports
+        no LFS sha256 metadata, skip purging rather than risking live files.
+        Best-effort: API errors log a warning and never interrupt training."""
+        if not (
+            hasattr(self.api, "repo_info")
+            and hasattr(self.api, "list_lfs_files")
+            and hasattr(self.api, "permanently_delete_lfs_files")
+        ):
+            return
+        try:
+            info = self.api.repo_info(
+                self.repo_id, repo_type="model", files_metadata=True,
+            )
+            siblings = info.siblings or []
+            live_shas: set[str] = set()
+            has_live_sync = False
+            for s in siblings:
+                if _is_sync_name(getattr(s, "rfilename", ""), self.prefix):
+                    has_live_sync = True
+                lfs = getattr(s, "lfs", None)
+                if lfs:
+                    sha = (lfs.get("sha256") if isinstance(lfs, dict)
+                           else getattr(lfs, "sha256", None))
+                    if sha:
+                        live_shas.add(sha)
+            if has_live_sync and not live_shas:
+                print("[hf-sync] WARN skipping LFS purge: missing live sha256 metadata",
+                      flush=True)
+                return
+            lfs_files = list(self.api.list_lfs_files(
+                self.repo_id, repo_type="model",
+            ))
+            stale = [
+                f for f in lfs_files
+                if getattr(f, "file_oid", None) not in live_shas
+                and (not getattr(f, "filename", None)
+                     or _is_sync_name(f.filename, self.prefix))
+            ]
+            if stale:
+                self.api.permanently_delete_lfs_files(
+                    self.repo_id, stale, repo_type="model",
+                )
+                gb = sum(getattr(f, "size", 0) or 0 for f in stale) / 1e9
+                print(
+                    f"[hf-sync] purged {len(stale)} unreferenced LFS "
+                    f"object(s) ({gb:.1f} GB)",
+                    flush=True,
+                )
+        except Exception as e:  # noqa: BLE001 — never kill training on purge hiccup
+            print(f"[hf-sync] WARN LFS purge failed: {_err(e)}", flush=True)
 
     def run_forever(self, interval: int) -> None:
         while True:

@@ -44,9 +44,13 @@ import torch
 
 from osrt.config import OSRTConfig
 from osrt.train import run_training
-from osrt.train_config import MidtrainConfig, PretrainConfig
+from osrt.train_config import FullSFTConfig, MidtrainConfig, PretrainConfig
 
-CONFIGS = {"pretrain": PretrainConfig, "midtrain": MidtrainConfig}
+CONFIGS = {
+    "pretrain": PretrainConfig,
+    "midtrain": MidtrainConfig,
+    "full_sft": FullSFTConfig,
+}
 
 
 def cooldown_schedule(resume_step: int, cooldown_steps: int) -> tuple[int, float]:
@@ -131,8 +135,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--config",
         choices=sorted(CONFIGS),
         default="pretrain",
-        help="Training recipe: 'pretrain' (the trunk) or 'midtrain' "
-             "(MidtrainConfig; resume it from the midtrain HF mirror).",
+        help="Training recipe: 'pretrain' (the trunk), 'midtrain' "
+             "(MidtrainConfig; resume from the midtrain HF mirror), or "
+             "'full_sft' (FullSFTConfig; full-weight assistant-only SFT with "
+             "Muon + AdamW from --init-weights or --init-hf-repo/--init-hf-file).",
     )
     p.add_argument(
         "--tokenizer-path",
@@ -180,6 +186,24 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "SEPARATE mirror so the main run's 'latest' is untouched.",
     )
     p.add_argument(
+        "--init-weights",
+        default="",
+        help="Local checkpoint path for weight-only initialisation at step 0 "
+             "(fresh optimizer; ignored when --ckpt-dir already has a step "
+             "checkpoint to resume from). Used by --config full_sft.",
+    )
+    p.add_argument(
+        "--init-hf-repo",
+        default="",
+        help="HF repo id containing --init-hf-file for step-0 weight-only "
+             "initialisation when starting fresh.",
+    )
+    p.add_argument(
+        "--init-hf-file",
+        default="",
+        help="Filename inside --init-hf-repo to download as --init-weights.",
+    )
+    p.add_argument(
         "--wandb-run-name",
         default=None,
         help="Override the W&B run name. Defaults to the config's value.",
@@ -210,7 +234,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def _build_model_config(tokenizer_path: str, legacy_gates: bool = False) -> OSRTConfig:
+def _build_model_config(
+    tokenizer_path: str,
+    legacy_gates: bool = False,
+    *,
+    mtp_loss_weight: float | None = None,
+) -> OSRTConfig:
     """Load the tokenizer once to seed vocab/special-token IDs into the config.
 
     Two distinct vocab numbers, and conflating them is a real bug:
@@ -252,6 +281,9 @@ def _build_model_config(tokenizer_path: str, legacy_gates: bool = False) -> OSRT
             f"a checkpoint trained at one vocab cannot load at another.",
             flush=True,
         )
+    extra = {}
+    if mtp_loss_weight is not None:
+        extra["mtp_loss_weight"] = mtp_loss_weight
     return build_config(
         vocab_size=padded,
         real_vocab_size=real,
@@ -260,6 +292,7 @@ def _build_model_config(tokenizer_path: str, legacy_gates: bool = False) -> OSRT
         pad_token_id=tok.pad_token_id,
         fused_cross_entropy_chunks=8,
         router_bias_in_gates=legacy_gates,
+        **extra,
     )
 
 
@@ -291,9 +324,14 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(2)
     print(f"CUDA device: {torch.cuda.get_device_name(0)}", flush=True)
 
-    # The midtrain lineage keeps the trunk's routing function (app.py midtrain:
-    # router_bias_in_gates=True); the resume check refuses anything else.
-    model_config = _build_model_config(args.tokenizer_path, args.config == "midtrain")
+    # The midtrain and full-SFT lineages keep the trunk's routing function
+    # (app.py midtrain: router_bias_in_gates=True); the resume check refuses
+    # anything else. Full-weight SFT zeros MTP loss to optimise pure assistant CE.
+    model_config = _build_model_config(
+        args.tokenizer_path,
+        legacy_gates=args.config in ("midtrain", "full_sft"),
+        mtp_loss_weight=0.0 if args.config == "full_sft" else None,
+    )
 
     train_cfg = CONFIGS[args.config]()
     if args.total_steps is not None:
@@ -325,6 +363,17 @@ def main(argv: list[str] | None = None) -> None:
         # Also pulls wandb_run_id.txt, so the id below is the previous
         # session's, not a fresh one on a wiped Colab disk.
         sync.pull_latest(args.hf_repo, args.ckpt_dir, "osrt")
+    if latest_local_step(args.ckpt_dir) is None:
+        init_weights = args.init_weights
+        if not init_weights and args.init_hf_repo and args.init_hf_file:
+            from huggingface_hub import hf_hub_download
+            init_weights = hf_hub_download(
+                args.init_hf_repo, args.init_hf_file,
+                local_dir=os.path.join(args.ckpt_dir, "_init"),
+            )
+        if init_weights:
+            train_cfg.init_weights_path = init_weights
+            print(f"Init weights (step 0): {init_weights}", flush=True)
     if args.cooldown_steps is not None:
         resume_step = latest_local_step(args.ckpt_dir)
         if resume_step is None:

@@ -935,3 +935,71 @@ class MidtrainConfig(PretrainConfig):
             ],
         },
     }
+
+
+class FullSFTConfig(PretrainConfig):
+    """Full-weight SFT on top of a cooled midtrain checkpoint (Muon + AdamW).
+
+    Uses `osrt.sft_data.SFTStream` (assistant-only -100 labels, packed 4096-tok
+    windows, Python tab->space normalisation) through `run_training`, so the
+    full model — routed experts, shared expert, attention, embeddings — updates
+    with Muon + AdamW from `init_weights_path` (fresh optimizer, cosine decay).
+    Runs before the frozen-base HRA adapter probe on the resulting checkpoint.
+    """
+
+    assistant_only_loss: bool = True
+    _total_steps: int = 2_000          # ≈ 0.54B tokens (~0.38B assistant)
+    warmup_steps: int = 100
+    lr_schedule: str = "cosine"
+    peak_lr: float = 2e-5
+    min_lr: float = 2e-6
+    muon_lr: float = 6e-4
+    muon_min_lr: float = 6e-5
+    router_gumbel_tau_init: float = 0.0
+    router_gumbel_tau_final: float = 0.0
+    router_gumbel_anneal_steps: int = 1
+    eval_at_start: bool = True
+    eval_interval: int = 250
+    ckpt_interval: int = 250
+    log_interval: int = 25
+    eval_seq_len: int = 4096
+    eval_batch_size: int = 6
+    sft_eval_steps: int = 16
+    holdout_rows: int = 500
+    per_token_entropy_drop_frac: float = 0.05
+    early_stop_check_step: int = 5_000
+    wandb_run_name: str = "osrt-v7-full-sft"
+
+    _phase_spec: dict = {  # noqa: RUF012
+        "sft": {
+            "frac": 1.0,
+            "seq_len": 4096,
+            # 6 x 4096 x 11 = 270,336 tok/step (--micro-batch-scale 0.5 -> 3x4096x22)
+            "batch_size": 6,
+            "grad_accum_steps": 11,
+            "datasets": [
+                dict(name="dolci-instruct", hf_id="allenai/Dolci-Instruct-SFT",
+                     format="sft", weight=0.33, max_tokens=4096, skip=500),
+                dict(name="smoltalk2-magpie", hf_id="HuggingFaceTB/smoltalk2",
+                     hf_config="SFT",
+                     split="smoltalk_smollm3_smol_magpie_ultra_no_think",
+                     format="sft", weight=0.14, max_tokens=4096, skip=500),
+                dict(name="smoltalk2-personas-if", hf_id="HuggingFaceTB/smoltalk2",
+                     hf_config="SFT",
+                     split="tulu_3_sft_personas_instruction_following_no_think",
+                     format="sft", weight=0.10, max_tokens=4096, skip=500),
+                dict(name="opencodeinstruct", hf_id="nvidia/OpenCodeInstruct",
+                     format="sft", weight=0.22, max_tokens=4096, skip=500,
+                     filter={"average_test_score": ["1.0", "1", "1.00", 1.0, 1]}),
+                dict(name="openmathinstruct-2", hf_id="nvidia/OpenMathInstruct-2",
+                     format="sft", weight=0.21, max_tokens=4096, skip=500),
+            ],
+        },
+    }
+
+    def holdout_datasets(self) -> list[dict]:
+        """First `holdout_rows` rows of each SFT source (never seen in training)."""
+        return [
+            {k: v for k, v in d.items() if k != "skip"}
+            for d in self.phases["sft"]["datasets"]
+        ]

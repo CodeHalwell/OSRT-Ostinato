@@ -653,6 +653,95 @@ def run_eval(
     }
 
 
+_SFT_EVAL_BATCH_CACHE: dict[tuple, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+
+
+def _make_train_loader(
+    datasets: list[dict],
+    seq_len: int,
+    tokenizer_name: str,
+    batch_size: int,
+    step_num: int,
+    train_cfg: PretrainConfig,
+    **loader_kwargs,
+):
+    """Build either the standard pretraining loader or assistant-masked SFT loader."""
+    if getattr(train_cfg, "assistant_only_loss", False):
+        from osrt.sft_data import make_sft_loader
+        return make_sft_loader(
+            datasets, seq_len, tokenizer_name, batch_size,
+            seed=step_num, resume_state=loader_kwargs.get("resume_state"),
+        )
+    return make_loader(
+        datasets, seq_len, tokenizer_name, batch_size, step_num, **loader_kwargs,
+    )
+
+
+def run_sft_eval(
+    model: nn.Module,
+    tokenizer_name: str,
+    holdout_datasets: list[dict],
+    seq_len: int,
+    batch_size: int,
+    eval_steps: int,
+    device: torch.device,
+) -> dict[str, float]:
+    """Held-out SFT assistant-only CE loss over cached packed windows."""
+    from osrt.sft_data import IGNORE_INDEX, make_sft_loader
+
+    was_training = model.training
+    model.eval()
+
+    ds_key = tuple(
+        (d.get("name"), d.get("hf_id"), d.get("split")) for d in holdout_datasets
+    )
+    cache_key = (tokenizer_name, seq_len, batch_size, eval_steps, ds_key)
+    cached = _SFT_EVAL_BATCH_CACHE.get(cache_key)
+    if cached is None:
+        loader = make_sft_loader(
+            holdout_datasets, seq_len, tokenizer_name, batch_size, seed=4321,
+        )
+        it = iter(loader)
+        cached = []
+        try:
+            for _ in range(eval_steps):
+                try:
+                    cached.append(next(it))
+                except StopIteration:
+                    break
+        except DataSourceDead:
+            if was_training:
+                model.train(True)
+            del it, loader
+            raise
+        _SFT_EVAL_BATCH_CACHE[cache_key] = cached
+        import gc
+        del it, loader
+        gc.collect()
+
+    total_loss = 0.0
+    total_tokens = 0
+    with torch.no_grad():
+        for input_ids, labels in cached:
+            input_ids = input_ids.to(device, non_blocking=True)
+            labels = labels.to(device, non_blocking=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                outputs = model(input_ids, labels=labels)
+            n_tokens = int((labels != IGNORE_INDEX).sum().item())
+            if n_tokens:
+                total_loss += outputs.loss.item() * n_tokens
+                total_tokens += n_tokens
+
+    if was_training:
+        model.train(True)
+
+    mean_loss = total_loss / max(total_tokens, 1)
+    return {
+        "sft/holdout_loss": mean_loss,
+        "sft/holdout_tokens": total_tokens,
+    }
+
+
 def _collect_moe_metrics(model: nn.Module) -> tuple[dict, dict]:
     """Pull v5 MoE telemetry from each block. Returns (wandb_dict, stdout_summary)."""
     inner = model._orig_mod if hasattr(model, "_orig_mod") else model
@@ -1306,15 +1395,19 @@ def run_training(
             print("Grouped-GEMM MoE: enabled dynamo scalar/dynamic-shape capture")
         if torch.cuda.get_device_properties(device).major == 12:
             # sm_120 (RTX PRO 6000 / consumer Blackwell) caps shared memory at
-            # 99 KB per block. Inductor's mix-order reduction fuses the RMSNorm
-            # backward with its weight-grad sum into one persistent kernel that
-            # needs ~120 KB ("No valid triton configs"); it ignores
-            # persistent_reductions, so it is switched off on its own flag.
-            import torch._inductor.config as _inductor
-            _inductor.triton.mix_order_reduction = False
-            _inductor.triton.persistent_reductions = False
-            print("sm_120: inductor mix-order + persistent reductions off "
-                  "(99 KB smem limit)")
+            # 99 KB per block. On torch < 2.14, Inductor's mix-order reduction
+            # fuses RMSNorm backward with weight-grad sum into a ~120 KB kernel
+            # ("No valid triton configs"). Verified fixed in torch 2.14.1+cu130
+            # (triton 3.8.0), which compiles default cleanly and saves ~1.1 GB.
+            _tv = tuple(
+                int(p) for p in torch.__version__.split("+")[0].split(".")[:2]
+            )
+            if _tv < (2, 14):
+                import torch._inductor.config as _inductor
+                _inductor.triton.mix_order_reduction = False
+                _inductor.triton.persistent_reductions = False
+                print("sm_120 (torch < 2.14): inductor mix-order + persistent "
+                      "reductions off (99 KB smem limit)")
         print("Compiling model with torch.compile...")
         compile_start = time.time()
         model = torch.compile(model)
@@ -1553,8 +1646,26 @@ def run_training(
                 getattr(train_cfg, "eval_batch_size", 8),
                 train_cfg.eval_steps, device,
             )
-            print(f"  EVAL step 0 | loss {m0['eval/loss']:.4f} | "
-                  f"ppl {math.exp(m0['eval/loss']):.1f}", flush=True)
+            if (
+                getattr(train_cfg, "assistant_only_loss", False)
+                and callable(getattr(train_cfg, "holdout_datasets", None))
+            ):
+                sft_m0 = run_sft_eval(
+                    model, tokenizer_name, train_cfg.holdout_datasets(),
+                    getattr(train_cfg, "eval_seq_len", 4096),
+                    getattr(train_cfg, "eval_batch_size", 6),
+                    getattr(train_cfg, "sft_eval_steps", 16),
+                    device,
+                )
+                m0.update(sft_m0)
+                print(
+                    f"  EVAL step 0 | fineweb {m0['eval/loss']:.4f} | "
+                    f"sft holdout {sft_m0['sft/holdout_loss']:.4f}",
+                    flush=True,
+                )
+            else:
+                print(f"  EVAL step 0 | loss {m0['eval/loss']:.4f} | "
+                      f"ppl {math.exp(m0['eval/loss']):.1f}", flush=True)
             if use_wandb:
                 wandb.log(m0, step=0)
             model.train()
@@ -1708,12 +1819,13 @@ def run_training(
                 loader_kwargs["resume_state"] = resume_data_state["state"]
                 print("    Restoring the data stream position from the checkpoint")
             resume_data_state = None
-            current_loader = make_loader(
+            current_loader = _make_train_loader(
                 phase_cfg["datasets"],
                 current_seq_len,
                 tokenizer_name,
                 current_batch_size,
                 step,
+                train_cfg,
                 **loader_kwargs,
             )
             loader_iter = iter(current_loader)
@@ -1801,12 +1913,13 @@ def run_training(
                     _, p_cfg = get_phase(step, train_cfg)
                     if current_loader is not None:
                         del current_loader
-                    current_loader = make_loader(
+                    current_loader = _make_train_loader(
                         p_cfg["datasets"],
                         p_cfg["seq_len"],
                         tokenizer_name,
                         p_cfg.get("batch_size", train_cfg.batch_size),
                         step,
+                        train_cfg,
                         num_workers=getattr(train_cfg, "dataloader_num_workers", 0),
                     )
                     loader_iter = iter(current_loader)
@@ -2132,6 +2245,17 @@ def run_training(
                     getattr(train_cfg, "eval_batch_size", current_batch_size),
                     train_cfg.eval_steps, device,
                 )
+                if (
+                    getattr(train_cfg, "assistant_only_loss", False)
+                    and callable(getattr(train_cfg, "holdout_datasets", None))
+                ):
+                    eval_metrics.update(run_sft_eval(
+                        model, tokenizer_name, train_cfg.holdout_datasets(),
+                        getattr(train_cfg, "eval_seq_len", current_seq_len),
+                        getattr(train_cfg, "eval_batch_size", current_batch_size),
+                        getattr(train_cfg, "sft_eval_steps", 16),
+                        device,
+                    ))
             except DataSourceDead as e:
                 # An outage of the (single-source) held-out stream is not a
                 # reason to end production training: the numbered checkpoint
@@ -2144,10 +2268,14 @@ def run_training(
                 if use_wandb:
                     wandb.log({"eval/skipped": 1}, step=step)
             else:
+                sft_str = (
+                    f" | sft_holdout {eval_metrics['sft/holdout_loss']:.4f}"
+                    if "sft/holdout_loss" in eval_metrics else ""
+                )
                 print(
                     f"  EVAL step {step} | "
                     f"loss {eval_metrics['eval/loss']:.4f} | "
-                    f"ppl {eval_metrics['eval/perplexity']:.1f}",
+                    f"ppl {eval_metrics['eval/perplexity']:.1f}{sft_str}",
                     flush=True,
                 )
                 if use_wandb:

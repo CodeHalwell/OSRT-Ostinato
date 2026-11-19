@@ -157,6 +157,47 @@ class _FakeApi:
         self.files.discard(path_in_repo)
 
 
+class _LfsFakeApi(_FakeApi):
+    """Extends _FakeApi with repo_info, list_lfs_files, and LFS deletion."""
+
+    def __init__(self, files=(), *, lfs_files=(), omit_live_sha=False,
+                 purge_error=None, **kw):
+        super().__init__(files=files, **kw)
+        # lfs_files: list of (filename, sha256, size)
+        self._lfs = {
+            sha: types.SimpleNamespace(
+                filename=fn, file_oid=sha, oid=sha[:40], size=sz,
+            )
+            for fn, sha, sz in lfs_files
+        }
+        self._file_sha = {fn: sha for fn, sha, _ in lfs_files}
+        self.omit_live_sha = omit_live_sha
+        self.purge_error = purge_error
+        self.purged: list[list[str]] = []
+
+    def repo_info(self, repo_id, repo_type="model", files_metadata=False):
+        siblings = []
+        for fn in sorted(self.files):
+            sha = self._file_sha.get(fn)
+            lfs = (
+                types.SimpleNamespace(sha256=sha)
+                if sha and not self.omit_live_sha else None
+            )
+            siblings.append(types.SimpleNamespace(rfilename=fn, lfs=lfs))
+        return types.SimpleNamespace(siblings=siblings)
+
+    def list_lfs_files(self, repo_id, repo_type="model"):
+        return list(self._lfs.values())
+
+    def permanently_delete_lfs_files(self, repo_id, lfs_files, repo_type="model"):
+        if self.purge_error is not None:
+            raise self.purge_error
+        items = list(lfs_files)
+        self.purged.append([f.filename for f in items])
+        for f in items:
+            self._lfs.pop(f.file_oid, None)
+
+
 class _StubThread:
     """threading.Thread that never runs: the tests drive `sync_once`."""
 
@@ -403,3 +444,60 @@ def test_flush_returns_false_when_the_repo_is_unreachable(hub):
     assert sync.flush(REPO, hub.ckpt_dir, "osrt") is False
     assert api.attempts == []
     assert hub.sleeps == [5, 15]
+
+
+# ── LFS auto-purge on prune ────────────────────────────────────────────────
+
+def test_prune_purges_unreferenced_lfs_and_keeps_live_and_protected(hub):
+    lfs = [
+        ("osrt_step_100.pt", "sha100", 8_000_000_000),
+        ("osrt_step_200.pt", "sha200", 8_000_000_000),
+        ("osrt_step_300.pt", "sha300", 8_000_000_000),
+        ("osrt_step_400.pt", "sha400", 8_000_000_000),
+        ("osrt_final.pt", "shafinal", 8_000_000_000),
+        ("other_blob.bin", "shaother", 1_000_000_000),
+    ]
+    api = hub.use(_LfsFakeApi(
+        files=[fn for fn, _, _ in lfs[:5]],  # other_blob.bin not live, different prefix
+        lfs_files=lfs,
+    ))
+    d = sync.PushDaemon(api, REPO, hub.ckpt_dir, "osrt", keep_remote=3)
+    assert d.sync_once() is True
+    assert api.deletes[1:] == ["osrt_step_100.pt"]
+    assert api.purged == [["osrt_step_100.pt"]]
+    assert set(api._lfs) == {"sha200", "sha300", "sha400", "shafinal", "shaother"}
+
+
+def test_prune_skips_lfs_purge_when_live_sha_metadata_is_missing(hub):
+    lfs = [
+        ("osrt_step_100.pt", "sha100", 8_000_000_000),
+        ("osrt_step_200.pt", "sha200", 8_000_000_000),
+        ("osrt_step_300.pt", "sha300", 8_000_000_000),
+        ("osrt_step_400.pt", "sha400", 8_000_000_000),
+    ]
+    api = hub.use(_LfsFakeApi(
+        files=[fn for fn, _, _ in lfs],
+        lfs_files=lfs,
+        omit_live_sha=True,
+    ))
+    d = sync.PushDaemon(api, REPO, hub.ckpt_dir, "osrt", keep_remote=3)
+    assert d.sync_once() is True
+    assert api.deletes[1:] == ["osrt_step_100.pt"]
+    assert api.purged == []  # fail-safe: refused to purge without live sha256s
+
+
+def test_prune_lfs_purge_error_does_not_fail_sync(hub):
+    lfs = [
+        ("osrt_step_100.pt", "sha100", 8_000_000_000),
+        ("osrt_step_200.pt", "sha200", 8_000_000_000),
+        ("osrt_step_300.pt", "sha300", 8_000_000_000),
+        ("osrt_step_400.pt", "sha400", 8_000_000_000),
+    ]
+    api = hub.use(_LfsFakeApi(
+        files=[fn for fn, _, _ in lfs],
+        lfs_files=lfs,
+        purge_error=_http_error(HfHubHTTPError, 503, "Service Unavailable"),
+    ))
+    d = sync.PushDaemon(api, REPO, hub.ckpt_dir, "osrt", keep_remote=3)
+    assert d.sync_once() is True
+    assert api.deletes[1:] == ["osrt_step_100.pt"]

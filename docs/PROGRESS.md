@@ -393,6 +393,37 @@ where the first plateau eval at 5e-5 is worse than the step-500 eval at
 2.5e-5 (v2 +0.07, v3 +0.07, v4 +0.12); in v3 the band then needed 4,000
 steps to get back to its step-500 level.
 
+**Resume to 31,500 (2026-11-07/08):** stable phase resumed from 13,500 on the
+Colab RTX PRO 6000 (`notebooks/v7_midtrain_v4_to_31500_colab.ipynb`, `--stop-step
+31500`, ~25 s/step). Held-out 3.1437@14000 → 3.1115@19500 (stable-phase best) →
+3.1153@20000; dead experts 0, router pte ≈3.03. Two interruptions so far: one
+Colab session death (2.1 h gap at 16,950→17,000, resumed from the mirror) and
+the hard-coded 23 h wall-clock rescue in `run_training` (`osrt_rescue_step_20324.pt`,
+resume by re-running §5; it fires every ~3,300 steps of continuous training).
+HF trap: the push daemon prunes old step files from the repo tree but the LFS
+objects stay until `HfApi.permanently_delete_lfs_files`, so the account hit the
+1 TB private allowance (uploads failed with "set up automatic credit card charging")
+around step 18,500; purging unreferenced LFS objects in `-midtrain-v4` (282 GB) and
+`-midtrain-v3` (48 GB) cleared it. At 8.06 GB per checkpoint it recurs around
+step 27,000. Colab Pro+ was 860 units at step ~19,000 with a stray second session
+burning 20.1 units/h; the remaining ~96 h at single-session rate is ~100 units short
+of the cooldown.
+
+**Extension to 55,000 on Colab G4 torch 2.14 (2026-11-19):** With ~2,000 Colab
+units available (~200–250 h on RTX PRO 6000), extended the stable-phase target
+to `--stop-step 55000` followed by a 3,000-step cooldown (`55,000 → 58,000`,
+lineage ≈ 22.5B tokens = 1.16× Chinchilla physical), full-weight SFT (Muon +
+AdamW, assistant-only labels via `FullSFTConfig` / `train_main --config
+full_sft`), and the HRA probe (`notebooks/v7_midtrain_v4_to_55000_colab.ipynb`).
+Keeping Colab G4's preinstalled `torch 2.14.1+cu130` (`triton 3.8.0`) instead of
+downgrading to `2.10.0+cu128` fixed the `sm_120` Inductor shared-memory limit
+and raised `3×4096×22` throughput from 10.95K → **18.43K tok/s** (14.67 s/step,
+51.7 GB alloc / 53.8 GB reserved; `6×4096×11` also fit at 20.24K tok/s / 90.3 GB
+reserved, kept on `3×4096×22` for 42 GB unattended headroom). `scripts/hf_ckpt_sync.py`
+now permanently deletes unreferenced LFS objects automatically after pruning,
+and the 40.28 GB orphaned in `-midtrain-v4` was purged before relaunching from
+`osrt_rescue_step_20324.pt`.
+
 ## 10. Tooling that exists now
 
 - `scripts/eval_trunk.py` — held-out scoring of checkpoints and soups on
