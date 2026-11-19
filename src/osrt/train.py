@@ -1383,16 +1383,38 @@ def run_training(
     # events immediately instead of ~10 min of silent compile tracing, which
     # is what a short smoke test wants.
     if getattr(train_cfg, "compile_enabled", True):
+        import torch._dynamo as _dynamo
+        # OSRT loops `recursive_loops` times (6 on v7), specialising
+        # MoELayer.forward per loop_idx across telemetry-off, telemetry-on
+        # (every log_interval steps), and eval (6 x 3 = 18+ frames > Dynamo's
+        # default recompile_limit=8). Hitting the default limit at the first
+        # logging step permanently falls MoELayer.forward back to eager for the
+        # rest of the run (+32 GB VRAM, -31% tok/s on RTX PRO 6000).
+        _min_cache = max(64, model_config.recursive_loops * 8)
+        if hasattr(_dynamo.config, "recompile_limit"):
+            _dynamo.config.recompile_limit = max(
+                _dynamo.config.recompile_limit, _min_cache,
+            )
+        if hasattr(_dynamo.config, "cache_size_limit"):
+            _dynamo.config.cache_size_limit = max(
+                _dynamo.config.cache_size_limit, _min_cache,
+            )
+        if hasattr(_dynamo.config, "accumulated_recompile_limit"):
+            _dynamo.config.accumulated_recompile_limit = max(
+                _dynamo.config.accumulated_recompile_limit, _min_cache * 8,
+            )
         # B4 grouped-GEMM MoE: torch._grouped_mm with data-dependent offsets
         # needs these two dynamo flags or it graph-breaks on .item()/.tolist()
         # of the per-expert offsets. Harmless when grouped is off; only set
         # when both compile and grouped are on. With them set, the model
         # compiles fullgraph (verified: 0 breaks vs 12 for the loop path).
         if getattr(model_config, "moe_grouped_gemm", False):
-            import torch._dynamo as _dynamo
             _dynamo.config.capture_scalar_outputs = True
             _dynamo.config.capture_dynamic_output_shape_ops = True
-            print("Grouped-GEMM MoE: enabled dynamo scalar/dynamic-shape capture")
+            print(
+                f"Grouped-GEMM MoE: enabled dynamo scalar/dynamic-shape capture "
+                f"(recompile_limit={_dynamo.config.recompile_limit})"
+            )
         if torch.cuda.get_device_properties(device).major == 12:
             # sm_120 (RTX PRO 6000 / consumer Blackwell) caps shared memory at
             # 99 KB per block. On torch < 2.14, Inductor's mix-order reduction

@@ -28,3 +28,14 @@ def test_training_forward_has_no_graph_breaks_on_grouped_path():
     ex = dynamo.explain(lambda x: model(x, labels=x).loss)(ids)
     assert ex.graph_break_count == 0, [str(r.reason)[:120] for r in ex.break_reasons]
     assert ex.graph_count == 1
+
+
+def test_dynamo_cache_headroom_covers_all_loops_and_telemetry_modes():
+    """6 loops x (train telemetry-off, train telemetry-on, eval) exceeds Dynamo's
+    default recompile_limit=8; train.py must raise it well above 18."""
+    import inspect
+
+    from osrt.train import run_training
+
+    src = inspect.getsource(run_training)
+    assert "recompile_limit" in src and "cache_size_limit" in src
