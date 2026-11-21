@@ -2051,11 +2051,12 @@ class OSRTModel(OSRTPreTrainedModel):
 
     def forward(
         self,
-        input_ids: Tensor,
+        input_ids: Tensor | None = None,
         past_key_values: list[Tensor] | None = None,
         use_cache: bool = False,
         num_loops: int | None = None,
         attention_mask: Tensor | None = None,
+        inputs_embeds: Tensor | None = None,
         **kwargs,
     ) -> tuple[
         Tensor, list[Tensor], Tensor, Tensor, Tensor,
@@ -2064,7 +2065,7 @@ class OSRTModel(OSRTPreTrainedModel):
         """Forward pass.
 
         Args:
-            input_ids: (B, S) token ids.
+            input_ids: (B, S) token ids. Mutually exclusive with `inputs_embeds`.
             past_key_values: per-effective-layer cached latents, or None.
             use_cache: return the per-layer present latents for decode.
             num_loops: optional variable loop count (docs/ARCHITECTURE.md §12.2).
@@ -2079,18 +2080,29 @@ class OSRTModel(OSRTPreTrainedModel):
                 steps) MUST use the same K throughout or the layer indices stop
                 lining up. generate() enforces that by threading one num_loops
                 through the whole call.
+            inputs_embeds: optional (B, S, D) pre-computed embeddings (e.g. for
+                multimodal vision-token splicing). Mutually exclusive with
+                `input_ids`.
 
         Returns:
             (hidden, loop_rms, balance_loss, z_loss, seq_balance_loss, presents)
         Each loss is the SUM across all (num_blocks * loops_run) MoE
         applications. The wrapper normalises by that count.
         """
+        if (input_ids is None) == (inputs_embeds is None):
+            raise ValueError(
+                "OSRTModel.forward requires exactly one of input_ids or inputs_embeds"
+            )
         # Resolve the variable loop count (§12.2). When None this is exactly
         # recursive_loops, so every downstream count/index is unchanged.
         n_loops_to_run = self._resolve_num_loops(num_loops)
 
-        x = self.embedding(input_ids)
-        S = input_ids.shape[1]
+        if inputs_embeds is not None:
+            x = inputs_embeds
+            S = inputs_embeds.shape[1]
+        else:
+            x = self.embedding(input_ids)
+            S = input_ids.shape[1]
         # The KV cache holds one latent per effective layer that actually ran.
         # With a reduced loop count K only the first K*num_blocks layers exist,
         # so the cache contract is keyed off the loops we are about to run (==
@@ -2506,12 +2518,13 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
 
     def forward(
         self,
-        input_ids: Tensor,
+        input_ids: Tensor | None = None,
         labels: Tensor | None = None,
         past_key_values: list[Tensor | None] | None = None,
         use_cache: bool = False,
         num_loops: int | None = None,
         attention_mask: Tensor | None = None,
+        inputs_embeds: Tensor | None = None,
         **kwargs,
     ) -> CausalLMOutputWithPast:
         """Causal-LM forward.
@@ -2535,6 +2548,7 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
             use_cache=use_cache,
             num_loops=num_loops,
             attention_mask=attention_mask,
+            inputs_embeds=inputs_embeds,
         )
 
         # Fused chunked linear-CE (memory). 0 = off (bit-identical to the

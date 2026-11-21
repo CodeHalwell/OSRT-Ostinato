@@ -979,7 +979,7 @@ class FullSFTConfig(PretrainConfig):
             "grad_accum_steps": 11,
             "datasets": [
                 dict(name="dolci-instruct", hf_id="allenai/Dolci-Instruct-SFT",
-                     format="sft", weight=0.33, max_tokens=4096, skip=500),
+                     format="sft", weight=0.25, max_tokens=4096, skip=500),
                 dict(name="smoltalk2-magpie", hf_id="HuggingFaceTB/smoltalk2",
                      hf_config="SFT",
                      split="smoltalk_smollm3_smol_magpie_ultra_no_think",
@@ -989,10 +989,16 @@ class FullSFTConfig(PretrainConfig):
                      split="tulu_3_sft_personas_instruction_following_no_think",
                      format="sft", weight=0.10, max_tokens=4096, skip=500),
                 dict(name="opencodeinstruct", hf_id="nvidia/OpenCodeInstruct",
-                     format="sft", weight=0.22, max_tokens=4096, skip=500,
+                     format="sft", weight=0.19, max_tokens=4096, skip=500,
                      filter={"average_test_score": ["1.0", "1", "1.00", 1.0, 1]}),
                 dict(name="openmathinstruct-2", hf_id="nvidia/OpenMathInstruct-2",
-                     format="sft", weight=0.21, max_tokens=4096, skip=500),
+                     format="sft", weight=0.18, max_tokens=4096, skip=500),
+                dict(name="xlam-function-calling",
+                     hf_id="Salesforce/xlam-function-calling-60k",
+                     format="sft", weight=0.08, max_tokens=4096, skip=500),
+                dict(name="hermes-function-calling",
+                     hf_id="NousResearch/hermes-function-calling-v1",
+                     format="sft", weight=0.06, max_tokens=4096, skip=500),
             ],
         },
     }
@@ -1003,3 +1009,57 @@ class FullSFTConfig(PretrainConfig):
             {k: v for k, v in d.items() if k != "skip"}
             for d in self.phases["sft"]["datasets"]
         ]
+
+
+@dataclass
+class VisionAlignConfig:
+    """Stage 1 vision bolt-on: freeze SigLIP-2 + OSRT trunk, train projector only."""
+
+    vision_model_name: str = "google/siglip2-so400m-patch14-384"
+    pixel_shuffle_scale: int = 2
+    freeze_vision_encoder: bool = True
+    unfreeze_last_n_vision_blocks: int = 0
+    freeze_lm: bool = True
+    total_steps: int = 1_500
+    warmup_steps: int = 100
+    peak_lr: float = 1e-3
+    min_lr: float = 1e-4
+    weight_decay: float = 0.01
+    seq_len: int = 2048
+    batch_size: int = 4
+    grad_accum_steps: int = 16
+    ckpt_interval: int = 500
+    log_interval: int = 25
+    wandb_run_name: str = "osrt-v7-vision-align"
+    datasets: tuple[dict, ...] = (
+        dict(name="pixmo-cap", hf_id="allenai/pixmo-cap", weight=0.60),
+        dict(name="llava-recap", hf_id="lmms-lab/LLaVA-ReCap-558K", weight=0.40),
+    )
+
+
+@dataclass
+class VisionSFTConfig:
+    """Stage 2 multimodal SFT: projector + OSRT trunk on 50/50 vision + text/tool."""
+
+    vision_model_name: str = "google/siglip2-so400m-patch14-384"
+    pixel_shuffle_scale: int = 2
+    freeze_vision_encoder: bool = True
+    unfreeze_last_n_vision_blocks: int = 0
+    freeze_lm: bool = False
+    total_steps: int = 3_000
+    warmup_steps: int = 150
+    projector_lr: float = 5e-5
+    lm_lr: float = 1e-5
+    min_lr_ratio: float = 0.1
+    weight_decay: float = 0.01
+    seq_len: int = 4096
+    batch_size: int = 2
+    grad_accum_steps: int = 32
+    ckpt_interval: int = 500
+    log_interval: int = 25
+    wandb_run_name: str = "osrt-v7-vision-sft"
+    multimodal_datasets: tuple[dict, ...] = (
+        dict(name="the-cauldron", hf_id="HuggingFaceM4/the_cauldron", weight=0.30),
+        dict(name="pixmo-docs", hf_id="allenai/pixmo-docs", weight=0.20),
+    )
+    text_replay_weight: float = 0.50

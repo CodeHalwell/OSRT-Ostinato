@@ -20,6 +20,7 @@ Content is stripped of surrounding whitespace (Jinja `| trim` == `str.strip`).
 
 from __future__ import annotations
 
+import json
 import re
 
 from osrt.tokenizer_contract import OSTINATO_SPECIAL_TOKENS
@@ -30,11 +31,16 @@ SYSTEM = "<|system|>"
 USER = "<|user|>"
 ASSISTANT = "<|assistant|>"
 END_TURN = "<|end_turn|>"
+TOOL_CALL = "<|tool_call|>"
+TOOL_CALL_END = "<|/tool_call|>"
+TOOL_RESULT = "<|tool_result|>"
+TOOL_RESULT_END = "<|/tool_result|>"
+IMAGE = "<|image|>"
 
 # Role spellings seen across the mix: ShareGPT (`human`/`gpt`), Gemini-style
-# (`model`), and the plain OpenAI names. Anything else (`tool`, `function`,
-# `observation`, ...) is not part of the pretraining contract -> the row is
-# unusable and renders as "".
+# (`model`), OpenAI/Hermes tool roles (`tool`/`function`/`observation`), and
+# the plain OpenAI names. Anything else is not part of the contract -> the row
+# is unusable and renders as "".
 _ROLE_ALIASES: dict[str, str] = {
     "system": "system",
     "user": "user",
@@ -42,18 +48,25 @@ _ROLE_ALIASES: dict[str, str] = {
     "assistant": "assistant",
     "gpt": "assistant",
     "model": "assistant",
+    "tool": "tool",
+    "function": "tool",
+    "observation": "tool",
 }
 
 # Jinja twin of `render_chat` for transformers' apply_chat_template. It applies
 # the same normalisation and validation as the Python renderer — role aliases
-# (human -> user, gpt/model -> assistant, case-insensitive), content trimmed,
-# no whitespace between markers, a trailing user turn dropped unless
-# add_generation_prompt, and "" for a blank or non-string content, a system
-# message anywhere but first, or a row with no adjacent user->assistant pair
-# (with add_generation_prompt: no turns at all). The ONE deliberate
-# difference: a role outside system/user/assistant (or a missing role) raises
-# here, where a caller is building a prompt and an error beats an empty
-# string, while `render_chat` returns "" so the data stream skips the row.
+# (human -> user, gpt/model -> assistant, function/observation -> tool,
+# case-insensitive), content trimmed, optional `tools` schema block in
+# <|system|>, assistant `tool_calls` rendered as <|tool_call|>...<|/tool_call|>,
+# tool turns rendered as <|tool_result|>...<|/tool_result|>, no whitespace
+# between markers, a trailing user/tool turn dropped unless
+# add_generation_prompt, and "" for blank/non-string content (unless an
+# assistant turn carries valid tool_calls), a system message anywhere but
+# first, or a row with no adjacent user->assistant pair (with
+# add_generation_prompt: no turns at all). The ONE deliberate difference: a
+# role outside system/user/assistant/tool (or a missing role) raises here,
+# where a caller is building a prompt and an error beats an empty string,
+# while `render_chat` returns "" so the data stream skips the row.
 CHAT_TEMPLATE: str = "".join([
     "{%- set ns = namespace(ok=true, turns=[], system=none, "
     "pair=false, render=false) -%}",
@@ -62,20 +75,63 @@ CHAT_TEMPLATE: str = "".join([
     "{%- set r = r | trim | lower -%}",
     "{%- if r == 'human' -%}{%- set r = 'user' -%}",
     "{%- elif r == 'gpt' or r == 'model' -%}{%- set r = 'assistant' -%}",
+    "{%- elif r == 'function' or r == 'observation' -%}{%- set r = 'tool' -%}",
     "{%- endif -%}",
-    "{%- if r not in ['system', 'user', 'assistant'] -%}",
+    "{%- if r not in ['system', 'user', 'assistant', 'tool'] -%}",
     "{{ raise_exception('OSRT chat template: unsupported role ' ~ m['role']) }}",
     "{%- endif -%}",
     "{%- set c = m['content'] if m['content'] is string else none -%}",
-    "{%- if c is none or (c | trim) == '' -%}{%- set ns.ok = false -%}{%- endif -%}",
+    "{%- set ct = (c | trim) if c is string else '' -%}",
+    "{%- set tc_list = m['tool_calls'] if (r == 'assistant' and "
+    "m['tool_calls'] is defined and m['tool_calls'] is iterable and "
+    "m['tool_calls'] is not string and m['tool_calls'] is not mapping) "
+    "else none -%}",
+    "{%- set tns = namespace(buf='', valid=true, count=0) -%}",
+    "{%- if tc_list is not none -%}",
+    "{%- for tc in tc_list -%}",
+    "{%- if tc is mapping -%}",
+    "{%- set fn = tc['function'] if ('function' in tc and "
+    "tc['function'] is mapping) else tc -%}",
+    "{%- if 'name' in fn and fn['name'] is string and (fn['name'] | trim) != '' -%}",
+    "{%- set args = fn['arguments'] if 'arguments' in fn else {} -%}",
+    "{%- set payload = {'name': (fn['name'] | trim), 'arguments': args} -%}",
+    "{%- set tns.buf = tns.buf ~ '<|tool_call|>' ~ (payload | tojson) ~ "
+    "'<|/tool_call|>' -%}",
+    "{%- set tns.count = tns.count + 1 -%}",
+    "{%- else -%}{%- set tns.valid = false -%}{%- endif -%}",
+    "{%- else -%}{%- set tns.valid = false -%}{%- endif -%}",
+    "{%- endfor -%}",
+    "{%- endif -%}",
+    "{%- if not tns.valid -%}{%- set ns.ok = false -%}{%- endif -%}",
+    "{%- if r == 'assistant' and tns.count > 0 -%}",
+    "{%- if m['content'] is defined and m['content'] is not none and "
+    "m['content'] is not string -%}{%- set ns.ok = false -%}{%- endif -%}",
+    "{%- set body = (ct ~ tns.buf) if ct != '' else tns.buf -%}",
+    "{%- else -%}",
+    "{%- if c is none or ct == '' -%}{%- set ns.ok = false -%}{%- endif -%}",
+    "{%- set body = ct -%}",
+    "{%- endif -%}",
     "{%- if r == 'system' and not loop.first -%}{%- set ns.ok = false -%}{%- endif -%}",
-    "{%- set ns.turns = ns.turns + [[r, (c | trim) if c is string else '']] -%}",
+    "{%- set ns.turns = ns.turns + [[r, body]] -%}",
     "{%- endfor -%}",
     "{%- if ns.turns and ns.turns[0][0] == 'system' -%}",
     "{%- set ns.system = ns.turns[0][1] -%}",
     "{%- set ns.turns = ns.turns[1:] -%}",
     "{%- endif -%}",
-    "{%- if not add_generation_prompt and ns.turns and ns.turns[-1][0] == 'user' -%}",
+    "{%- if tools is defined and tools is not none -%}",
+    "{%- if tools is string and (tools | trim) != '' -%}",
+    "{%- set tblock = 'Available tools:\\n' ~ (tools | trim) -%}",
+    "{%- set ns.system = (ns.system ~ '\\n' ~ tblock) if ns.system is not none "
+    "else tblock -%}",
+    "{%- elif tools is iterable and tools is not string and "
+    "tools is not mapping and (tools | length) > 0 -%}",
+    "{%- set tblock = 'Available tools:\\n' ~ (tools | tojson) -%}",
+    "{%- set ns.system = (ns.system ~ '\\n' ~ tblock) if ns.system is not none "
+    "else tblock -%}",
+    "{%- endif -%}",
+    "{%- endif -%}",
+    "{%- if not add_generation_prompt and ns.turns and "
+    "ns.turns[-1][0] in ['user', 'tool'] -%}",
     "{%- set ns.turns = ns.turns[:-1] -%}",
     "{%- endif -%}",
     "{%- for i in range(ns.turns | length - 1) -%}",
@@ -92,12 +148,39 @@ CHAT_TEMPLATE: str = "".join([
     "{%- if ns.system is not none -%}<|system|>{{ ns.system }}{%- endif -%}",
     "{%- for t in ns.turns -%}",
     "{%- if t[0] == 'user' -%}<|user|>{{ t[1] }}",
+    "{%- elif t[0] == 'tool' -%}<|tool_result|>{{ t[1] }}<|/tool_result|>",
     "{%- else -%}<|assistant|>{{ t[1] }}<|end_turn|>",
     "{%- endif -%}",
     "{%- endfor -%}",
     "{%- if add_generation_prompt -%}<|assistant|>{%- endif -%}",
     "{%- endif -%}",
 ])
+
+
+def _format_tool_calls(tool_calls: object) -> str | None:
+    """Serialize assistant `tool_calls` into `<|tool_call|>...<|/tool_call|>`.
+
+    Accepts OpenAI (`{"type": "function", "function": {"name": ..., "arguments": ...}}`)
+    and flat (`{"name": ..., "arguments": ...}`) shapes. Returns "" when
+    `tool_calls` is None/empty, or None when malformed.
+    """
+    if tool_calls is None:
+        return ""
+    if not isinstance(tool_calls, (list, tuple)):
+        return None
+    parts: list[str] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            return None
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+        name = fn.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return None
+        args = fn.get("arguments", {})
+        payload = {"name": name.strip(), "arguments": args}
+        dumped = json.dumps(payload, ensure_ascii=False)
+        parts.append(f"{TOOL_CALL}{dumped}{TOOL_CALL_END}")
+    return "".join(parts)
 
 
 def _normalise(messages: object) -> list[tuple[str, str]] | None:
@@ -113,28 +196,50 @@ def _normalise(messages: object) -> list[tuple[str, str]] | None:
             raw_role, str) else None
         if role is None:
             return None
-        content = m.get("content")
-        if not isinstance(content, str):
-            return None
-        content = content.strip()
-        if not content:
-            return None
-        turns.append((role, content))
+        raw_content = m.get("content")
+        tc_str = ""
+        if role == "assistant" and "tool_calls" in m and m["tool_calls"] is not None:
+            formatted = _format_tool_calls(m["tool_calls"])
+            if formatted is None:
+                return None
+            tc_str = formatted
+        if role == "assistant" and tc_str:
+            if raw_content is not None and not isinstance(raw_content, str):
+                return None
+            ct = raw_content.strip() if isinstance(raw_content, str) else ""
+            body = f"{ct}{tc_str}" if ct else tc_str
+        else:
+            if not isinstance(raw_content, str):
+                return None
+            body = raw_content.strip()
+            if not body:
+                return None
+        turns.append((role, body))
     return turns
 
 
-def render_chat(messages: list[dict], *, add_generation_prompt: bool = False) -> str:
+def render_chat(
+    messages: list[dict],
+    *,
+    tools: list[dict] | str | None = None,
+    add_generation_prompt: bool = False,
+) -> str:
     """Render a `messages` list into the canonical OSRT chat string.
 
     * optional leading `<|system|>{content}` (a system message anywhere else
-      is unsupported -> "");
-    * user -> `<|user|>{content}`, assistant -> `<|assistant|>{content}<|end_turn|>`;
-    * role aliases: human -> user, gpt/model -> assistant;
-    * a trailing user turn with no reply is dropped, unless
+      is unsupported -> ""); optional `tools` schema list/string is appended to
+      `<|system|>` (or creates one);
+    * user -> `<|user|>{content}`,
+      assistant -> `<|assistant|>{content}<|end_turn|>` (with optional
+      `<|tool_call|>{"name": ..., "arguments": ...}<|/tool_call|>` blocks),
+      tool -> `<|tool_result|>{content}<|/tool_result|>`;
+    * role aliases: human -> user, gpt/model -> assistant,
+      function/observation -> tool;
+    * a trailing user/tool turn with no reply is dropped, unless
       `add_generation_prompt`, in which case the string ends with `<|assistant|>`;
     * "" for rows with no complete user->assistant pair (the stream skips
-      them), non-string or blank content, non-dict messages, or roles outside
-      system/user/assistant (`tool` is not part of pretraining).
+      them), non-string or blank content (except assistant turns carrying valid
+      `tool_calls`), non-dict messages, or unsupported roles.
     """
     turns = _normalise(messages)
     if turns is None:
@@ -145,7 +250,14 @@ def render_chat(messages: list[dict], *, add_generation_prompt: bool = False) ->
         turns = turns[1:]
     if any(role == "system" for role, _ in turns):
         return ""
-    if not add_generation_prompt and turns and turns[-1][0] == "user":
+    if tools is not None:
+        if isinstance(tools, str) and tools.strip():
+            tblock = f"Available tools:\n{tools.strip()}"
+            system = f"{system}\n{tblock}" if system is not None else tblock
+        elif isinstance(tools, (list, tuple)) and len(tools) > 0:
+            tblock = f"Available tools:\n{json.dumps(list(tools), ensure_ascii=False)}"
+            system = f"{system}\n{tblock}" if system is not None else tblock
+    if not add_generation_prompt and turns and turns[-1][0] in ("user", "tool"):
         turns = turns[:-1]
     if not add_generation_prompt:
         has_pair = any(
@@ -162,6 +274,8 @@ def render_chat(messages: list[dict], *, add_generation_prompt: bool = False) ->
     for role, content in turns:
         if role == "user":
             parts.append(f"{USER}{content}")
+        elif role == "tool":
+            parts.append(f"{TOOL_RESULT}{content}{TOOL_RESULT_END}")
         else:
             parts.append(f"{ASSISTANT}{content}{END_TURN}")
     if add_generation_prompt:

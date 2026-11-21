@@ -88,7 +88,7 @@ def test_non_string_or_blank_content_renders_empty():
 
 
 def test_unsupported_shapes_render_empty():
-    assert render_chat([u("q"), {"role": "tool", "content": "42"}, a("x")]) == ""
+    assert render_chat([u("q"), {"role": "developer", "content": "42"}, a("x")]) == ""
     assert render_chat([u("q"), a("x"), s("late system")]) == ""
     assert render_chat([u("q"), "not a dict", a("x")]) == ""
     assert render_chat("not a list") == ""
@@ -140,8 +140,8 @@ def test_apply_chat_template_matches_render_chat_byte_for_byte(tok, agp):
 
 
 @pytest.mark.parametrize("bad", [
-    {"role": "tool", "content": "42"},
-    {"role": "function", "content": "x"},
+    {"role": "developer", "content": "42"},
+    {"role": "bogus", "content": "x"},
     {"content": "no role"},
     {"role": None, "content": "x"},
 ])
