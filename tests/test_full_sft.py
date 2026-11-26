@@ -19,10 +19,10 @@ def test_full_sft_config_validates_and_separates_holdout():
     assert cfg.optimizer_name == "muon"
     train_ds = cfg.phases["sft"]["datasets"]
     hold_ds = cfg.holdout_datasets()
-    assert len(train_ds) == len(hold_ds) == 5
+    assert len(train_ds) == len(hold_ds) == 7
     assert all(d["format"] == "sft" for d in train_ds)
     assert all(d.get("skip") == 500 for d in train_ds)
-    assert all("skip" not in d for d in hold_ds)
+    assert all("skip" not in d and d.get("take") == 500 for d in hold_ds)
     assert abs(sum(d["weight"] for d in train_ds) - 1.0) < 1e-6
 
 

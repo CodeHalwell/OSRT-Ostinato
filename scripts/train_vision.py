@@ -66,7 +66,25 @@ def _row_to_vision_messages(row: dict) -> tuple[list[dict], list] | None:
                 {"role": "assistant", "content": row[cap_key].strip()},
             ], images
 
-    # Multi-turn conversation rows (e.g. LLaVA-ReCap, the_cauldron, pixmo-docs)
+    # Structured QA dict (allenai/pixmo-docs: questions={'question': ..., ...})
+    q_dict = row.get("questions")
+    if isinstance(q_dict, dict):
+        qs = q_dict.get("question")
+        ans = q_dict.get("answer")
+        if isinstance(qs, list) and isinstance(ans, list) and qs and ans:
+            msgs_qa: list[dict] = []
+            for idx, (q_txt, a_txt) in enumerate(zip(qs, ans)):
+                if not (isinstance(q_txt, str) and isinstance(a_txt, str)):
+                    continue
+                u_str = q_txt.strip()
+                if idx == 0 and IMAGE not in u_str:
+                    u_str = f"{IMAGE * len(images)}\n{u_str}"
+                msgs_qa.append({"role": "user", "content": u_str})
+                msgs_qa.append({"role": "assistant", "content": a_txt.strip()})
+            if msgs_qa:
+                return msgs_qa, images
+
+    # Multi-turn conversation rows (e.g. LLaVA-ReCap, the_cauldron)
     for conv_key in ("conversations", "messages", "texts"):
         conv = row.get(conv_key)
         if not isinstance(conv, list) or not conv:

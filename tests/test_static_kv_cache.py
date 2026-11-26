@@ -14,7 +14,7 @@ import torch
 sys.path.insert(0, os.path.dirname(__file__))
 from test_model import tiny_config  # noqa: E402
 
-from osrt.model import OSRTForCausalLM, StaticKVCache  # noqa: E402
+from osrt.model import OSRTForCausalLM, StaticKVCache, StaticLatentCache  # noqa: E402
 
 
 def _model(**over):
@@ -110,3 +110,51 @@ def test_static_cache_cursor_device_side():
     assert cache.cursor.item() == 4
     view = cache.layer(1)
     assert view.k is cache.k[1] and view.cursor is cache.cursor
+
+
+def test_static_latent_generate_matches_latent():
+    model = _model()
+    ids = torch.randint(0, 512, (1, 8), generator=torch.Generator().manual_seed(1))
+    assert _gen(model, ids, "latent") == _gen(model, ids, "static_latent")
+
+
+def test_static_latent_generate_matches_latent_batched():
+    model = _model()
+    ids = torch.randint(0, 512, (3, 8), generator=torch.Generator().manual_seed(2))
+    with torch.no_grad():
+        a = model.generate(ids, max_new_tokens=10, temperature=0.0,
+                           cache_impl="latent")
+        b = model.generate(ids, max_new_tokens=10, temperature=0.0,
+                           cache_impl="static_latent")
+    assert torch.equal(a, b)
+
+
+def test_static_latent_generate_matches_latent_reduced_loops():
+    model = _model()
+    ids = torch.randint(0, 512, (1, 8), generator=torch.Generator().manual_seed(3))
+    with torch.no_grad():
+        a = model.generate(ids, max_new_tokens=8, temperature=0.0,
+                           num_loops=1, cache_impl="latent")
+        b = model.generate(ids, max_new_tokens=8, temperature=0.0,
+                           num_loops=1, cache_impl="static_latent")
+    assert torch.equal(a, b)
+
+
+def test_static_latent_uses_half_vram_and_carry_forward():
+    kv = StaticKVCache(
+        num_layers=6, batch=2, kv_heads=4, head_dim=16, max_len=32,
+        device=torch.device("cpu"), dtype=torch.bfloat16,
+    )
+    lat = StaticLatentCache(
+        num_layers=6, batch=2, kv_heads=4, head_dim=16, max_len=32,
+        device=torch.device("cpu"), dtype=torch.bfloat16,
+    )
+    kv_bytes = sum(t.numel() * t.element_size() for t in (*kv.k, *kv.v))
+    lat_bytes = sum(t.numel() * t.element_size() for t in lat.c)
+    assert lat_bytes * 2 == kv_bytes
+
+    lat.c[0][:, 2:5] = 7.0
+    lat.c[1][:, 2:5] = 9.0
+    lat.carry_forward_range(2, 5, from_loop=0, num_blocks=2)
+    assert (lat.c[2][:, 2:5] == 7.0).all() and (lat.c[4][:, 2:5] == 7.0).all()
+    assert (lat.c[3][:, 2:5] == 9.0).all() and (lat.c[5][:, 2:5] == 9.0).all()

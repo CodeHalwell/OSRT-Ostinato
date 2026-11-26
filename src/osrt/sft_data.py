@@ -33,7 +33,12 @@ from osrt.chat_format import (
     TOOL_CALL_END,
     render_chat,
 )
-from osrt.data import FORMAT_FN_PRETRAIN, TokenStream, _load_tokenizer
+from osrt.data import (
+    FORMAT_FN_PRETRAIN,
+    TokenStream,
+    _load_tokenizer,
+    _rewrite_reasoning_tags,
+)
 
 IGNORE_INDEX = -100
 
@@ -120,11 +125,39 @@ def _as_messages(example: dict) -> tuple[list[dict], list[dict] | str | None] | 
     for key in ("messages", "conversations"):
         if key in example and isinstance(example[key], list):
             msgs = []
-            for m in example[key]:
+            for idx, m in enumerate(example[key]):
                 if not isinstance(m, dict):
                     return None
                 role = m.get("role", m.get("from"))
                 content = m.get("content", m.get("value"))
+                if (
+                    idx == 0
+                    and isinstance(role, str)
+                    and role.strip().lower() == "system"
+                    and (
+                        content is None
+                        or (isinstance(content, str) and not content.strip())
+                    )
+                ):
+                    continue
+                rc = m.get("reasoning_content")
+                if (
+                    isinstance(role, str)
+                    and role.strip().lower() in ("assistant", "gpt", "model")
+                    and isinstance(rc, str)
+                    and rc.strip()
+                    and isinstance(content, str)
+                    and content.strip()
+                    and "<|think|>" not in content
+                ):
+                    rc_clean = _rewrite_reasoning_tags(rc.strip())
+                    ans_clean = _rewrite_reasoning_tags(content.strip())
+                    content = (
+                        f"<|think|>{rc_clean}<|/think|>"
+                        f"<|answer|>{ans_clean}<|/answer|>"
+                    )
+                elif isinstance(content, str):
+                    content = _rewrite_reasoning_tags(content)
                 if isinstance(role, str) and isinstance(content, str):
                     role, content = _normalise_hermes_xml(role, content)
                 entry: dict = {"role": role, "content": content}
@@ -144,6 +177,26 @@ def _as_messages(example: dict) -> tuple[list[dict], list[dict] | str | None] | 
             ]
             return msgs, top_tools
 
+    # SQL prompt + context + sql (gretelai/synthetic_text_to_sql)
+    if "sql_prompt" in example and "sql" in example:
+        sp, sq = example["sql_prompt"], example["sql"]
+        if isinstance(sp, str) and sp.strip() and isinstance(sq, str) and sq.strip():
+            ctx = example.get("sql_context")
+            expl = example.get("sql_explanation")
+            user = (
+                f"{sp.strip()}\n\nSchema:\n{ctx.strip()}"
+                if isinstance(ctx, str) and ctx.strip()
+                else sp.strip()
+            )
+            answer = f"```sql\n{sq.strip()}\n```"
+            if isinstance(expl, str) and expl.strip():
+                answer = f"{answer}\n\n{expl.strip()}"
+            return [
+                {"role": "user", "content": user},
+                {"role": "assistant", "content": answer},
+            ], top_tools
+        return None
+
     user = answer = None
     if "instruction" in example and "output" in example:
         user, answer = example["instruction"], example["output"]
@@ -156,7 +209,18 @@ def _as_messages(example: dict) -> tuple[list[dict], list[dict] | str | None] | 
         user, answer = example["problem"], example["generated_solution"]
     elif "question" in example and "answer" in example:
         user, answer = example["question"], example["answer"]
+    elif "query" in example and "answer" in example:
+        user, answer = example["query"], example["answer"]
+    elif "prompt" in example and "response" in example:
+        p, r = example["prompt"], example["response"]
+        if isinstance(r, str) and r.strip() != "None":
+            user, answer = p, r
+    elif "user" in example and "assistant" in example:
+        user, answer = example["user"], example["assistant"]
+    elif "user_input" in example and "chosen" in example:
+        user, answer = example["user_input"], example["chosen"]
     if isinstance(user, str) and isinstance(answer, str):
+        answer = _rewrite_reasoning_tags(answer)
         msgs = [{"role": "user", "content": user},
                 {"role": "assistant", "content": answer}]
         sys_prompt = example.get("system")
@@ -182,7 +246,97 @@ def format_sft(example: dict, state: dict | None = None) -> str:
     return render_chat(msgs, tools=tools)
 
 
+def format_sft_opencodereasoning2(example: dict, state: dict | None = None) -> str:
+    """`nvidia/OpenCodeReasoning-2`: verified R1 trace + clean solution."""
+    if str(example.get("judgement", "")).strip().lower() != "right":
+        return ""
+    q = example.get("question")
+    r1 = example.get("r1_generation")
+    sol = example.get("solution")
+    if not (isinstance(q, str) and len(q.strip()) >= 16 and q.strip() != "-"):
+        return ""
+    if not (isinstance(sol, str) and sol.strip()):
+        return ""
+    sol_norm = normalise_python_indent(sol.strip())
+    lang = "cpp" if str(example.get("split", "")).lower() == "cpp" else "python"
+    ans = f"```{lang}\n{sol_norm}\n```"
+    if isinstance(r1, str) and r1.strip():
+        r1_clean = _rewrite_reasoning_tags(r1.strip())
+        if "<|think|>" not in r1_clean:
+            r1_clean = f"<|think|>{r1_clean}<|/think|>"
+        body = f"{r1_clean}<|answer|>{ans}<|/answer|>"
+    else:
+        body = ans
+    return render_chat([
+        {"role": "user", "content": q.strip()},
+        {"role": "assistant", "content": body},
+    ])
+
+
+def format_sft_countdown_backtrack(example: dict, state: dict | None = None) -> str:
+    """`yangxw/countdown-backtracking`: verified search + backtracking trace."""
+    if str(example.get("is_find", "")).strip().lower() != "true":
+        return ""
+    nums = example.get("nums")
+    target = example.get("target")
+    path = example.get("search_path")
+    if nums is None or target is None or not (isinstance(path, str) and path.strip()):
+        return ""
+    lines = [ln.strip() for ln in path.strip().splitlines() if ln.strip()]
+    eq_lines = [ln for ln in lines if "=" in ln]
+    final_ans = eq_lines[-1] if eq_lines else lines[-1]
+    prompt = (
+        f"Use the numbers {nums} with +, -, *, / (each at most once) to reach "
+        f"{target}. Show your reasoning and backtrack immediately if a branch fails."
+    )
+    body = f"<|think|>{path.strip()}<|/think|><|answer|>{final_ans}<|/answer|>"
+    return render_chat([
+        {"role": "user", "content": prompt},
+        {"role": "assistant", "content": body},
+    ])
+
+
+def format_sft_legal_rag_grounded(example: dict, state: dict | None = None) -> str:
+    """`reglab/legal_rag_hallucinations`: keep ONLY verified Correct+Grounded rows."""
+    if str(example.get("Correctness", "")).strip() != "Correct":
+        return ""
+    if str(example.get("Groundedness", "")).strip() not in ("Grounded", "Correct"):
+        return ""
+    q = example.get("Question")
+    r = example.get("Response")
+    if not (isinstance(q, str) and q.strip() and isinstance(r, str) and r.strip()):
+        return ""
+    return render_chat([
+        {"role": "user", "content": q.strip()},
+        {"role": "assistant", "content": r.strip()},
+    ])
+
+
+def format_sft_qa_abstention(example: dict, state: dict | None = None) -> str:
+    """`Nemotron-RL-QA-Abstention-v1`: grounded answers + explicit abstentions."""
+    msgs = example.get("messages")
+    ans = example.get("answer")
+    if isinstance(msgs, list) and msgs and isinstance(ans, str) and ans.strip():
+        full_msgs = [dict(m) for m in msgs if isinstance(m, dict)]
+        if full_msgs and full_msgs[-1].get("role") != "assistant":
+            full_msgs.append({"role": "assistant", "content": ans.strip()})
+        rendered = format_sft({"messages": full_msgs})
+        if rendered:
+            return rendered
+    q = example.get("question")
+    if isinstance(q, str) and q.strip() and isinstance(ans, str) and ans.strip():
+        return render_chat([
+            {"role": "user", "content": q.strip()},
+            {"role": "assistant", "content": ans.strip()},
+        ])
+    return ""
+
+
 FORMAT_FN_PRETRAIN["sft"] = format_sft
+FORMAT_FN_PRETRAIN["sft_opencodereasoning2"] = format_sft_opencodereasoning2
+FORMAT_FN_PRETRAIN["sft_countdown_backtrack"] = format_sft_countdown_backtrack
+FORMAT_FN_PRETRAIN["sft_legal_rag_grounded"] = format_sft_legal_rag_grounded
+FORMAT_FN_PRETRAIN["sft_qa_abstention"] = format_sft_qa_abstention
 
 
 def assistant_labels(

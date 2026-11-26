@@ -23,9 +23,16 @@ from __future__ import annotations
 import json
 import re
 
-from osrt.tokenizer_contract import OSTINATO_SPECIAL_TOKENS
+from osrt.tokenizer_contract import (
+    OSTINATO_RESERVED_MARKER_ALIASES,
+    OSTINATO_SPECIAL_TOKENS,
+)
 
 OSRT_MARKERS: tuple[str, ...] = OSTINATO_SPECIAL_TOKENS
+_ENCODABLE_MARKERS: tuple[str, ...] = (
+    *OSRT_MARKERS,
+    *tuple(OSTINATO_RESERVED_MARKER_ALIASES.keys()),
+)
 
 SYSTEM = "<|system|>"
 USER = "<|user|>"
@@ -36,6 +43,12 @@ TOOL_CALL_END = "<|/tool_call|>"
 TOOL_RESULT = "<|tool_result|>"
 TOOL_RESULT_END = "<|/tool_result|>"
 IMAGE = "<|image|>"
+UNTRUSTED = "<|untrusted|>"
+UNTRUSTED_END = "<|/untrusted|>"
+PLAN = "<|plan|>"
+PLAN_END = "<|/plan|>"
+CONFESSION = "<|confession|>"
+CONFESSION_END = "<|/confession|>"
 
 # Role spellings seen across the mix: ShareGPT (`human`/`gpt`), Gemini-style
 # (`model`), OpenAI/Hermes tool roles (`tool`/`function`/`observation`), and
@@ -286,12 +299,15 @@ def render_chat(
 # Longest first so no marker can shadow another (none is a prefix of another
 # today, but the sort makes that a non-assumption).
 _MARKER_RE = re.compile(
-    "|".join(re.escape(m) for m in sorted(OSRT_MARKERS, key=len, reverse=True))
+    "|".join(re.escape(m) for m in sorted(_ENCODABLE_MARKERS, key=len, reverse=True))
 )
 
 
 def _marker_id(tok, marker: str) -> int:
     tid = tok.convert_tokens_to_ids(marker)
+    is_unk = tid is None or tid == tok.unk_token_id
+    if is_unk and marker in OSTINATO_RESERVED_MARKER_ALIASES:
+        tid = tok.convert_tokens_to_ids(OSTINATO_RESERVED_MARKER_ALIASES[marker])
     if tid is None or (tid == tok.unk_token_id and marker != "<|unknown|>"):
         raise ValueError(
             f"tokenizer {getattr(tok, 'name_or_path', tok)!r} has no single id "

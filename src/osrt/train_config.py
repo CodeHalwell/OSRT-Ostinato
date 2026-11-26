@@ -802,7 +802,10 @@ class SFTProbeConfig:
                 for d in self.datasets]
 
     def holdout_datasets(self) -> list[dict]:
-        return [dict(d) for d in self.datasets]
+        return [
+            {**d, "take": self.holdout_rows}
+            for d in self.datasets
+        ]
 
     def tokens_per_step(self) -> int:
         return self.seq_len * self.batch_size * self.grad_accum_steps
@@ -998,15 +1001,19 @@ class FullSFTConfig(PretrainConfig):
                      format="sft", weight=0.08, max_tokens=4096, skip=500),
                 dict(name="hermes-function-calling",
                      hf_id="NousResearch/hermes-function-calling-v1",
+                     hf_config="func_calling",
                      format="sft", weight=0.06, max_tokens=4096, skip=500),
             ],
         },
     }
 
     def holdout_datasets(self) -> list[dict]:
-        """First `holdout_rows` rows of each SFT source (never seen in training)."""
+        """First `holdout_rows` rows of each SFT source, disjoint from train."""
         return [
-            {k: v for k, v in d.items() if k != "skip"}
+            {
+                **{k: v for k, v in d.items() if k != "skip"},
+                "take": int(d.get("skip", self.holdout_rows)),
+            }
             for d in self.phases["sft"]["datasets"]
         ]
 
@@ -1032,8 +1039,19 @@ class VisionAlignConfig:
     log_interval: int = 25
     wandb_run_name: str = "osrt-v7-vision-align"
     datasets: tuple[dict, ...] = (
-        dict(name="pixmo-cap", hf_id="allenai/pixmo-cap", weight=0.60),
-        dict(name="llava-recap", hf_id="lmms-lab/LLaVA-ReCap-558K", weight=0.40),
+        dict(name="llava-recap", hf_id="lmms-lab/LLaVA-ReCap-558K", weight=0.60),
+        dict(
+            name="cauldron-ocrvqa",
+            hf_id="HuggingFaceM4/the_cauldron",
+            hf_config="ocrvqa",
+            weight=0.20,
+        ),
+        dict(
+            name="cauldron-ai2d",
+            hf_id="HuggingFaceM4/the_cauldron",
+            hf_config="ai2d",
+            weight=0.20,
+        ),
     )
 
 
@@ -1059,7 +1077,306 @@ class VisionSFTConfig:
     log_interval: int = 25
     wandb_run_name: str = "osrt-v7-vision-sft"
     multimodal_datasets: tuple[dict, ...] = (
-        dict(name="the-cauldron", hf_id="HuggingFaceM4/the_cauldron", weight=0.30),
-        dict(name="pixmo-docs", hf_id="allenai/pixmo-docs", weight=0.20),
+        dict(
+            name="cauldron-docvqa",
+            hf_id="HuggingFaceM4/the_cauldron",
+            hf_config="docvqa",
+            weight=0.20,
+        ),
+        dict(
+            name="cauldron-chartqa",
+            hf_id="HuggingFaceM4/the_cauldron",
+            hf_config="chartqa",
+            weight=0.15,
+        ),
+        dict(
+            name="cauldron-finqa",
+            hf_id="HuggingFaceM4/the_cauldron",
+            hf_config="finqa",
+            weight=0.15,
+        ),
+        dict(
+            name="cauldron-tatqa",
+            hf_id="HuggingFaceM4/the_cauldron",
+            hf_config="tat_qa",
+            weight=0.15,
+        ),
+        dict(
+            name="cauldron-infovqa",
+            hf_id="HuggingFaceM4/the_cauldron",
+            hf_config="infographic_vqa",
+            weight=0.10,
+        ),
+        dict(
+            name="pixmo-docs-charts",
+            hf_id="allenai/pixmo-docs",
+            hf_config="charts",
+            weight=0.15,
+        ),
+        dict(
+            name="pixmo-docs-tables",
+            hf_id="allenai/pixmo-docs",
+            hf_config="tables",
+            weight=0.10,
+        ),
     )
     text_replay_weight: float = 0.50
+
+
+_MIDTRAIN_V5_DATASETS: list[dict] = [
+    # 1. Math & Formal Logic (0.20)
+    dict(name="nemotron-cc-math-4plus", hf_id="nvidia/Nemotron-CC-Math-v1",
+         hf_config="4plus", weight=0.05),
+    dict(name="nemotron-cc-math-mind", hf_id="nvidia/Nemotron-CC-Math-v1",
+         hf_config="4plus_MIND", weight=0.03),
+    dict(name="nemotron-mind", hf_id="nvidia/Nemotron-MIND", weight=0.02),
+    dict(name="finemath-4plus", hf_id="HuggingFaceTB/finemath",
+         hf_config="finemath-4plus", weight=0.03),
+    dict(name="nemotron-math-textbooks",
+         hf_id="nvidia/Nemotron-Pretraining-Specialized-v1",
+         hf_config="Nemotron-Pretraining-Math-Textbooks", weight=0.02),
+    dict(name="nemotron-formal-logic",
+         hf_id="nvidia/Nemotron-Pretraining-Specialized-v1.1",
+         hf_config="Nemotron-Pretraining-Formal-Logic", weight=0.02),
+    dict(name="openmathinstruct-2", hf_id="nvidia/OpenMathInstruct-2",
+         format="openmath_instruct2", weight=0.03),
+    # 2. Multi-Lang Code & SQL (0.20)
+    dict(name="stack-v3", hf_id="HuggingFaceCode/stack-v3-train",
+         format="stack_v3", weight=0.06),
+    dict(name="opencodeinstruct", hf_id="nvidia/OpenCodeInstruct",
+         format="io_pair", weight=0.04,
+         filter={"average_test_score": ["1.0", "1", "1.00", 1.0, 1]}),
+    dict(name="nemotron-code-concepts",
+         hf_id="nvidia/Nemotron-Pretraining-Specialized-v1.1",
+         hf_config="Nemotron-Pretraining-Code-Concepts", weight=0.03),
+    dict(name="nemotron-code-syn-qa",
+         hf_id="nvidia/Nemotron-Pretraining-Code-v2",
+         hf_config="Synthetic-Question-Answering", weight=0.02),
+    dict(name="nemotron-code-review",
+         hf_id="nvidia/Nemotron-Pretraining-Code-v2",
+         hf_config="Synthetic-Code-Review", weight=0.02),
+    dict(name="nemotron-scientific-coding",
+         hf_id="nvidia/Nemotron-Pretraining-Specialized-v1",
+         hf_config="Nemotron-Pretraining-Scientific-Coding", weight=0.01),
+    dict(name="synthetic-text-to-sql",
+         hf_id="gretelai/synthetic_text_to_sql", weight=0.02),
+    # 3. Legal, UK/EU & Privacy (0.14 — Parquet-native, excludes LegalBench-CUAD-v2)
+    dict(name="nemotron-legal-casehold",
+         hf_id="nvidia/Nemotron-Pretraining-Legal-v1",
+         hf_config="Nemotron-Pretraining-Legal-CaseHOLD", weight=0.03),
+    dict(name="nemotron-legal-ecfr",
+         hf_id="nvidia/Nemotron-Pretraining-Legal-v1",
+         hf_config="Nemotron-Pretraining-Legal-eCFR-QA", weight=0.02),
+    dict(name="uk-hansard", hf_id="common-pile/uk_hansard", weight=0.03),
+    dict(name="lexglue-eurlex", hf_id="coastalcph/lex_glue",
+         hf_config="eurlex", weight=0.02),
+    dict(name="regulations-filtered",
+         hf_id="common-pile/regulations_filtered", weight=0.01),
+    dict(name="caselaw-filtered",
+         hf_id="common-pile/caselaw_access_project_filtered", weight=0.02),
+    dict(name="nemotron-pii", hf_id="nvidia/Nemotron-PII",
+         split="train", weight=0.01),
+    # 4. Finance, Economics & Tables (0.14 — Parquet-native)
+    dict(name="nemotron-finance-v1",
+         hf_id="nvidia/Nemotron-SpecializedDomains-Finance-v1",
+         jsonl_files="data/train.jsonl", weight=0.04),
+    dict(name="nemotron-economics",
+         hf_id="nvidia/Nemotron-Pretraining-Specialized-v1.1",
+         hf_config="Nemotron-Pretraining-Economics", weight=0.03),
+    dict(name="finance-instruct-500k",
+         hf_id="Josephgflowers/Finance-Instruct-500k", weight=0.04),
+    dict(name="flare-finqa", hf_id="ChanceFocus/flare-finqa",
+         split="train", weight=0.03),
+    # 5. STEM & Biomedical (0.12)
+    dict(name="nemotron-stem-sft",
+         hf_id="nvidia/Nemotron-Pretraining-Specialized-v1",
+         hf_config="Nemotron-Pretraining-STEM-SFT", weight=0.03),
+    dict(name="nemotron-rqa",
+         hf_id="nvidia/Nemotron-Pretraining-Specialized-v1",
+         hf_config="Nemotron-Pretraining-RQA", weight=0.03),
+    dict(name="arxiv-filtered",
+         hf_id="common-pile/arxiv_papers_filtered", weight=0.02),
+    dict(name="pubmed-filtered",
+         hf_id="common-pile/pubmed_filtered", weight=0.02),
+    dict(name="stackexchange",
+         hf_id="common-pile/stackexchange_filtered", weight=0.02),
+    # 6. General Web & Synthetic Rephrases (0.12)
+    dict(name="fineweb-edu", hf_id="HuggingFaceFW/fineweb-edu", weight=0.04),
+    dict(name="nemotron-cc-hq-syn", hf_id="nvidia/Nemotron-CC-v2.1",
+         hf_config="High-Quality-Synthetic", weight=0.04),
+    dict(name="nemotron-cc-dqa", hf_id="nvidia/Nemotron-CC-v2.1",
+         hf_config="High-Quality-DQA", weight=0.02),
+    dict(name="nemotron-fact-seeking",
+         hf_id="nvidia/Nemotron-Pretraining-Specialized-v1.2",
+         hf_config="Nemotron-Pretraining-Fact-Seeking", weight=0.02),
+    # 7. Long Structured PDFs (0.08)
+    dict(name="finepdfs-edu", hf_id="HuggingFaceFW/finepdfs-edu",
+         hf_config="eng_Latn", max_tokens=8192, weight=0.08),
+]
+
+
+class MidtrainV5Config(MidtrainConfig):
+    """Widened 7-pillar midtrain: 20k-step 4K plateau + 3k-step 8K WSD cooldown.
+
+    Phase 1 (`midtrain_v5`, steps 0..20,000) holds flat peak LR at seq_len=4096;
+    Phase 2 (`cooldown_8k`, steps 20,000..23,000) aligns `wsd_decay_frac` with
+    `seq_len=8192` at constant 270,336 tokens/step.
+    """
+
+    _total_steps: int = 23_000
+    warmup_steps: int = 300
+    wsd_decay_frac: float = 3_000 / 23_000
+    dataloader_num_workers: int = 0
+    wandb_run_name: str = "osrt-v7-midtrain-v5"
+
+    _phase_spec: dict = {  # noqa: RUF012
+        "midtrain_v5": {
+            "frac": 20_000 / 23_000,
+            "seq_len": 4096,
+            "batch_size": 6,
+            "grad_accum_steps": 11,
+            "datasets": _MIDTRAIN_V5_DATASETS,
+        },
+        "cooldown_8k": {
+            "frac": 3_000 / 23_000,
+            "seq_len": 8192,
+            "batch_size": 3,
+            "grad_accum_steps": 11,
+            "datasets": _MIDTRAIN_V5_DATASETS,
+        },
+    }
+
+
+class FullSFTV2Config(FullSFTConfig):
+    """Broadened 8K SFT v2: co-resident long-output (`LongWriter-6k`, `LongCite-45k`),
+    tool restraint (`When2Call`), `Chat-v3` (`instruction_following`), grounded
+    finance, EU multilingual, short-think backtracking (`max_think_tokens=2048`),
+    balanced QA abstention, anti-sycophancy, and `<|untrusted|>` safety.
+    """
+
+    _total_steps: int = 3_000
+    warmup_steps: int = 150
+    eval_seq_len: int = 8192
+    eval_batch_size: int = 3
+    wandb_run_name: str = "osrt-v7-full-sft-v2"
+
+    _phase_spec: dict = {  # noqa: RUF012
+        "sft": {
+            "frac": 1.0,
+            "seq_len": 8192,
+            "batch_size": 3,
+            "grad_accum_steps": 11,
+            "datasets": [
+                # 1. System-Conditioned General & Constraint IF (0.15)
+                dict(name="dolci-instruct", hf_id="allenai/Dolci-Instruct-SFT",
+                     format="sft", weight=0.08, max_tokens=8192, skip=500),
+                dict(name="nemotron-if-chat-v3",
+                     hf_id="nvidia/Nemotron-SFT-Instruction-Following-Chat-v3",
+                     jsonl_files="data/instruction_following.jsonl",
+                     format="sft", weight=0.04, max_tokens=8192, skip=500),
+                dict(name="smoltalk2-personas-if", hf_id="HuggingFaceTB/smoltalk2",
+                     hf_config="SFT",
+                     split="tulu_3_sft_personas_instruction_following_no_think",
+                     format="sft", weight=0.03, max_tokens=8192, skip=500),
+                # 2. Long-Context & Co-Resident Long-Output Generation (0.12)
+                dict(name="longwriter-6k", hf_id="zai-org/LongWriter-6k",
+                     format="sft", weight=0.05, max_tokens=8192,
+                     no_split_pack=True, skip=200),
+                dict(name="longcite-45k", hf_id="zai-org/LongCite-45k",
+                     format="sft", weight=0.04, max_tokens=8192,
+                     no_split_pack=True, skip=200),
+                dict(name="nemotron-long-transduction",
+                     hf_id="nvidia/Nemotron-SFT-Long-Context-Transduction-v1",
+                     format="sft", weight=0.03, max_tokens=8192,
+                     no_split_pack=True, skip=200),
+                # 3. Multi-Turn Tool Use, Terminal & Tool Restraint (0.16)
+                dict(name="when2call-sft", hf_id="nvidia/When2Call",
+                     hf_config="train_sft",
+                     format="sft", weight=0.04, max_tokens=4096, skip=200),
+                dict(name="nemotron-agentic-v2",
+                     hf_id="nvidia/Nemotron-SFT-Agentic-v2",
+                     jsonl_files="data/tool_calling.jsonl",
+                     format="sft", weight=0.04, max_tokens=8192, skip=500),
+                dict(name="hermes-function-calling",
+                     hf_id="NousResearch/hermes-function-calling-v1",
+                     hf_config="func_calling",
+                     format="sft", weight=0.03, max_tokens=8192, skip=500),
+                dict(name="xlam-function-calling",
+                     hf_id="Salesforce/xlam-function-calling-60k",
+                     format="sft", weight=0.02, max_tokens=4096, skip=500),
+                dict(name="nemotron-terminal-easy",
+                     hf_id="nvidia/Nemotron-Terminal-Corpus",
+                     hf_config="skill_based_easy",
+                     format="sft", weight=0.03, max_tokens=8192, skip=200),
+                # 4. Concise Code & SQL (0.14)
+                dict(name="opencodeinstruct", hf_id="nvidia/OpenCodeInstruct",
+                     format="sft", weight=0.08, max_tokens=4096, skip=500,
+                     filter={"average_test_score": ["1.0", "1", "1.00", 1.0, 1]}),
+                dict(name="opc-educational", hf_id="OpenCoder-LLM/opc-sft-stage2",
+                     hf_config="educational_instruct",
+                     format="sft", weight=0.03, max_tokens=4096, skip=200),
+                dict(name="synthetic-text-to-sql",
+                     hf_id="gretelai/synthetic_text_to_sql",
+                     format="sft", weight=0.03, max_tokens=4096, skip=200),
+                # 5. Regulated Finance, Grounded Legal & EU Multilingual (0.14)
+                dict(name="nemotron-finance-doc-grounded",
+                     hf_id="nvidia/Nemotron-SFT-Finance-Document-Grounded-Reasoning-v1",
+                     jsonl_files="final_result_sft_kept.jsonl",
+                     format="sft", weight=0.05, max_tokens=8192,
+                     max_think_tokens=2048, skip=200),
+                dict(name="nemotron-agentic-finance",
+                     hf_id="nvidia/Nemotron-SFT-Agentic-Finance-v1",
+                     format="sft", weight=0.03, max_tokens=8192,
+                     max_think_tokens=2048, skip=200),
+                dict(name="legal-rag-grounded",
+                     hf_id="reglab/legal_rag_hallucinations",
+                     format="sft_legal_rag_grounded",
+                     weight=0.02, max_tokens=8192, skip=100),
+                dict(name="nemotron-multilingual-fr",
+                     hf_id="nvidia/Nemotron-SFT-Multilingual-v1",
+                     jsonl_files="data/super-v3_stem_fr_translated_postedit_final.jsonl",
+                     format="sft", weight=0.02, max_tokens=8192,
+                     max_think_tokens=3072, skip=200),
+                dict(name="nemotron-multilingual-de",
+                     hf_id="nvidia/Nemotron-SFT-Multilingual-v1",
+                     jsonl_files="data/super-v3_math_de_translated_final.jsonl",
+                     format="sft", weight=0.02, max_tokens=8192,
+                     max_think_tokens=3072, skip=200),
+                # 6. Verified Short-Think (`<=2048` tok) & Backtracking (0.13)
+                dict(name="acereason-sft", hf_id="nvidia/AceReason-1.1-SFT",
+                     format="sft", weight=0.04, max_tokens=4096,
+                     max_think_tokens=2048, skip=500),
+                dict(name="openr1-math",
+                     hf_id="open-r1/OpenR1-Math-220k",
+                     hf_config="default",
+                     format="sft", weight=0.03, max_tokens=4096,
+                     max_think_tokens=2048, skip=500),
+                dict(name="openmathinstruct-2", hf_id="nvidia/OpenMathInstruct-2",
+                     format="sft", weight=0.04, max_tokens=4096, skip=500),
+                dict(name="countdown-backtracking",
+                     hf_id="yangxw/countdown-backtracking",
+                     format="sft_countdown_backtrack",
+                     weight=0.02, max_tokens=4096,
+                     max_think_tokens=2048, skip=200),
+                # 7. Grounded Truthfulness, QA Abstention & Anti-Sycophancy (0.10)
+                dict(name="anti-sycophancy",
+                     hf_id="DataCreatorAI/Anti-Sycophancy-DPO",
+                     format="sft", weight=0.05, max_tokens=4096, skip=100),
+                dict(name="nemotron-qa-abstention",
+                     hf_id="nvidia/Nemotron-RL-QA-Abstention-v1",
+                     format="sft_qa_abstention",
+                     weight=0.05, max_tokens=4096, skip=150),
+                # 8. Safety & Benign Over-Refusal Cure (0.06)
+                dict(name="nemotron-safety-v2",
+                     hf_id="nvidia/Nemotron-SFT-Safety-v2",
+                     jsonl_files="data/train.jsonl",
+                     format="sft", weight=0.04, max_tokens=4096,
+                     max_think_tokens=2048, skip=200),
+                dict(name="smoltalk2-systemchats",
+                     hf_id="HuggingFaceTB/smoltalk2",
+                     hf_config="SFT",
+                     split="smoltalk_smollm3_systemchats_30k_no_think",
+                     format="sft", weight=0.02, max_tokens=4096, skip=200),
+            ],
+        },
+    }

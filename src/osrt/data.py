@@ -26,7 +26,9 @@ from __future__ import annotations
 
 import copy
 import functools
+import json
 import random
+import re
 import time
 from dataclasses import dataclass
 
@@ -475,19 +477,29 @@ def _messages_to_chat(msgs: object) -> str:
     """`messages` / `conversations` -> canonical chat text ("" if unusable).
 
     Accepts both {role, content} and ShareGPT {from, value} entries; role
-    aliases (human/gpt/model) are resolved by `render_chat`.
+    aliases (human/gpt/model) are resolved by `render_chat`. Strips an empty
+    leading `system` message (common in NVIDIA Nemotron JSONL exports).
     """
     if not isinstance(msgs, list):
         return ""
     norm: list[dict] = []
-    for m in msgs:
+    for idx, m in enumerate(msgs):
         if not isinstance(m, dict):
             return ""
-        norm.append({
-            "role": m.get("role", m.get("from")),
-            "content": m.get("content", m.get("value")),
-        })
+        role = m.get("role", m.get("from"))
+        content = m.get("content", m.get("value"))
+        if (
+            idx == 0
+            and isinstance(role, str)
+            and role.strip().lower() == "system"
+            and (content is None or (isinstance(content, str) and not content.strip()))
+        ):
+            continue
+        norm.append({"role": role, "content": content})
     return render_chat(norm)
+
+
+_THINK_SPAN_RE = re.compile(r"<\|think\|>(.*?)<\|/think\|>", re.S)
 
 
 def _extract_text(example: dict) -> tuple[str, str]:
@@ -501,6 +513,38 @@ def _extract_text(example: dict) -> tuple[str, str]:
     # Conversations format (OpenHermes, SlimOrca, ShareGPT)
     if "conversations" in example:
         return _messages_to_chat(example["conversations"]), "conversations"
+
+    # Explicit user/assistant (+ optional system) columns (e.g. Finance-Instruct)
+    if "user" in example and "assistant" in example:
+        u, a = example["user"], example["assistant"]
+        if not (isinstance(u, str) and u.strip() and isinstance(a, str) and a.strip()):
+            return "", "user_assistant"
+        msgs = [{"role": "user", "content": u}, {"role": "assistant", "content": a}]
+        sys_p = example.get("system")
+        if isinstance(sys_p, str) and sys_p.strip():
+            msgs.insert(0, {"role": "system", "content": sys_p})
+        return render_chat(msgs), "user_assistant"
+
+    # SQL prompt + context + sql (e.g. gretelai/synthetic_text_to_sql)
+    if "sql_prompt" in example and "sql" in example:
+        sp, sq = example["sql_prompt"], example["sql"]
+        valid_pair = (
+            isinstance(sp, str) and sp.strip()
+            and isinstance(sq, str) and sq.strip()
+        )
+        if not valid_pair:
+            return "", "sql_pair"
+        ctx = example.get("sql_context")
+        expl = example.get("sql_explanation")
+        user_txt = (
+            f"{sp.strip()}\n\nSchema:\n{ctx.strip()}"
+            if isinstance(ctx, str) and ctx.strip()
+            else sp.strip()
+        )
+        ans_txt = f"```sql\n{sq.strip()}\n```"
+        if isinstance(expl, str) and expl.strip():
+            ans_txt = f"{ans_txt}\n\n{expl.strip()}"
+        return _chat(user_txt, ans_txt), "sql_pair"
 
     # Code format (content column)
     if "content" in example:
@@ -518,10 +562,31 @@ def _extract_text(example: dict) -> tuple[str, str]:
             user = f"{instr.rstrip()}\n{inp.strip()}"
         return _chat(user, out), "instruction_output"
 
-    # Plain text
+    # Query/answer or prompt/response (e.g. flare-finqa, LongCite)
+    if "query" in example and "answer" in example:
+        q, a = example["query"], example["answer"]
+        if isinstance(q, str) and q.strip() and isinstance(a, str) and a.strip():
+            return _chat(q, a), "query_answer"
+        return "", "query_answer"
+    if "prompt" in example and "response" in example:
+        p, r = example["prompt"], example["response"]
+        if (
+            isinstance(p, str)
+            and p.strip()
+            and isinstance(r, str)
+            and r.strip()
+            and r.strip() != "None"
+        ):
+            return _chat(p, r), "prompt_response"
+        return "", "prompt_response"
+
+    # Plain text (lowercase `text` or uppercase `Text` e.g. Nemotron-MIND)
     if "text" in example:
         t = example["text"]
         return (t if isinstance(t, str) else ""), "text"
+    if "Text" in example:
+        t = example["Text"]
+        return (t if isinstance(t, str) else ""), "Text"
 
     return "", "none"
 
@@ -566,6 +631,8 @@ def process_row(
             )
     path = f"format:{fmt}" if fmt else "extract:?"
     try:
+        if isinstance(example, dict) and "_raw_json" in example:
+            example = json.loads(example["_raw_json"])
         if not isinstance(example, dict):
             return RowResult(None, "error", path, "",
                              TypeError(f"row is {type(example).__name__}, not dict"))
@@ -578,6 +645,11 @@ def process_row(
             path = f"extract:{branch}"
         if not isinstance(text, str) or not text.strip():
             return RowResult(None, "empty", path, "")
+        max_think = ds_cfg.get("max_think_tokens")
+        if max_think and "<|think|>" in text:
+            for tm in _THINK_SPAN_RE.finditer(text):
+                if len(encode_with_markers(tok, tm.group(1))) > max_think:
+                    return RowResult(None, "max_think_tokens", path, text)
         tokens = encode_with_markers(tok, text)
         max_tok = ds_cfg.get("max_tokens")
         if max_tok and len(tokens) > max_tok:
@@ -889,19 +961,54 @@ class TokenStream(IterableDataset):
             hit exactly that: cell A worked, cell B's load_dataset raised
             "Cannot send a request, as the client has been closed")."""
             ds_cfg = self.dataset_configs[i]
+            jsonl_files = ds_cfg.get("jsonl_files")
             load_kwargs = {
                 "split": ds_cfg.get("split", "train"),
                 "streaming": True,
             }
             if ds_cfg.get("hf_config"):
                 load_kwargs["name"] = ds_cfg["hf_config"]
+            if ds_cfg.get("data_files"):
+                load_kwargs["data_files"] = ds_cfg["data_files"]
             last_exc = None
             for attempt in range(1, 6):  # 5 attempts max
                 try:
-                    ds = load_dataset(ds_cfg["hf_id"], **load_kwargs)
+                    if jsonl_files:
+                        from datasets import IterableDataset as HFIterableDataset
+                        from huggingface_hub import HfFileSystem
+
+                        rel_list = (
+                            [jsonl_files]
+                            if isinstance(jsonl_files, str)
+                            else list(jsonl_files)
+                        )
+                        repo_id = ds_cfg["hf_id"]
+
+                        def _gen_raw_jsonl(
+                            files: list[str] = rel_list,
+                            rid: str = repo_id,
+                        ):
+                            fs = HfFileSystem()
+                            for rel in files:
+                                with fs.open(
+                                    f"datasets/{rid}/{rel.lstrip('/')}",
+                                    "r",
+                                    encoding="utf-8",
+                                ) as fh:
+                                    for ln in fh:
+                                        s = ln.strip()
+                                        if s:
+                                            yield {"_raw_json": s}
+
+                        ds = HFIterableDataset.from_generator(_gen_raw_jsonl)
+                    else:
+                        ds = load_dataset(ds_cfg["hf_id"], **load_kwargs)
                     skip_n = ds_cfg.get("skip", 0)
                     if skip_n > 0:
                         ds = ds.skip(skip_n)
+                    take_n = ds_cfg.get("take", 0)
+                    if take_n and take_n > 0:
+                        ds = ds.take(take_n)
                     return ds
                 except Exception as exc:  # noqa: BLE001
                     last_exc = exc
@@ -1201,6 +1308,17 @@ class TokenStream(IterableDataset):
                     )
 
             tokens = res.tokens
+            # Keep prompt + long answer co-resident in one window for long-output
+            # sources (`no_split_pack=True`) by flushing any partial buffer tail
+            # with EOS tokens (masked to IGNORE_INDEX in SFTStream).
+            if (
+                ds_cfg_i.get("no_split_pack")
+                and 0 < len(buffer) < self.seq_len
+                and len(buffer) + len(tokens) + 1 > self.seq_len
+                and len(tokens) <= self.seq_len
+            ):
+                pad_needed = self.seq_len - len(buffer)
+                buffer.extend([eos_id] * pad_needed)
             buffer.extend(tokens)
             buffer.append(eos_id)
             # Record token count for the debt-based sampler. We count

@@ -1,0 +1,904 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>OSRT-Ostinato · Local Chat Studio</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.10.0/build/styles/github-dark.min.css" crossorigin="anonymous" />
+<script defer src="https://cdn.jsdelivr.net/npm/marked@14.1.2/marked.min.js" crossorigin="anonymous"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.10.0/build/highlight.min.js" crossorigin="anonymous"></script>
+<style>
+  :root {
+    --bg: #0b0d12;
+    --panel: #11151e;
+    --panel-2: #171c28;
+    --panel-3: #1e2535;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.15);
+    --text: #e8ecf4;
+    --text-soft: #cfd6e6;
+    --muted: #8b95a8;
+    --faint: #596275;
+    --accent: #7c9bff;
+    --accent-soft: rgba(124, 155, 255, 0.14);
+    --amber: #f5b95f;
+    --amber-soft: rgba(245, 185, 95, 0.13);
+    --green: #4fd18b;
+    --green-soft: rgba(79, 209, 139, 0.13);
+    --danger: #ff6b7a;
+    --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 14.5px; line-height: 1.62;
+    -webkit-font-smoothing: antialiased;
+  }
+  .app { display: flex; height: 100vh; overflow: hidden; }
+
+  /* Sidebar */
+  .sidebar {
+    width: 320px; min-width: 320px;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    display: flex; flex-direction: column;
+    overflow-y: auto; padding: 18px 16px; gap: 16px;
+    transition: margin-left 0.2s ease;
+  }
+  .sidebar.collapsed { margin-left: -320px; }
+  .brand {
+    display: flex; align-items: center; justify-content: space-between;
+    padding-bottom: 12px; border-bottom: 1px solid var(--border);
+  }
+  .brand-title { font-weight: 650; font-size: 15.5px; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; }
+  .dot-live {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--green);
+    box-shadow: 0 0 10px var(--green);
+  }
+  .badge {
+    font-family: var(--mono); font-size: 11px; padding: 2px 7px;
+    border-radius: 999px; background: var(--accent-soft); color: var(--accent);
+    border: 1px solid rgba(124, 155, 255, 0.25);
+  }
+  .meta-card {
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 10px; padding: 10px 12px; font-size: 12px; color: var(--muted);
+    display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px;
+  }
+  .meta-card div strong { color: var(--text); font-family: var(--mono); font-weight: 500; display: block; font-size: 12px; }
+
+  .ctrl-group { display: flex; flex-direction: column; gap: 6px; }
+  .ctrl-label {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 11.5px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em;
+  }
+  .ctrl-val { font-family: var(--mono); color: var(--accent); font-weight: 500; text-transform: none; }
+
+  .loop-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 5px; }
+  .loop-btn {
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+    border-radius: 7px; padding: 7px 0; font-family: var(--mono); font-size: 12.5px;
+    cursor: pointer; transition: all 0.12s;
+  }
+  .loop-btn:hover { border-color: var(--border-strong); color: var(--text); }
+  .loop-btn.active {
+    background: var(--accent-soft); border-color: var(--accent); color: var(--text); font-weight: 600;
+  }
+  .sub-hint { font-size: 11.5px; color: var(--faint); line-height: 1.35; }
+
+  select, textarea, input[type="number"] {
+    width: 100%; background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; font-family: var(--sans); font-size: 13px;
+    outline: none;
+  }
+  select:focus, textarea:focus { border-color: var(--accent); }
+  textarea.mono { font-family: var(--mono); font-size: 11.5px; line-height: 1.45; }
+  input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; margin: 2px 0; }
+  .toggle-row {
+    display: flex; align-items: center; justify-content: space-between;
+    background: var(--panel-2); border: 1px solid var(--border);
+    padding: 8px 11px; border-radius: 8px; font-size: 13px; cursor: pointer;
+  }
+  .toggle-row input { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; }
+
+  /* Main column */
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .topbar {
+    height: 52px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 18px; background: rgba(11, 13, 18, 0.85); backdrop-filter: blur(8px);
+  }
+  .topbar-left { display: flex; align-items: center; gap: 10px; }
+  .icon-btn {
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+    border-radius: 8px; padding: 6px 11px; font-size: 12.5px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; transition: all 0.12s;
+  }
+  .icon-btn:hover { color: var(--text); border-color: var(--border-strong); }
+  .live-stats {
+    font-family: var(--mono); font-size: 12px; color: var(--muted);
+    display: flex; align-items: center; gap: 14px;
+  }
+  .live-stats span strong { color: var(--green); font-weight: 600; }
+
+  /* Chat scroll */
+  .chat-scroll {
+    flex: 1; overflow-y: auto; padding: 28px 22px 22px;
+    display: flex; flex-direction: column; gap: 22px;
+  }
+  .chat-inner {
+    width: 100%; max-width: 840px; margin: 0 auto;
+    display: flex; flex-direction: column; gap: 22px;
+  }
+  .empty-state { margin: 5vh auto 0; max-width: 680px; text-align: center; }
+  .empty-state h1 { font-size: 24px; font-weight: 650; margin: 0 0 8px; letter-spacing: -0.02em; }
+  .empty-state p { color: var(--muted); margin: 0 0 24px; font-size: 14px; }
+  .starter-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; text-align: left; }
+  .starter {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 11px;
+    padding: 13px 14px; cursor: pointer; transition: all 0.14s;
+  }
+  .starter:hover { border-color: var(--accent); background: var(--panel-2); transform: translateY(-1px); }
+  .starter-tag {
+    font-family: var(--mono); font-size: 10.5px; text-transform: uppercase;
+    color: var(--accent); margin-bottom: 4px; letter-spacing: 0.04em;
+  }
+  .starter-title { font-weight: 600; font-size: 13.5px; margin-bottom: 3px; color: var(--text); }
+  .starter-desc { font-size: 12px; color: var(--muted); line-height: 1.4; }
+
+  .msg { display: flex; flex-direction: column; gap: 6px; }
+  .msg.user { align-items: flex-end; }
+  .msg.assistant, .msg.tool { align-items: flex-start; }
+
+  .msg-role {
+    font-size: 11.5px; font-weight: 600; color: var(--faint);
+    display: flex; align-items: center; gap: 8px; padding: 0 4px;
+  }
+  .bubble {
+    max-width: 100%; border-radius: 14px; padding: 14px 18px;
+    word-wrap: break-word; overflow-wrap: anywhere;
+  }
+  .msg.user .bubble {
+    background: #1c2742; border: 1px solid rgba(124, 155, 255, 0.25);
+    color: #f2f5fc; max-width: 82%; white-space: pre-wrap; padding: 11px 15px;
+  }
+  .msg.assistant .bubble {
+    background: var(--panel); border: 1px solid var(--border); width: 100%;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.22);
+  }
+  .msg.tool .bubble {
+    background: rgba(79, 209, 139, 0.07); border: 1px solid rgba(79, 209, 139, 0.25);
+    font-family: var(--mono); font-size: 12px; color: #bdeed2; width: 100%;
+  }
+
+  /* Full Markdown Typography (.md) */
+  .md { color: var(--text-soft); font-size: 14.5px; line-height: 1.66; }
+  .md > *:first-child { margin-top: 0 !important; }
+  .md > *:last-child { margin-bottom: 0 !important; }
+  .md h1, .md h2, .md h3, .md h4 {
+    color: var(--text); font-weight: 650; letter-spacing: -0.015em;
+    line-height: 1.3; margin: 18px 0 8px;
+  }
+  .md h1 { font-size: 19px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+  .md h2 { font-size: 17px; padding-bottom: 4px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); }
+  .md h3 { font-size: 15.2px; color: #f0f4ff; }
+  .md h4 { font-size: 14px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+  .md p { margin: 0 0 11px; }
+  .md strong { color: #ffffff; font-weight: 630; }
+  .md em { color: #dce3f2; }
+  .md a { color: var(--accent); text-decoration: none; }
+  .md a:hover { text-decoration: underline; }
+  .md ul, .md ol { margin: 6px 0 12px; padding-left: 22px; }
+  .md li { margin-bottom: 5px; padding-left: 2px; }
+  .md li::marker { color: var(--accent); }
+  .md li > p { margin-bottom: 5px; }
+  .md hr { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
+  .md blockquote {
+    margin: 10px 0; padding: 8px 14px;
+    border-left: 3px solid var(--accent);
+    background: rgba(124, 155, 255, 0.06);
+    border-radius: 0 8px 8px 0; color: var(--muted);
+  }
+  .md code:not(.hljs) {
+    font-family: var(--mono); font-size: 12.6px; color: #e2e9ff;
+    background: var(--panel-3); padding: 1.5px 6px; border-radius: 5px;
+    border: 1px solid var(--border);
+  }
+
+  /* GFM Tables */
+  .md table {
+    width: 100%; border-collapse: collapse; margin: 12px 0;
+    font-size: 13.5px; border: 1px solid var(--border-strong); border-radius: 8px; overflow: hidden;
+  }
+  .md th, .md td {
+    padding: 8px 12px; border: 1px solid var(--border); text-align: left;
+  }
+  .md th { background: var(--panel-2); color: var(--text); font-weight: 600; }
+  .md tr:nth-child(even) td { background: rgba(255, 255, 255, 0.018); }
+
+  /* Fenced Code Blocks */
+  .code-wrap {
+    margin: 12px 0; border-radius: 10px; overflow: hidden;
+    border: 1px solid var(--border-strong); background: #090c12;
+  }
+  .code-hdr {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 6px 12px; background: var(--panel-2); border-bottom: 1px solid var(--border);
+    font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+  }
+  .copy-btn {
+    background: transparent; border: 1px solid var(--border); color: var(--muted);
+    border-radius: 5px; padding: 2px 8px; font-size: 11px; cursor: pointer;
+  }
+  .copy-btn:hover { color: var(--text); border-color: var(--border-strong); }
+  .code-wrap pre {
+    margin: 0; padding: 13px 15px; overflow-x: auto;
+    font-family: var(--mono); font-size: 12.8px; line-height: 1.52; color: #dfe6f6;
+    background: transparent !important;
+  }
+  .code-wrap pre code.hljs { padding: 0; background: transparent !important; }
+
+  /* KaTeX Math Blocks */
+  .math-display {
+    margin: 12px 0; padding: 12px 16px; overflow-x: auto;
+    background: rgba(255, 255, 255, 0.025); border: 1px solid var(--border);
+    border-radius: 9px; text-align: center; color: var(--text);
+  }
+  .math-display .katex-display { margin: 0; }
+  .katex { font-size: 1.06em; color: #eef2ff; }
+  .boxed-pill {
+    display: inline-block; padding: 1px 8px; border-radius: 6px;
+    border: 1.5px solid var(--accent); background: var(--accent-soft);
+    color: #fff; font-weight: 650; font-family: var(--mono);
+  }
+
+  /* Think & Tool Cards */
+  details.think-box {
+    margin: 0 0 12px; background: rgba(255, 255, 255, 0.025);
+    border: 1px solid var(--border); border-radius: 9px; padding: 8px 12px;
+  }
+  details.think-box summary {
+    cursor: pointer; font-family: var(--mono); font-size: 12px; color: var(--muted); user-select: none;
+  }
+  details.think-box .think-body {
+    margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);
+    color: var(--muted); font-size: 13px; white-space: pre-wrap;
+  }
+
+  .tool-card {
+    margin: 10px 0; background: var(--amber-soft);
+    border: 1px solid rgba(245, 185, 95, 0.35); border-radius: 10px; padding: 11px 13px;
+  }
+  .tool-card-hdr {
+    display: flex; justify-content: space-between; align-items: center;
+    font-family: var(--mono); font-size: 12px; color: var(--amber); font-weight: 600;
+    margin-bottom: 7px;
+  }
+  .tool-card pre {
+    margin: 0; background: rgba(0, 0, 0, 0.35); border-radius: 7px;
+    padding: 8px 10px; font-family: var(--mono); font-size: 12px; color: var(--text);
+    overflow-x: auto;
+  }
+  .tool-actions { margin-top: 8px; display: flex; gap: 8px; align-items: center; }
+  .btn-amber {
+    background: var(--amber); color: #111; border: none; border-radius: 6px;
+    padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .btn-amber:hover { filter: brightness(1.07); }
+
+  .msg-footer {
+    display: flex; align-items: center; gap: 12px; padding: 0 4px;
+    font-family: var(--mono); font-size: 11px; color: var(--faint);
+  }
+  .msg-footer button {
+    background: none; border: none; color: var(--muted); font-size: 11px;
+    cursor: pointer; padding: 0; font-family: var(--sans);
+  }
+  .msg-footer button:hover { color: var(--text); text-decoration: underline; }
+
+  /* Composer */
+  .composer-wrap { padding: 12px 20px 18px; border-top: 1px solid var(--border); background: var(--bg); }
+  .composer {
+    max-width: 840px; margin: 0 auto; background: var(--panel);
+    border: 1px solid var(--border-strong); border-radius: 13px;
+    padding: 10px 12px; display: flex; gap: 10px; align-items: flex-end;
+  }
+  .composer:focus-within { border-color: var(--accent); }
+  .composer textarea {
+    border: none; background: transparent; padding: 4px; resize: none;
+    max-height: 200px; min-height: 28px; font-size: 14.5px; line-height: 1.45;
+  }
+  .send-btn {
+    background: var(--accent); color: #090d16; border: none; border-radius: 9px;
+    padding: 8px 16px; font-weight: 650; font-size: 13.5px; cursor: pointer;
+    white-space: nowrap; transition: all 0.12s;
+  }
+  .send-btn:hover { filter: brightness(1.08); }
+  .send-btn.stop { background: var(--danger); color: #fff; }
+  .send-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .prompt-inspector {
+    max-width: 840px; margin: 8px auto 0; background: #080a0e;
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px;
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+    max-height: 120px; overflow-y: auto; white-space: pre-wrap; display: none;
+  }
+  .prompt-inspector.open { display: block; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="brand-title"><span class="dot-live"></span> OSRT-Ostinato</div>
+      <span class="badge" id="stepBadge">v7 · 40k SFT</span>
+    </div>
+
+    <div class="meta-card" id="metaCard">
+      <div>Device<strong id="metaDevice">loading…</strong></div>
+      <div>Weights<strong id="metaParams">968M / 263M</strong></div>
+      <div>Architecture<strong>3B × 6L (28E top-4)</strong></div>
+      <div>KV Cache<strong>Static Latent (50% VRAM) + LCP</strong></div>
+    </div>
+
+    <div class="ctrl-group">
+      <div class="ctrl-label">
+        <span>Recursive Depth</span>
+        <span class="ctrl-val" id="loopLabel">6 loops (18 layers)</span>
+      </div>
+      <div class="loop-grid" id="loopGrid"></div>
+      <div class="sub-hint">Variable-depth inference over the 3 shared MoE blocks.</div>
+    </div>
+
+    <div class="ctrl-group">
+      <div class="ctrl-label"><span>System Mode</span></div>
+      <select id="sysPreset">
+        <option value="none">None (Default SFT)</option>
+        <option value="concise">Concise &amp; Direct</option>
+        <option value="coding">Python / Software Specialist</option>
+        <option value="reasoning">Reasoning (&lt;|think|&gt; + &lt;|answer|&gt;)</option>
+        <option value="custom">Custom System Prompt…</option>
+      </select>
+      <textarea id="sysCustom" rows="3" placeholder="Enter custom <|system|> prompt…" style="display:none;"></textarea>
+    </div>
+
+    <div class="ctrl-group">
+      <label class="toggle-row">
+        <span>Enable Tool Calling (14% SFT)</span>
+        <input type="checkbox" id="enableTools" />
+      </label>
+      <textarea id="toolsJson" class="mono" rows="6" style="display:none;"></textarea>
+    </div>
+
+    <div class="ctrl-group">
+      <div class="ctrl-label"><span>Temperature</span><span class="ctrl-val" id="tempVal">0.20</span></div>
+      <input type="range" id="tempSlider" min="0" max="1.2" step="0.05" value="0.20" />
+    </div>
+
+    <div class="ctrl-group">
+      <div class="ctrl-label"><span>Min-P Filter</span><span class="ctrl-val" id="minpVal">0.10</span></div>
+      <input type="range" id="minpSlider" min="0.0" max="0.30" step="0.02" value="0.10" />
+      <div class="sub-hint">Drops tail tokens below min_p × top1_prob.</div>
+    </div>
+
+    <div class="ctrl-group">
+      <div class="ctrl-label"><span>Prose Repeat Penalty (64-tok)</span><span class="ctrl-val" id="freqVal">1.06</span></div>
+      <input type="range" id="freqSlider" min="1.00" max="1.25" step="0.01" value="1.06" />
+      <div class="sub-hint">64-token sliding repeat penalty on space-prefixed prose words (auto-bypassed inside ```code``` &amp; tool calls).</div>
+    </div>
+
+    <div class="ctrl-group">
+      <div class="ctrl-label"><span>Max New Tokens</span><span class="ctrl-val" id="maxTokVal">1024</span></div>
+      <input type="range" id="maxTokSlider" min="64" max="2048" step="64" value="1024" />
+    </div>
+
+    <label class="toggle-row">
+      <span>Inspect Raw OSRT Prompt</span>
+      <input type="checkbox" id="showRawPrompt" />
+    </label>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="icon-btn" id="toggleSidebarBtn">☰ Controls</button>
+        <button class="icon-btn" id="clearBtn">+ New Chat</button>
+      </div>
+      <div class="live-stats" id="liveStats">
+        <span>Speed: <strong id="statTps">—</strong></span>
+        <span>TTFT: <strong id="statTtft">—</strong></span>
+        <span>Prefix Cache: <strong id="statCache">—</strong></span>
+      </div>
+    </header>
+
+    <div class="chat-scroll" id="chatScroll">
+      <div class="chat-inner" id="chatInner"></div>
+    </div>
+
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea id="promptInput" rows="1" placeholder="Message OSRT-Ostinato… (Enter to send, Shift+Enter for newline)" autofocus></textarea>
+        <button class="send-btn" id="sendBtn">Send</button>
+      </div>
+      <div class="prompt-inspector" id="promptInspector"></div>
+    </div>
+  </main>
+</div>
+
+<script>
+const state = {
+  messages: [],
+  numLoops: 6,
+  generating: false,
+  abortCtrl: null,
+  presets: {},
+  defaultTools: [],
+  markedConfigured: false,
+};
+
+const el = (id) => document.getElementById(id);
+
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function ensureMarkedConfigured() {
+  if (state.markedConfigured || !window.marked) return;
+  const renderer = new window.marked.Renderer();
+  renderer.code = function (codeArg, infostring) {
+    // Support both marked v14 ({ text, lang }) and legacy (code, lang) signatures
+    const rawCode = typeof codeArg === "object" ? (codeArg.text || "") : String(codeArg || "");
+    const rawLang = typeof codeArg === "object" ? (codeArg.lang || "") : String(infostring || "");
+    const cleanLang = (rawLang.trim().split(/\s+/)[0] || "code").toLowerCase();
+    let highlighted = escapeHtml(rawCode);
+    if (window.hljs) {
+      try {
+        if (cleanLang && window.hljs.getLanguage(cleanLang)) {
+          highlighted = window.hljs.highlight(rawCode, { language: cleanLang, ignoreIllegals: true }).value;
+        } else {
+          highlighted = window.hljs.highlightAuto(rawCode).value;
+        }
+      } catch (_) {}
+    }
+    return (
+      `<div class="code-wrap"><div class="code-hdr"><span>${escapeHtml(cleanLang)}</span>` +
+      `<button class="copy-btn" onclick="copyCode(this)">Copy</button></div>` +
+      `<pre><code class="hljs">${highlighted}</code></pre></div>`
+    );
+  };
+  window.marked.setOptions({
+    renderer,
+    gfm: true,
+    breaks: true,
+  });
+  state.markedConfigured = true;
+}
+
+function renderTeX(tex, displayMode) {
+  if (window.katex) {
+    try {
+      const html = window.katex.renderToString(tex.trim(), {
+        displayMode,
+        throwOnError: false,
+        strict: "ignore",
+      });
+      return displayMode ? `<div class="math-display">${html}</div>` : html;
+    } catch (_) {}
+  }
+  return displayMode
+    ? `<div class="math-display"><code>${escapeHtml(tex)}</code></div>`
+    : `<code class="inline">${escapeHtml(tex)}</code>`;
+}
+
+function renderMarkdownAndMath(raw) {
+  ensureMarkedConfigured();
+  let text = raw;
+
+  // Close an unclosed fenced code block while streaming so marked formats it cleanly
+  const fenceMatches = text.match(/```/g);
+  if (fenceMatches && fenceMatches.length % 2 === 1) {
+    text += "\n```";
+  }
+
+  // 1. Protect fenced code blocks and inline code before extracting LaTeX math
+  const codeHolders = [];
+  const stashCode = (m) => {
+    const id = `@@OSRTCODE${codeHolders.length}@@`;
+    codeHolders.push(m);
+    return id;
+  };
+  text = text.replace(/```[\s\S]*?```/g, stashCode);
+  text = text.replace(/`[^`\n]+`/g, stashCode);
+
+  // 2. Extract LaTeX math BEFORE marked.parse (otherwise CommonMark eats \[ and _)
+  const mathHolders = [];
+  const stashMath = (tex, displayMode, indent = "") => {
+    const id = `@@OSRTMATH${mathHolders.length}@@`;
+    mathHolders.push(renderTeX(tex, displayMode));
+    return displayMode ? `\n${indent}${id}\n` : id;
+  };
+
+  // Display math: \[ ... \] and $$ ... $$ (preserve list indentation if present)
+  text = text.replace(/(^[ \t]*)\\\[([\s\S]*?)\\\]/gm, (_, ind, body) => stashMath(body, true, ind));
+  text = text.replace(/\\\[([\s\S]*?)\\\]/g, (_, body) => stashMath(body, true));
+  text = text.replace(/(^[ \t]*)\$\$([\s\S]*?)\$\$/gm, (_, ind, body) => stashMath(body, true, ind));
+  text = text.replace(/\$\$([\s\S]*?)\$\$/g, (_, body) => stashMath(body, true));
+  // Unclosed trailing \[ while streaming
+  text = text.replace(/\\\[([\s\S]*)$/, (_, body) => {
+    const id = `@@OSRTMATH${mathHolders.length}@@`;
+    mathHolders.push(`<div class="math-display"><code>${escapeHtml(body.trim())}</code></div>`);
+    return `\n${id}\n`;
+  });
+  // Inline math: \( ... \)
+  text = text.replace(/\\\(([\s\S]*?)\\\)/g, (_, body) => stashMath(body, false));
+  // Bare \boxed{...} outside math delimiters (common in OpenMathInstruct-2)
+  text = text.replace(/\\boxed\{([^{}]+)\}/g, (_, body) => stashMath(`\\boxed{${body}}`, false));
+  // Inline $...$ (avoid matching currency like "$14" followed by space/digit)
+  text = text.replace(/(^|[^\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g, (m, pre, body) => {
+    return pre + stashMath(body, false);
+  });
+
+  // Restore code blocks so marked can highlight them
+  text = text.replace(/@@OSRTCODE(\d+)@@/g, (_, idx) => codeHolders[Number(idx)]);
+
+  // 3. Parse full GitHub-Flavored Markdown
+  let html = window.marked ? window.marked.parse(text) : `<p>${escapeHtml(text).replace(/\n/g, "<br/>")}</p>`;
+
+  // 4. Restore rendered KaTeX HTML
+  html = html.replace(/<p>\s*@@OSRTMATH(\d+)@@\s*<\/p>/g, (_, idx) => mathHolders[Number(idx)]);
+  html = html.replace(/@@OSRTMATH(\d+)@@/g, (_, idx) => mathHolders[Number(idx)]);
+  return html;
+}
+
+window.copyCode = (btn) => {
+  const code = btn.closest(".code-wrap").querySelector("code").innerText;
+  navigator.clipboard.writeText(code);
+  btn.textContent = "Copied!";
+  setTimeout(() => (btn.textContent = "Copy"), 1300);
+};
+
+window.copyRawMessage = (idx, btn) => {
+  const m = state.messages[idx];
+  if (!m) return;
+  navigator.clipboard.writeText(m.content);
+  const prev = btn.textContent;
+  btn.textContent = "Copied!";
+  setTimeout(() => (btn.textContent = prev), 1200);
+};
+
+function renderAssistantContent(raw, msgIdx, isStreaming) {
+  let rem = raw;
+  let html = "";
+
+  const thinkFull = rem.match(/<\|think\|>([\s\S]*?)<\|\/think\|>/);
+  if (thinkFull) {
+    html += `<details class="think-box" ${isStreaming ? "open" : ""}><summary>Thought process</summary><div class="think-body">${escapeHtml(thinkFull[1].trim())}</div></details>`;
+    rem = rem.replace(thinkFull[0], "");
+  } else if (rem.includes("<|think|>")) {
+    const idx = rem.indexOf("<|think|>");
+    const body = rem.slice(idx + 9);
+    rem = rem.slice(0, idx);
+    html += `<details class="think-box" open><summary>Thinking…</summary><div class="think-body">${escapeHtml(body)}</div></details>`;
+  }
+
+  rem = rem.replace(/<\|answer\|>/g, "").replace(/<\|\/answer\|>/g, "");
+
+  const toolCalls = [];
+  rem = rem.replace(/<\|tool_call\|>([\s\S]*?)<\|\/tool_call\|>/g, (_, payload) => {
+    toolCalls.push(payload.trim());
+    return "";
+  });
+
+  if (rem.trim()) {
+    html += `<div class="md">${renderMarkdownAndMath(rem.trim())}</div>`;
+  }
+
+  toolCalls.forEach((tcRaw) => {
+    let pretty = tcRaw;
+    let fnName = "tool_call";
+    try {
+      const parsed = JSON.parse(tcRaw);
+      fnName = parsed.name || fnName;
+      pretty = JSON.stringify(parsed, null, 2);
+    } catch (_) {}
+    const encoded = encodeURIComponent(tcRaw);
+    html += `<div class="tool-card">` +
+      `<div class="tool-card-hdr"><span>⚡ Tool Call · ${escapeHtml(fnName)}</span><span>&lt;|tool_call|&gt;</span></div>` +
+      `<pre>${escapeHtml(pretty)}</pre>` +
+      (!isStreaming && msgIdx === state.messages.length - 1
+        ? `<div class="tool-actions"><button class="btn-amber" onclick="runToolCall('${encoded}')">▶ Execute Tool &amp; Continue</button></div>`
+        : "") +
+      `</div>`;
+  });
+
+  return html || (isStreaming ? '<span style="color:var(--faint)">▍</span>' : "");
+}
+
+function renderChat() {
+  const box = el("chatInner");
+  if (state.messages.length === 0) {
+    box.innerHTML = `
+      <div class="empty-state">
+        <h1>OSRT-Ostinato v7 · Full-SFT 40k</h1>
+        <p>Running locally on Apple Silicon MPS (bf16 StaticKVCache + prepacked 28-expert MoE). Full GFM Markdown, KaTeX math, and syntax highlighting enabled.</p>
+        <div class="starter-grid">
+          <div class="starter" onclick="useStarter(0)">
+            <div class="starter-tag">Code · Python</div>
+            <div class="starter-title">LRU Cache Implementation</div>
+            <div class="starter-desc">Write an O(1) LRU cache class in Python using an ordered dictionary or doubly linked list.</div>
+          </div>
+          <div class="starter" onclick="useStarter(1)">
+            <div class="starter-tag">Math · LaTeX Reasoning</div>
+            <div class="starter-title">Multi-step Rate &amp; Profit</div>
+            <div class="starter-desc">A roastery blends 18 kg of beans at £14/kg with 12 kg at £21.50/kg and sells 250g bags at £6.30. Total profit?</div>
+          </div>
+          <div class="starter" onclick="useStarter(2)">
+            <div class="starter-tag">Agentic · Tool Calling</div>
+            <div class="starter-title">Live Weather Lookup</div>
+            <div class="starter-desc">Auto-enables tools and tests &lt;|tool_call|&gt; → &lt;|tool_result|&gt; round-trip execution.</div>
+          </div>
+          <div class="starter" onclick="useStarter(3)">
+            <div class="starter-tag">Systems · Explanation</div>
+            <div class="starter-title">Recursive MoE vs Dense LLMs</div>
+            <div class="starter-desc">Explain why parameter sharing across recursive loops pairs naturally with sparse Mixture-of-Experts.</div>
+          </div>
+        </div>
+      </div>`;
+    return;
+  }
+
+  box.innerHTML = state.messages.map((m, i) => {
+    if (m.role === "user") {
+      return `<div class="msg user"><div class="msg-role">You</div><div class="bubble">${escapeHtml(m.content)}</div></div>`;
+    }
+    if (m.role === "tool") {
+      return `<div class="msg tool"><div class="msg-role">Tool Result (&lt;|tool_result|&gt;)</div><div class="bubble">${escapeHtml(m.content)}</div></div>`;
+    }
+    const isLast = i === state.messages.length - 1;
+    const body = renderAssistantContent(m.content, i, isLast && state.generating);
+    const meta = m.stats
+      ? `<span>${m.stats.tps} tok/s</span><span>TTFT ${m.stats.ttft_ms} ms</span><span>${m.stats.tokens} tok</span><span>${m.stats.num_loops} loops</span>` +
+        (!state.generating ? `<button onclick="copyRawMessage(${i}, this)">Copy</button>` : "") +
+        (!state.generating && isLast ? `<button onclick="regenerateLast()">↻ Regenerate</button>` : "")
+      : "";
+    return `<div class="msg assistant"><div class="msg-role">Ostinato</div><div class="bubble">${body}</div>${meta ? `<div class="msg-footer">${meta}</div>` : ""}</div>`;
+  }).join("");
+
+  const sc = el("chatScroll");
+  sc.scrollTop = sc.scrollHeight;
+}
+
+const STARTERS = [
+  { text: "Write a clean, O(1) LRU cache class in Python (`get` and `put` methods) with type hints and a short usage example.", tools: false },
+  { text: "A coffee roastery blends 18 kg of Colombian beans costing £14/kg with 12 kg of Ethiopian beans costing £21.50/kg, then packages all of the blend into 250g bags sold at £6.30 each. What is the total profit? Show each step.", tools: false },
+  { text: "What is the current weather in Edinburgh, UK in celsius?", tools: true },
+  { text: "Explain clearly why tying weights across recursive transformer loops pairs well with a fine-grained Mixture-of-Experts layer.", tools: false },
+];
+
+window.useStarter = (idx) => {
+  const s = STARTERS[idx];
+  el("enableTools").checked = Boolean(s.tools);
+  el("toolsJson").style.display = s.tools ? "block" : "none";
+  el("promptInput").value = s.text;
+  sendMessage();
+};
+
+window.runToolCall = async (encoded) => {
+  const raw = decodeURIComponent(encoded);
+  let parsed = {};
+  try { parsed = JSON.parse(raw); } catch (_) { return; }
+  const res = await fetch("/api/exec_tool", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: parsed.name || "tool", arguments: parsed.arguments || {} }),
+  });
+  const out = await res.json();
+  state.messages.push({ role: "tool", content: JSON.stringify(out) });
+  renderChat();
+  await streamAssistant();
+};
+
+window.regenerateLast = async () => {
+  if (state.generating || state.messages.length === 0) return;
+  if (state.messages[state.messages.length - 1].role === "assistant") {
+    state.messages.pop();
+  }
+  renderChat();
+  await streamAssistant();
+};
+
+function currentSystemPrompt() {
+  const mode = el("sysPreset").value;
+  if (mode === "custom") return el("sysCustom").value.trim();
+  return state.presets[mode] || "";
+}
+
+function currentTools() {
+  if (!el("enableTools").checked) return null;
+  try {
+    return JSON.parse(el("toolsJson").value);
+  } catch (e) {
+    return el("toolsJson").value.trim() || null;
+  }
+}
+
+async function sendMessage() {
+  if (state.generating) {
+    if (state.abortCtrl) state.abortCtrl.abort();
+    return;
+  }
+  const input = el("promptInput");
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  input.style.height = "auto";
+  state.messages.push({ role: "user", content: text });
+  renderChat();
+  await streamAssistant();
+}
+
+async function streamAssistant() {
+  state.generating = true;
+  state.abortCtrl = new AbortController();
+  const btn = el("sendBtn");
+  btn.textContent = "Stop";
+  btn.classList.add("stop");
+
+  const assistantMsg = { role: "assistant", content: "", stats: null };
+  state.messages.push(assistantMsg);
+  renderChat();
+
+  const payload = {
+    messages: state.messages.slice(0, -1),
+    system: currentSystemPrompt(),
+    tools: currentTools(),
+    num_loops: state.numLoops,
+    temperature: parseFloat(el("tempSlider").value),
+    min_p: parseFloat(el("minpSlider").value),
+    frequency_penalty: parseFloat(el("freqSlider").value),
+    max_new_tokens: parseInt(el("maxTokSlider").value, 10),
+  };
+
+  try {
+    const resp = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: state.abortCtrl.signal,
+    });
+    if (!resp.ok) {
+      const errText = await resp.text();
+      assistantMsg.content = `**Error (${resp.status}):** ${errText}`;
+      renderChat();
+      return;
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop() || "";
+
+      for (const part of parts) {
+        const line = part.trim();
+        if (!line.startsWith("data:")) continue;
+        const ev = JSON.parse(line.slice(5).trim());
+        if (ev.type === "prompt") {
+          el("promptInspector").textContent = ev.rendered_prompt;
+        } else if (ev.type === "delta") {
+          assistantMsg.content += ev.delta;
+          if (ev.tps > 0) el("statTps").textContent = `${ev.tps} tok/s`;
+          el("statTtft").textContent = `${ev.ttft_ms} ms`;
+          el("statCache").textContent = `${ev.cache_hit_tokens} tok`;
+          renderChat();
+        } else if (ev.type === "done") {
+          assistantMsg.stats = ev;
+          el("statTps").textContent = `${ev.tps} tok/s`;
+          el("statTtft").textContent = `${ev.ttft_ms} ms`;
+          el("statCache").textContent = `${ev.cache_hit_tokens}/${ev.prompt_tokens} tok`;
+          renderChat();
+        }
+      }
+    }
+  } catch (err) {
+    if (err.name !== "AbortError") {
+      assistantMsg.content += `\n\n[Stream error: ${err.message}]`;
+    }
+    renderChat();
+  } finally {
+    state.generating = false;
+    state.abortCtrl = null;
+    btn.textContent = "Send";
+    btn.classList.remove("stop");
+    renderChat();
+  }
+}
+
+async function init() {
+  const grid = el("loopGrid");
+  for (let k = 1; k <= 6; k++) {
+    const b = document.createElement("button");
+    b.className = "loop-btn" + (k === 6 ? " active" : "");
+    b.textContent = `${k}×`;
+    b.onclick = () => {
+      state.numLoops = k;
+      document.querySelectorAll(".loop-btn").forEach((x, idx) => x.classList.toggle("active", idx + 1 === k));
+      el("loopLabel").textContent = `${k} loop${k > 1 ? "s" : ""} (${k * 3} layers)`;
+    };
+    grid.appendChild(b);
+  }
+
+  el("sysPreset").onchange = (e) => {
+    el("sysCustom").style.display = e.target.value === "custom" ? "block" : "none";
+  };
+  el("enableTools").onchange = (e) => {
+    el("toolsJson").style.display = e.target.checked ? "block" : "none";
+  };
+  el("showRawPrompt").onchange = (e) => {
+    el("promptInspector").classList.toggle("open", e.target.checked);
+  };
+  el("tempSlider").oninput = (e) => {
+    const v = parseFloat(e.target.value);
+    el("tempVal").textContent = v === 0 ? "0.00 (greedy)" : v.toFixed(2);
+  };
+  el("minpSlider").oninput = (e) => {
+    el("minpVal").textContent = parseFloat(e.target.value).toFixed(2);
+  };
+  el("freqSlider").oninput = (e) => {
+    el("freqVal").textContent = parseFloat(e.target.value).toFixed(2);
+  };
+  el("maxTokSlider").oninput = (e) => {
+    el("maxTokVal").textContent = e.target.value;
+  };
+
+  el("toggleSidebarBtn").onclick = () => el("sidebar").classList.toggle("collapsed");
+  el("clearBtn").onclick = async () => {
+    if (state.generating && state.abortCtrl) state.abortCtrl.abort();
+    state.messages = [];
+    await fetch("/api/reset_cache", { method: "POST" });
+    renderChat();
+  };
+
+  const inp = el("promptInput");
+  inp.addEventListener("input", () => {
+    inp.style.height = "auto";
+    inp.style.height = Math.min(inp.scrollHeight, 200) + "px";
+  });
+  inp.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage();
+    }
+  });
+  el("sendBtn").onclick = sendMessage;
+
+  const infoResp = await fetch("/api/info");
+  const info = await infoResp.json();
+  state.presets = info.system_presets;
+  state.defaultTools = info.default_tools;
+  el("toolsJson").value = JSON.stringify(info.default_tools, null, 2);
+  el("metaDevice").textContent = `${info.device.toUpperCase()} (${info.dtype})`;
+  el("metaParams").textContent = `${(info.total_params / 1e6).toFixed(0)}M / 263M`;
+  el("stepBadge").textContent = `step ${info.step}`;
+
+  renderChat();
+}
+
+init();
+</script>
+</body>
+</html>

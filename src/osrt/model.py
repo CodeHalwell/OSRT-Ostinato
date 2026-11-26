@@ -254,10 +254,13 @@ def _ref_grouped_mm(a: Tensor, b: Tensor, offs: Tensor) -> Tensor:
     """
     outs = []
     lo = 0
-    for g in range(b.shape[0]):
-        hi = int(offs[g])
-        outs.append(a[lo:hi] @ b[g])
-        lo = hi
+    offs_list = offs.tolist()
+    for g, hi in enumerate(offs_list):
+        if hi > lo:
+            outs.append(a[lo:hi] @ b[g])
+            lo = hi
+    if not outs:
+        return a.new_empty((0, b.shape[2]))
     return torch.cat(outs, dim=0)
 
 
@@ -742,22 +745,18 @@ class MoELayer(nn.Module):
         """
         cdt = torch.bfloat16
         with torch.no_grad():
+            wg = torch.stack([_effective_weight(e.w_gate).t()
+                              for e in self.experts]).to(cdt).contiguous()
+            wu = torch.stack([_effective_weight(e.w_up).t()
+                              for e in self.experts]).to(cdt).contiguous()
+            wd = torch.stack([_effective_weight(e.w_down).t()
+                              for e in self.experts]).to(cdt).contiguous()
+            self.register_buffer("_packed_w_gate", wg, persistent=False)
+            self.register_buffer("_packed_w_up", wu, persistent=False)
+            self.register_buffer("_packed_w_down", wd, persistent=False)
             self.register_buffer(
-                "_packed_w_gate",
-                torch.stack([_effective_weight(e.w_gate).t()
-                             for e in self.experts]).to(cdt),
-                persistent=False,
-            )
-            self.register_buffer(
-                "_packed_w_up",
-                torch.stack([_effective_weight(e.w_up).t()
-                             for e in self.experts]).to(cdt),
-                persistent=False,
-            )
-            self.register_buffer(
-                "_packed_w_down",
-                torch.stack([_effective_weight(e.w_down).t()
-                             for e in self.experts]).to(cdt),
+                "_packed_w_gate_up",
+                torch.cat([wg, wu], dim=-1).contiguous(),
                 persistent=False,
             )
 
@@ -769,6 +768,7 @@ class MoELayer(nn.Module):
             self._packed_w_gate = None
             self._packed_w_up = None
             self._packed_w_down = None
+            self._packed_w_gate_up = None
 
     def train(self, mode: bool = True) -> "MoELayer":
         # Entering training invalidates the packs: optimizer steps mutate the
@@ -821,11 +821,22 @@ class MoELayer(nn.Module):
                 b_gate=e0.situ_beta_gate, b_up=e0.situ_beta_up,
             )
             return torch._grouped_mm(h.to(cdt), w_down_b, offs=offs)
-        # nn.Linear weight is (out, in); grouped_mm wants b = (E, in, out).
-        # _effective_weight folds any injected HRA adapter into the stack.
-        w_gate = torch.stack([_effective_weight(e.w_gate).t() for e in self.experts])
-        w_up = torch.stack([_effective_weight(e.w_up).t() for e in self.experts])
-        w_down = torch.stack([_effective_weight(e.w_down).t() for e in self.experts])
+        if packed is not None and (not use_kernel) and x_sorted.dtype == packed.dtype:
+            w_gate, w_up, w_down = (
+                self._packed_w_gate, self._packed_w_up, self._packed_w_down,
+            )
+        else:
+            # nn.Linear weight is (out, in); grouped_mm wants b = (E, in, out).
+            # _effective_weight folds any injected HRA adapter into the stack.
+            w_gate = torch.stack(
+                [_effective_weight(e.w_gate).t() for e in self.experts]
+            )
+            w_up = torch.stack(
+                [_effective_weight(e.w_up).t() for e in self.experts]
+            )
+            w_down = torch.stack(
+                [_effective_weight(e.w_down).t() for e in self.experts]
+            )
         if use_kernel:
             # torch._grouped_mm (compiled) supports only bf16/fp16. The model
             # trains under bf16 autocast, so casting tokens + weights to bf16
@@ -915,11 +926,29 @@ class MoELayer(nn.Module):
         N, D = x_flat.shape
         K = self.top_k
         pair_expert = top_idx.reshape(-1)                    # (N*K,)
-        # The bf16 prepacked stacks are used on CUDA only, exactly like
-        # _grouped_ffn: on CPU (fp32 tests / reference runs) they would put
-        # the decode path in bf16 while prefill stayed fp32.
-        w_gate = getattr(self, "_packed_w_gate", None) if x_flat.is_cuda else None
-        if w_gate is None:
+        # The bf16 prepacked stacks are used on CUDA, or on MPS/accelerator runs
+        # already in bf16; on CPU fp32 tests/reference runs they stay unused so
+        # decode is not cast to bf16 while prefill stayed fp32.
+        packed_gu = getattr(self, "_packed_w_gate_up", None)
+        use_packed = packed_gu is not None and (
+            x_flat.is_cuda or x_flat.dtype == packed_gu.dtype
+        )
+        e0 = self.experts[0]
+        if use_packed:
+            cdt = packed_gu.dtype
+            x_pairs = (
+                x_flat.to(cdt).unsqueeze(1).expand(N, K, D).reshape(N * K, 1, D)
+            )
+            gu = torch.bmm(x_pairs, packed_gu.index_select(0, pair_expert))
+            gate, up = gu.chunk(2, dim=-1)
+            h = _glu_combine(
+                gate, up, clamp=e0.clamp, situ=e0.situ,
+                b_gate=e0.situ_beta_gate, b_up=e0.situ_beta_up,
+            )
+            out = torch.bmm(
+                h.to(cdt), self._packed_w_down.index_select(0, pair_expert),
+            )
+        else:
             cdt = x_flat.dtype
             w_gate = torch.stack(
                 [_effective_weight(e.w_gate).t() for e in self.experts]).to(cdt)
@@ -927,22 +956,16 @@ class MoELayer(nn.Module):
                 [_effective_weight(e.w_up).t() for e in self.experts]).to(cdt)
             w_down = torch.stack(
                 [_effective_weight(e.w_down).t() for e in self.experts]).to(cdt)
-        else:
-            w_up, w_down = self._packed_w_up, self._packed_w_down
-        cdt = w_gate.dtype
-
-        # (N*K, 1, D) @ (N*K, D, H) -> (N*K, 1, H)
-        x_pairs = (
-            x_flat.to(cdt).unsqueeze(1).expand(N, K, D).reshape(N * K, 1, D)
-        )
-        gate = torch.bmm(x_pairs, w_gate.index_select(0, pair_expert))
-        up = torch.bmm(x_pairs, w_up.index_select(0, pair_expert))
-        e0 = self.experts[0]
-        h = _glu_combine(
-            gate, up, clamp=e0.clamp, situ=e0.situ,
-            b_gate=e0.situ_beta_gate, b_up=e0.situ_beta_up,
-        )
-        out = torch.bmm(h.to(cdt), w_down.index_select(0, pair_expert))
+            x_pairs = (
+                x_flat.to(cdt).unsqueeze(1).expand(N, K, D).reshape(N * K, 1, D)
+            )
+            gate = torch.bmm(x_pairs, w_gate.index_select(0, pair_expert))
+            up = torch.bmm(x_pairs, w_up.index_select(0, pair_expert))
+            h = _glu_combine(
+                gate, up, clamp=e0.clamp, situ=e0.situ,
+                b_gate=e0.situ_beta_gate, b_up=e0.situ_beta_up,
+            )
+            out = torch.bmm(h.to(cdt), w_down.index_select(0, pair_expert))
         # Gate and combine the K experts per token.
         out = out.view(N, K, D) * top_probs.unsqueeze(-1).to(out.dtype)
         return out.sum(dim=1).to(x_flat.dtype), 0
@@ -1454,6 +1477,7 @@ class StaticKVCache:
         # (index_copy_/index_select/mask compare) consumes it without a host
         # sync, keeping the step CUDA-graph capturable.
         self.cursor = torch.zeros(1, dtype=torch.long, device=device)
+        self.py_cursor: int = 0
         # Fixed position index row for the validity mask (kpos <= cursor-1).
         self.kpos = torch.arange(max_len, device=device)
         # CUDA-graph contract: these tensors keep one address for the model's
@@ -1471,11 +1495,13 @@ class StaticKVCache:
     def advance(self) -> None:
         """Advance past the token just written. Call once per decode forward."""
         self.cursor += 1
+        self.py_cursor += 1
 
     def layer(self, idx: int) -> "_StaticLayerView":
         return _StaticLayerView(
             k=self.k[idx], v=self.v[idx],
             cursor=self.cursor, kpos=self.kpos, max_len=self.max_len,
+            py_cursor=self.py_cursor,
         )
 
 
@@ -1487,6 +1513,80 @@ class _StaticLayerView(NamedTuple):
     cursor: Tensor
     kpos: Tensor
     max_len: int
+    py_cursor: int = 0
+
+
+class StaticLatentCache:
+    """Single-buffer static `c_kv` decode cache (50% KV VRAM + post-attn v_from_k).
+
+    Preserves OSRT's 50% KV-VRAM saving (`1` un-rotated `c_kv` buffer of width
+    `kv_heads * head_dim` per effective layer instead of separate `K` and `V`
+    buffers) while eliminating `torch.cat` allocations and `O(L)` `v_from_k`
+    history recomputation by applying the learned `K -> V` transform (`v_from_k`)
+    ONCE after the attention-weighted sum on `S=1`. Also supports LANTERN-style
+    depth-indexed `carry_forward_range` when early tokens run fewer loops.
+    """
+
+    def __init__(
+        self,
+        num_layers: int,
+        batch: int,
+        kv_heads: int,
+        head_dim: int,
+        max_len: int,
+        device: torch.device,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        self.max_len = max_len
+        self.kv_dim = kv_heads * head_dim
+        self.c = [
+            torch.zeros(batch, max_len, self.kv_dim, device=device, dtype=dtype)
+            for _ in range(num_layers)
+        ]
+        self.cursor = torch.zeros(1, dtype=torch.long, device=device)
+        self.py_cursor: int = 0
+        self.kpos = torch.arange(max_len, device=device)
+        try:
+            from torch._dynamo import mark_static_address
+            for t in (*self.c, self.cursor, self.kpos):
+                mark_static_address(t)
+        except ImportError:
+            pass
+
+    def advance(self) -> None:
+        """Advance past the token just written. Call once per decode forward."""
+        self.cursor += 1
+        self.py_cursor += 1
+
+    def carry_forward_range(
+        self, start_pos: int, end_pos: int, from_loop: int, num_blocks: int
+    ) -> None:
+        """Propagate halted token latents from `from_loop` into deeper loop slots."""
+        total_loops = len(self.c) // num_blocks
+        for dst_loop in range(from_loop + 1, total_loops):
+            for b in range(num_blocks):
+                src = from_loop * num_blocks + b
+                dst = dst_loop * num_blocks + b
+                self.c[dst][:, start_pos:end_pos] = self.c[src][:, start_pos:end_pos]
+
+    def layer(self, idx: int) -> "_StaticLatentView":
+        return _StaticLatentView(
+            c=self.c[idx],
+            cursor=self.cursor,
+            kpos=self.kpos,
+            max_len=self.max_len,
+            py_cursor=self.py_cursor,
+        )
+
+
+class _StaticLatentView(NamedTuple):
+    """One effective layer's slice of a StaticLatentCache."""
+
+    c: Tensor
+    cursor: Tensor
+    kpos: Tensor
+    max_len: int
+    py_cursor: int = 0
 
 
 class RecursiveBlock(nn.Module):
@@ -1593,6 +1693,11 @@ class RecursiveBlock(nn.Module):
                 x_in, adapter_a, adapter_b, adapter_scale,
                 rope_cos, rope_sin, past_key_value,
             )
+        if isinstance(past_key_value, _StaticLatentView):
+            return self._attention_static_latent(
+                x_in, adapter_a, adapter_b, adapter_scale,
+                rope_cos, rope_sin, past_key_value,
+            )
         B, S, D = x_in.shape
         h = self.norm_attn(x_in)
         # HRA acts on the NORMALISED input. On the raw residual it was
@@ -1681,6 +1786,19 @@ class RecursiveBlock(nn.Module):
             attn_out = F.scaled_dot_product_attention(
                 q, k, v, attn_mask=attn_mask, enable_gqa=gqa,
             )
+        elif S > 1 and q.device.type == "mps":
+            # PyTorch 2.10 MPS SDPA has a broken is_causal=True kernel in bf16
+            # (max|err| > 3.0 vs CPU fp32); an explicit additive upper-triangular
+            # causal mask hits the exact path (max|err| ~ 1.9e-3).
+            attn_mask = torch.triu(
+                torch.full(
+                    (S, total_len), float("-inf"), device=q.device, dtype=q.dtype,
+                ),
+                diagonal=1,
+            )
+            attn_out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask, enable_gqa=gqa,
+            )
         elif S > 1:
             # Explicit branch instead of is_causal=(S > 1): under
             # torch.compile(dynamic=True) S is a SymInt, so (S > 1) is a
@@ -1731,27 +1849,51 @@ class RecursiveBlock(nn.Module):
         q = self.q_proj(h).view(B, S, self.heads, self.head_dim)
         c_new = self.kv_down(h)                              # (B, 1, kv_dim)
 
-        pos = view.cursor                                    # (1,) device-side
-        cos = rope_cos.index_select(1, pos)                  # (1, 1, 1, hd)
-        sin = rope_sin.index_select(1, pos)
-        q = apply_rope(self.norm_q(q), cos, sin)
-        k_new = apply_rope(
-            self.norm_k(c_new.view(B, S, self.kv_heads, self.head_dim)),
-            cos, sin,
-        )
-        v_new = self.v_from_k(c_new).view(B, S, self.kv_heads, self.head_dim)
+        if x_in.is_cuda:
+            pos = view.cursor                                # (1,) device-side
+            cos = rope_cos.index_select(1, pos)              # (1, 1, 1, hd)
+            sin = rope_sin.index_select(1, pos)
+            q = apply_rope(self.norm_q(q), cos, sin)
+            k_new = apply_rope(
+                self.norm_k(c_new.view(B, S, self.kv_heads, self.head_dim)),
+                cos, sin,
+            )
+            v_new = self.v_from_k(c_new).view(B, S, self.kv_heads, self.head_dim)
 
-        # Write the finished K/V at the cursor (in-place, fixed addresses).
-        view.k.index_copy_(2, pos, k_new.transpose(1, 2).to(view.k.dtype))
-        view.v.index_copy_(2, pos, v_new.transpose(1, 2).to(view.v.dtype))
+            # Write the finished K/V at the cursor (in-place, fixed addresses).
+            view.k.index_copy_(2, pos, k_new.transpose(1, 2).to(view.k.dtype))
+            view.v.index_copy_(2, pos, v_new.transpose(1, 2).to(view.v.dtype))
 
-        # Validity mask over the whole buffer: keep [0, cursor] (history + the
-        # token just written). Device-side compare — no Python :cursor slice.
-        mask = (view.kpos <= pos).view(1, 1, 1, view.max_len)
-        attn_out = F.scaled_dot_product_attention(
-            q.transpose(1, 2).to(view.k.dtype), view.k, view.v,
-            attn_mask=mask, enable_gqa=self.group_size > 1,
-        )
+            # Validity mask over the whole buffer: keep [0, cursor] (history +
+            # the token just written). Device-side compare — no Python :cursor.
+            mask = (view.kpos <= pos).view(1, 1, 1, view.max_len)
+            attn_out = F.scaled_dot_product_attention(
+                q.transpose(1, 2).to(view.k.dtype), view.k, view.v,
+                attn_mask=mask, enable_gqa=self.group_size > 1,
+            )
+        else:
+            # MPS / CPU (no CUDA-graph stream capture): slice [:end] directly so
+            # Metal's unmasked FlashAttention GQA kernel runs (14.4x faster on
+            # Apple Silicon than masked SDPA over the full preallocated span).
+            cur = view.py_cursor
+            end = cur + S
+            cos = rope_cos[:, cur:end]
+            sin = rope_sin[:, cur:end]
+            q = apply_rope(self.norm_q(q), cos, sin)
+            k_new = apply_rope(
+                self.norm_k(c_new.view(B, S, self.kv_heads, self.head_dim)),
+                cos, sin,
+            )
+            v_new = self.v_from_k(c_new).view(B, S, self.kv_heads, self.head_dim)
+            view.k[:, :, cur:end] = k_new.transpose(1, 2).to(view.k.dtype)
+            view.v[:, :, cur:end] = v_new.transpose(1, 2).to(view.v.dtype)
+            attn_out = F.scaled_dot_product_attention(
+                q.transpose(1, 2).to(view.k.dtype),
+                view.k[:, :, :end],
+                view.v[:, :, :end],
+                is_causal=False,
+                enable_gqa=self.group_size > 1,
+            )
         attn_out = attn_out.transpose(1, 2).reshape(B, S, D).to(x_in.dtype)
         return self.out_proj(attn_out) + adapter_out, None
 
@@ -1775,6 +1917,138 @@ class RecursiveBlock(nn.Module):
         v = self.v_from_k(c_kv).view(B, L, self.kv_heads, self.head_dim)
         k_buf[:, :, :L] = k.transpose(1, 2).to(k_buf.dtype)
         v_buf[:, :, :L] = v.transpose(1, 2).to(v_buf.dtype)
+
+    def _attention_static_latent(
+        self,
+        x_in: Tensor,
+        adapter_a: Tensor,
+        adapter_b: Tensor,
+        adapter_scale: float,
+        rope_cos: Tensor,
+        rope_sin: Tensor,
+        view: _StaticLatentView,
+    ) -> tuple[Tensor, None]:
+        """Single-token decode against a 50%-VRAM `StaticLatentCache`.
+
+        Stores ONLY `c_kv` (`kv_dim` per token) and commutes the full cross-head
+        `v_from_k` (`[kv_dim, kv_dim]`) past the attention sum so `K -> V` runs
+        once on `S=1` (`O(1)`) instead of across all `L` cached positions.
+        """
+        B, S, D = x_in.shape
+        h = self.norm_attn(x_in)
+        adapter_out = (adapter_scale * (h @ adapter_a @ adapter_b)
+                       if adapter_a is not None else 0.0)
+        q = self.q_proj(h).view(B, S, self.heads, self.head_dim)
+        c_new = self.kv_down(h).to(view.c.dtype)
+
+        w_vk = _effective_weight(self.v_from_k).to(view.c.dtype)
+        w_vk_t = w_vk.view(self.kv_heads, self.head_dim, self.kv_dim).transpose(1, 2)
+        b_vk = (
+            self.v_from_k.bias.to(view.c.dtype).view(
+                1, self.kv_heads, 1, self.head_dim
+            )
+            if self.v_from_k.bias is not None
+            else None
+        )
+        scale = 1.0 / math.sqrt(self.head_dim)
+
+        if x_in.is_cuda:
+            pos = view.cursor
+            cos_q = rope_cos.index_select(1, pos)
+            sin_q = rope_sin.index_select(1, pos)
+            q_rot = apply_rope(self.norm_q(q), cos_q, sin_q).transpose(1, 2)
+            view.c.index_copy_(1, pos, c_new)
+            c_view = view.c.view(B, view.max_len, self.kv_heads, self.head_dim)
+            k_all = apply_rope(
+                self.norm_k(c_view),
+                rope_cos[:, : view.max_len],
+                rope_sin[:, : view.max_len],
+            ).transpose(1, 2)
+            q_g = q_rot.to(view.c.dtype).view(
+                B, self.kv_heads, self.group_size, self.head_dim
+            )
+            k_t = k_all.to(view.c.dtype).transpose(-1, -2)
+            scores = torch.matmul(q_g, k_t) * scale
+            valid = (view.kpos <= pos).view(1, 1, 1, view.max_len)
+            scores = scores.float().masked_fill(~valid, float("-inf"))
+            probs = (
+                F.softmax(scores, dim=-1)
+                .to(view.c.dtype)
+                .view(B, self.heads, view.max_len)
+            )
+            bar_c = torch.bmm(probs, view.c).view(
+                B, self.kv_heads, self.group_size, self.kv_dim
+            )
+            attn_v = torch.einsum("bgrm,gmk->bgrk", bar_c, w_vk_t)
+            if b_vk is not None:
+                attn_v = attn_v + b_vk
+            attn_out = attn_v.reshape(B, S, D).to(x_in.dtype)
+        elif x_in.device.type == "mps" and (view.py_cursor + S) <= 384:
+            # Below L=384 on eager MPS, a single fused Metal FlashAttention GQA
+            # kernel avoids 6 separate Python/Metal kernel dispatches per layer
+            # while still reading from the same 50%-VRAM `view.c` latent buffer.
+            cur = view.py_cursor
+            end = cur + S
+            q_rot = apply_rope(
+                self.norm_q(q), rope_cos[:, cur:end], rope_sin[:, cur:end]
+            ).transpose(1, 2)
+            view.c[:, cur:end] = c_new
+            c_slice = view.c[:, :end]
+            k_slice = apply_rope(
+                self.norm_k(c_slice.view(B, end, self.kv_heads, self.head_dim)),
+                rope_cos[:, :end],
+                rope_sin[:, :end],
+            ).transpose(1, 2)
+            b_lin = (
+                self.v_from_k.bias.to(view.c.dtype)
+                if self.v_from_k.bias is not None
+                else None
+            )
+            v_slice = (
+                F.linear(c_slice, w_vk, b_lin)
+                .view(B, end, self.kv_heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            ao = F.scaled_dot_product_attention(
+                q_rot.to(view.c.dtype),
+                k_slice.to(view.c.dtype),
+                v_slice,
+                is_causal=False,
+                enable_gqa=self.group_size > 1,
+            )
+            attn_out = ao.transpose(1, 2).reshape(B, S, D).to(x_in.dtype)
+        else:
+            cur = view.py_cursor
+            end = cur + S
+            q_rot = apply_rope(
+                self.norm_q(q), rope_cos[:, cur:end], rope_sin[:, cur:end]
+            ).transpose(1, 2)
+            view.c[:, cur:end] = c_new
+            c_slice = view.c[:, :end]
+            k_slice = apply_rope(
+                self.norm_k(c_slice.view(B, end, self.kv_heads, self.head_dim)),
+                rope_cos[:, :end],
+                rope_sin[:, :end],
+            ).transpose(1, 2)
+            q_g = q_rot.to(view.c.dtype).view(
+                B, self.kv_heads, self.group_size, self.head_dim
+            )
+            k_t = k_slice.to(view.c.dtype).transpose(-1, -2)
+            scores = torch.matmul(q_g, k_t) * scale
+            probs = (
+                F.softmax(scores.float(), dim=-1)
+                .to(view.c.dtype)
+                .view(B, self.heads, end)
+            )
+            bar_c = torch.bmm(probs, c_slice).view(
+                B, self.kv_heads, self.group_size, self.kv_dim
+            )
+            attn_v = torch.einsum("bgrm,gmk->bgrk", bar_c, w_vk_t)
+            if b_vk is not None:
+                attn_v = attn_v + b_vk
+            attn_out = attn_v.reshape(B, S, D).to(x_in.dtype)
+
+        return self.out_proj(attn_out) + adapter_out, None
 
     def _attention_with_sink(
         self,
@@ -2113,14 +2387,35 @@ class OSRTModel(OSRTPreTrainedModel):
         # cursor. Blocks receive per-layer views; the RoPE span is the whole
         # fixed buffer (static shape). Latent validation does not apply.
         static_cache = (
-            past_key_values if isinstance(past_key_values, StaticKVCache)
+            past_key_values
+            if isinstance(past_key_values, (StaticKVCache, StaticLatentCache))
             else None
         )
         past_length = 0
         if static_cache is not None:
-            if len(static_cache.k) != expected_past_layers:
+            if S != 1:
                 raise ValueError(
-                    f"StaticKVCache has {len(static_cache.k)} layers, "
+                    f"{type(static_cache).__name__} requires single-token decode "
+                    f"(S == 1), got S={S}."
+                )
+            if attention_mask is not None:
+                raise ValueError(
+                    f"{type(static_cache).__name__} does not support attention_mask "
+                    "(left-padded batches)."
+                )
+            if self.config.attention_sink:
+                raise ValueError(
+                    f"{type(static_cache).__name__} does not implement the "
+                    "attention sink; use cache_impl='latent'."
+                )
+            n_cached_layers = (
+                len(static_cache.k)
+                if isinstance(static_cache, StaticKVCache)
+                else len(static_cache.c)
+            )
+            if n_cached_layers != expected_past_layers:
+                raise ValueError(
+                    f"{type(static_cache).__name__} has {n_cached_layers} layers, "
                     f"expected {expected_past_layers}."
                 )
         elif past_key_values is not None:
@@ -2184,10 +2479,15 @@ class OSRTModel(OSRTPreTrainedModel):
         # intermediate representation. Forces gradient signal into
         # loops 0..N-2 instead of letting loop N-1 absorb everything.
         intermediate_hiddens: list[Tensor] = []
-        capture_aux = (
-            getattr(self.config, "aux_loop_loss_weight", 0.0) > 0.0
+        capture_obs = bool(getattr(self, "capture_loop_hiddens", False))
+        capture_aux = capture_obs or (
+            (
+                getattr(self.config, "aux_loop_loss_weight", 0.0) > 0.0
+                or getattr(self.config, "loop_improvement_loss_weight", 0.0) > 0.0
+            )
             and self.training
         )
+        loop_normed_hiddens: list[Tensor] = []
 
         # Loop dropout (stochastic depth). With probability
         # loop_dropout_prob in training, truncate the loop chain to a
@@ -2312,13 +2612,19 @@ class OSRTModel(OSRTPreTrainedModel):
             loop_rms.append(x.float().pow(2).mean().sqrt())
             if loop < n_loops_to_run - 1:
                 x = self.norm_loop(x)
+                if capture_obs:
+                    loop_normed_hiddens.append(x.detach())
 
         x = self.norm_out(x)
-        # Expose intermediate hiddens to the CausalLM wrapper. Set to
-        # None when not capturing so downstream code can do a cheap
-        # truthy check.
+        if capture_obs:
+            loop_normed_hiddens.append(x.detach())
+        # Expose intermediate hiddens to the CausalLM wrapper (and observability
+        # probes when `self.capture_loop_hiddens = True`).
         self.last_intermediate_hiddens = (
             intermediate_hiddens if capture_aux else None
+        )
+        self.last_loop_normed_hiddens = (
+            loop_normed_hiddens if capture_obs else None
         )
         return (
             x, loop_rms,
@@ -2464,7 +2770,8 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
         # AFTER load_state_dict; buffers are non-persistent, move with .to().
         for blk in self.model.blocks:
             blk.moe.prepack_expert_weights()
-        if compile_model:
+        dev_type = next(self.parameters()).device.type
+        if compile_model and dev_type != "mps":
             import torch._dynamo as _dynamo
             _dynamo.config.capture_scalar_outputs = True
             _dynamo.config.capture_dynamic_output_shape_ops = True
@@ -2501,9 +2808,8 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
         StaticKVCache steps route to the separate CUDA-graph decode callable
         when present (reduce_overhead=True): prefill's grouped GEMM is illegal
         under stream capture, so the two must not share a compiled callable."""
-        if (
-            self._compiled_decode is not None
-            and isinstance(kwargs.get("past_key_values"), StaticKVCache)
+        if self._compiled_decode is not None and isinstance(
+            kwargs.get("past_key_values"), (StaticKVCache, StaticLatentCache)
         ):
             return self._compiled_decode(*args, **kwargs)
         if self._compiled_forward is not None:
@@ -2636,9 +2942,10 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
             per_loop_weights = getattr(
                 self.config, "per_loop_aux_weights", None,
             )
+            improv_w = getattr(self.config, "loop_improvement_loss_weight", 0.0)
             if (
                 self.training
-                and aux_weight > 0.0
+                and (aux_weight > 0.0 or improv_w > 0.0)
                 and intermediate_hiddens
             ):
                 for i, h_loop in enumerate(intermediate_hiddens):
@@ -2691,7 +2998,11 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
             # deployment); the loss is added to the total only when training.
             mtp_total = torch.tensor(0.0, device=task_loss.device)
             per_mtp: list[Tensor] = []
-            if self.training and len(self.mtp_heads) > 0:
+            if (
+                self.training
+                and len(self.mtp_heads) > 0
+                and self.config.mtp_loss_weight > 0.0
+            ):
                 seq_len = labels.shape[-1]
                 for k, head in enumerate(self.mtp_heads):
                     offset = k + 2  # head k (0-indexed) → future offset +(2+k)
@@ -2741,6 +3052,16 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
             # want the aux signals at eval time should read the
             # last_*_normalised attributes instead.
             if self.training:
+                regress_pen = torch.tensor(0.0, device=task_loss.device)
+                if improv_w > 0.0 and per_loop_aux:
+                    seq_losses = [*per_loop_aux, task_loss]
+                    for idx_l in range(1, len(seq_losses)):
+                        prev_l = seq_losses[idx_l - 1].detach()
+                        # Monotonicity hinge: zero gradient when loop idx_l
+                        # improves over idx_l-1 by >= 0.01 nats; penalises
+                        # stalls or regressions specifically.
+                        excess = F.relu(seq_losses[idx_l] - prev_l + 0.01)
+                        regress_pen = regress_pen + excess / (prev_l + 1e-8)
                 loss = (
                     task_loss
                     + self.config.router_aux_loss_coeff * balance_norm
@@ -2749,6 +3070,7 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
                     * seq_balance_norm
                     + aux_weight * aux_loop_total
                     + self.config.mtp_loss_weight * mtp_total
+                    + improv_w * regress_pen
                 )
             else:
                 loss = task_loss
@@ -2922,9 +3244,9 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
                     "generate() requires LEFT padding: attention_mask[:, -1] "
                     "must be 1 for every row (tokenizer.padding_side='left')."
                 )
-        if cache_impl == "static" and self.config.attention_sink:
+        if cache_impl in ("static", "static_latent") and self.config.attention_sink:
             raise ValueError(
-                "cache_impl='static' does not implement the attention sink; "
+                f"cache_impl={cache_impl!r} does not implement the attention sink; "
                 "use cache_impl='latent' with attention_sink=True."
             )
         out = self._fwd(
@@ -2932,40 +3254,54 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
         )
         past_key_values = cast("PastKV | None", out.past_key_values)
 
-        # cache_impl="static": convert the prefill latents into fixed K/V
-        # buffers once; decode steps then run _attention_static against them.
-        static_cache: StaticKVCache | None = None
-        if cache_impl == "static":
+        # cache_impl="static" (2-buffer K+V) or "static_latent" (1-buffer c_kv,
+        # 50% VRAM + post-attention v_from_k).
+        static_cache: StaticKVCache | StaticLatentCache | None = None
+        if cache_impl in ("static", "static_latent"):
             if attn is not None:
                 raise ValueError(
-                    "cache_impl='static' does not support attention_mask "
+                    f"cache_impl={cache_impl!r} does not support attention_mask "
                     "(left-padded batches)."
                 )
             latents = cast("list[Tensor]", past_key_values)
             B, prompt_len = context.shape
-            # Sized to the whole generation, like the latent path: the forward
-            # recomputes RoPE tables past max_position_embeddings on demand
-            # (rope_cos slice / compute_rope_freqs branch), and a buffer capped
-            # at max_position_embeddings had the cursor run off its end
-            # (device-side assert) at the first token past it.
             max_len = prompt_len + max_new_tokens
             mdl = self.model
-            static_cache = StaticKVCache(
-                num_layers=len(latents), batch=B,
-                kv_heads=self.config.num_kv_heads,
-                head_dim=self.config.head_dim,
-                max_len=max_len, device=context.device,
-                dtype=torch.bfloat16 if context.is_cuda else torch.float32,
+            cache_dtype = (
+                self.model.embedding.weight.dtype
+                if context.device.type in ("cuda", "mps")
+                else torch.float32
             )
-            cos = mdl.rope_cos[:, :max_len].to(latents[0].dtype)
-            sin = mdl.rope_sin[:, :max_len].to(latents[0].dtype)
-            for idx, c_kv in enumerate(latents):
-                blk = mdl.blocks[idx % self.config.num_blocks]
-                blk.write_latent_to_static(
-                    c_kv, cos, sin, static_cache.k[idx], static_cache.v[idx],
+            if cache_impl == "static_latent":
+                static_cache = StaticLatentCache(
+                    num_layers=len(latents), batch=B,
+                    kv_heads=self.config.num_kv_heads,
+                    head_dim=self.config.head_dim,
+                    max_len=max_len, device=context.device,
+                    dtype=cache_dtype,
                 )
+                for idx, c_kv in enumerate(latents):
+                    static_cache.c[idx][:, :prompt_len] = c_kv.to(cache_dtype)
+            else:
+                static_cache = StaticKVCache(
+                    num_layers=len(latents), batch=B,
+                    kv_heads=self.config.num_kv_heads,
+                    head_dim=self.config.head_dim,
+                    max_len=max_len, device=context.device,
+                    dtype=cache_dtype,
+                )
+                cos = mdl.rope_cos[:, :max_len].to(latents[0].dtype)
+                sin = mdl.rope_sin[:, :max_len].to(latents[0].dtype)
+                for idx, c_kv in enumerate(latents):
+                    blk = mdl.blocks[idx % self.config.num_blocks]
+                    blk.write_latent_to_static(
+                        c_kv, cos, sin, static_cache.k[idx], static_cache.v[idx],
+                    )
             static_cache.cursor.fill_(prompt_len)
+            static_cache.py_cursor = prompt_len
             past_key_values = None  # latents no longer needed
+            out.past_key_values = None
+            del latents
 
         # Precompute stop tensor if any
         stop_tensor = None
@@ -3207,6 +3543,7 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
 
         full_loops = self.model._resolve_num_loops(num_loops)
         context = input_ids[:, -self.config.max_position_embeddings:]
+        prefix_head = input_ids[:, : input_ids.shape[1] - context.shape[1]]
         batch_size = context.shape[0]
         device = context.device
         K = len(self.mtp_heads)
@@ -3217,9 +3554,14 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
         def _greedy(logits_row: Tensor, gen: Tensor) -> Tensor:
             logits_last = logits_row[:, :self.config.real_vocab_size].float()
             if repetition_penalty != 1.0:
+                full_gen = (
+                    torch.cat([prefix_head, gen], dim=1)
+                    if prefix_head.shape[1] > 0
+                    else gen
+                )
                 vocab = logits_last.shape[-1]
-                gen_clamped = gen.clamp(max=vocab - 1)
-                in_vocab = (gen < vocab)
+                gen_clamped = full_gen.clamp(max=vocab - 1)
+                in_vocab = (full_gen < vocab)
                 score = torch.gather(logits_last, 1, gen_clamped)
                 penalised = torch.where(
                     score > 0, score / repetition_penalty, score * repetition_penalty,
@@ -3321,7 +3663,10 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
         stats["tokens_per_forward"] = stats["tokens"] / max(stats["forwards"], 1)
         self.last_spec_stats = stats
         max_len = context.shape[1] + max_new_tokens
-        return generated[:, :max_len]
+        trimmed = generated[:, :max_len]
+        if prefix_head.shape[1] > 0:
+            return torch.cat([prefix_head, trimmed], dim=1)
+        return trimmed
 
     def _generate_speculative(
         self,
@@ -3398,6 +3743,7 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
         draft_loops = min(self.config.spec_draft_loops, full_loops)
 
         context = input_ids[:, -self.config.max_position_embeddings:]
+        prefix_head = input_ids[:, : input_ids.shape[1] - context.shape[1]]
         batch_size = context.shape[0]
         device = context.device
         D = spec_draft_tokens
@@ -3413,9 +3759,14 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
             agree token-for-token at temperature 0."""
             logits_last = logits_row[:, :self.config.real_vocab_size].float()
             if repetition_penalty != 1.0:
+                full_gen = (
+                    torch.cat([prefix_head, gen], dim=1)
+                    if prefix_head.shape[1] > 0
+                    else gen
+                )
                 vocab = logits_last.shape[-1]
-                gen_clamped = gen.clamp(max=vocab - 1)
-                in_vocab = (gen < vocab)
+                gen_clamped = full_gen.clamp(max=vocab - 1)
+                in_vocab = (full_gen < vocab)
                 score = torch.gather(logits_last, 1, gen_clamped)
                 penalised = torch.where(
                     score > 0,
@@ -3439,12 +3790,22 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
         generated = context.clone()
         finished = torch.zeros(batch_size, dtype=torch.bool, device=device)
 
+        stats = {
+            "rounds": 0,
+            "forwards": 0,
+            "draft_forwards": 0,
+            "tokens": 0,
+            "drafts_offered": 0,
+            "drafts_accepted": 0,
+        }
         if prompt_len > 1:
             seed = context[:, :-1]
             v_out = self._fwd(seed, use_cache=True, num_loops=full_loops)
             verify_past = cast("PastKV | None", v_out.past_key_values)
             d_out = self._fwd(seed, use_cache=True, num_loops=draft_loops)
             draft_past = cast("PastKV | None", d_out.past_key_values)
+            stats["forwards"] += 1
+            stats["draft_forwards"] += 1
             cache_len = prompt_len - 1
         else:
             # A length-1 prompt has nothing to pre-cache; both caches start
@@ -3470,6 +3831,7 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
                     draft_input, past_key_values=draft_past,
                     use_cache=True, num_loops=draft_loops,
                 )
+                stats["draft_forwards"] += 1
                 draft_past = cast("PastKV | None", dd.past_key_values)
                 dtok = _greedy(cast(Tensor, dd.logits)[:, -1, :], running)
                 draft_tokens.append(dtok)
@@ -3492,6 +3854,8 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
                 verify_input, past_key_values=verify_past,
                 use_cache=True, num_loops=full_loops,
             )
+            stats["forwards"] += 1
+            stats["rounds"] += 1
             verify_past_full = cast("PastKV | None", vv.past_key_values)
             v_logits = cast(Tensor, vv.logits)  # (B, D+1, vocab)
 
@@ -3514,6 +3878,8 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
             all_match = (drafts == verify_preds[:, :D]).all(dim=0)  # (D,)
             mismatches = (~all_match).nonzero(as_tuple=True)[0]
             accept = int(mismatches[0].item()) if mismatches.numel() > 0 else D
+            stats["drafts_offered"] += D
+            stats["drafts_accepted"] += accept
 
             new_cols: list[Tensor] = [drafts[:, i:i + 1] for i in range(accept)]
             # On a mismatch emit the verifier's correction at slot `accept`; on
@@ -3577,14 +3943,17 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
                 d_have = draft_past[0].shape[1] if draft_past[0] is not None else 0
             else:
                 d_have = 0
-            if d_have < keep:
+            if d_have < keep and d_have < generated.shape[1]:
                 ext_toks = generated[:, d_have:keep]
-                de = self._fwd(
-                    ext_toks, past_key_values=draft_past,
-                    use_cache=True, num_loops=draft_loops,
-                )
-                draft_past = cast("PastKV | None", de.past_key_values)
+                if ext_toks.shape[1] > 0:
+                    de = self._fwd(
+                        ext_toks, past_key_values=draft_past,
+                        use_cache=True, num_loops=draft_loops,
+                    )
+                    stats["draft_forwards"] += 1
+                    draft_past = cast("PastKV | None", de.past_key_values)
             cache_len = keep
+            stats["tokens"] = min(produced, max_new_tokens)
 
             if produced >= max_new_tokens:
                 break
@@ -3594,10 +3963,18 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
             ):
                 break
 
+        offered = max(stats["drafts_offered"], 1)
+        stats["acceptance_rate"] = stats["drafts_accepted"] / offered
+        stats["tokens_per_forward"] = stats["tokens"] / max(stats["forwards"], 1)
+        self.last_spec_stats = stats
         # An all-accept round can overshoot the budget by one (the bonus
-        # token); trim to exactly context + max_new_tokens.
+        # token); trim to exactly context + max_new_tokens, then restore any
+        # truncated prompt prefix so return shape matches generate().
         max_len = context.shape[1] + max_new_tokens
-        return generated[:, :max_len]
+        trimmed = generated[:, :max_len]
+        if prefix_head.shape[1] > 0:
+            return torch.cat([prefix_head, trimmed], dim=1)
+        return trimmed
 
 
 # ── HF auto-class registration ───────────────────────────────────────────

@@ -161,6 +161,11 @@ class OSRTConfig(PretrainedConfig):
         # info and need more help to become useful). When None, all
         # intermediate loops are weighted uniformly by aux_loop_loss_weight.
         per_loop_aux_weights: list[float] | None = None,
+        # Relative monotonic loop-improvement reward (ported from nanochat-codhe):
+        # subtracts loop_improvement_loss_weight * ((L_{i-1}.detach() - L_i) /
+        # (L_{i-1}.detach() + 1e-8)) across consecutive loops so late loops
+        # actively improve rather than stalling. 0.0 = OFF (bit-identical).
+        loop_improvement_loss_weight: float = 0.0,
 
         # --- Multi-Token Prediction heads (docs/ARCHITECTURE.md §9.3, §11.4) ---
         # TRAINING-TIME auxiliary objective. In addition to the main +1
@@ -380,6 +385,7 @@ class OSRTConfig(PretrainedConfig):
         self.router_seq_balance_loss_coeff = router_seq_balance_loss_coeff
         self.aux_loop_loss_weight = aux_loop_loss_weight
         self.per_loop_aux_weights = per_loop_aux_weights
+        self.loop_improvement_loss_weight = loop_improvement_loss_weight
         self.mtp_heads = mtp_heads
         self.mtp_loss_weight = mtp_loss_weight
         self.fused_cross_entropy_chunks = fused_cross_entropy_chunks

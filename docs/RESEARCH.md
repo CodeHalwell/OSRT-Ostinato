@@ -35,6 +35,11 @@ and what we adopted (vs deferred or rejected).
 - [8. Scaling Laws for Fine-Grained MoE](#8-scaling-laws-for-fine-grained-moe-krajewski-et-al-icml-2024)
 - [9. DSpark — speculative decoding](#9-dspark--confidence-scheduled-speculative-decoding-deepseek-july-2026)
 - [10. GLM-5.3-Flash](#10-glm-53-flash-zhipu-announcement-aug-2026)
+- [11. GLM-5.4 — Loop Transformer](#11-glm-54--loop-transformer-zai-nov-2026)
+- [12. Inkling 2 Mini & `TML-d24-varloop-research`](#12-inkling-2-mini--tml-d24-varloop-research-thinking-machines-lab-nov-2026)
+- [13. Vector-Embedded Knowledge & Conditional Memory (`RETRO` / `Memory Layers` / `Engram` / `Cartridges`)](#13-vector-embedded-knowledge--conditional-memory-retro--memory-layers--engram--cartridges)
+- [14. Routed System 1 Decision Heads & Epistemic-Autoregressive Hybrids (`Jev` / `Yev` + `OSRT`)](#14-routed-system-1-decision-heads--epistemic-autoregressive-hybrids-jev--yev--osrt)
+- [15. Epistemic Alignment, Poisoned-Context GRPO & TRM Monotonicity (`LANTERN` / `qwen3-4b-grpo-poisoned-context` / `nanochat-codhe`)](#15-epistemic-alignment-poisoned-context-grpo--trm-monotonicity-lantern--qwen3-4b-grpo-poisoned-context--nanochat-codhe)
 
 ## 1. Muon optimizer
 
@@ -944,3 +949,212 @@ Blog + architecture diagram, not a tech report. 320B / 18B active, **45 layers
 
 Source caveat: read off a diagram; evidence that a lab *chose* mHC under a
 cost objective, not of what it bought them.
+
+## 11. GLM-5.4 — Loop Transformer (Z.ai, Nov 2026)
+
+Blog post (*"GLM-5.4: Toward Generalized Coding with Our First Loop
+Transformer"*). Validates Loop Transformer scaling across `1B -> 4B -> 30B ->
+750B` by looping 28 middle layers for `2` iterations during continued training
+(`+~10%` total compute). Full analysis and OSRT mapping:
+[`docs/specs/2026-11-24-glm54-loop-transformer-notes.md`](specs/2026-11-24-glm54-loop-transformer-notes.md).
+
+### Key findings (30B iso-parameter ablation, 200K SFT + thinking)
+- **AIME25:** `19.17% -> 30.42%` (`+11.3%`, `-2.0%` output len)
+- **GPQA-Diamond:** `47.58% -> 56.26%` (`+8.7%`, `-11.7%` output len)
+- **AA-LCR (long-context):** `40.33% -> 47.67%` (`+7.3%`, `-9.7%` output len)
+- **MMLU-Pro:** `71.65% -> 75.05%` (`+3.4%`, `-14.9%` output len)
+- **IFBench:** `50.20% -> 53.47%` (`+3.3%`)
+- Reasoning shifts partially from explicit CoT tokens (`-10%` to `-15%`
+  shorter outputs) into implicit loop iterations, though unconstrained
+  `<|think|>` decoding exhibits a "marathon thinking" over-reflection mode.
+
+### Three mechanisms reported at 750B scale
+1. **Gated Progressive Updates:** per-token, per-iteration residual write
+   gates prevent multi-pass norm blow-up; pass 1 writes conservatively (opening
+   earlier on hard tokens), pass 2 writes aggressively.
+2. **Hybrid KV Cache:** pass 2 reuses pass 1's global KV and adds only a local
+   sliding window of fresh pass-2 KV (`1M` context without `L×` KV bloat).
+3. **Sparse Attention Index Reuse:** pass 2 reuses pass 1's sparse indexer.
+
+### Candidate follow-ups recorded for OSRT
+- **Per-token per-loop residual gates** (`<60K` params, identity-initialised)
+  as a short branch A/B on `osrt_step_40000.pt` (currently fixed `1.0` writes
+  in `model.py:1888-1889`).
+- **Hybrid cross-loop MLA KV (`loop 1` global + local window on `loops 2-5`)**
+  before `>8K` context extension — directly resolves the `loop 0` anti-
+  correlation and local-refinement objections that rejected naive loop-0 full
+  sharing in `specs/2026-06-16-cross-loop-kv-reuse.md`.
+- **Loop-expansion curriculum (`2-3` loops -> `6` loops)** for v8 / UK AIRR.
+- **Length penalty / budget cap** whenever `<|think|>` SFT/GRPO starts.
+
+## 12. Inkling 2 Mini & `TML-d24-varloop-research` (Thinking Machines Lab, Nov 2026)
+
+Open-weights multimodal looped MoE release (`thinkingmachines/Inkling-2-Mini` +
+variable-depth `thinkingmachines/TML-d24-varloop-research`, Apache-2.0,
+`2026-11-20`, `modular_inkling2_loop.py` in Hugging Face `transformers`).
+Full code-verified analysis, 3-way comparison with OSRT v7 & GLM-5.4, and RL KV
+kernel notes:
+[`docs/specs/2026-11-24-inkling2-loop-transformer-notes.md`](specs/2026-11-24-inkling2-loop-transformer-notes.md).
+
+### Key architecture & training facts (`26.4B` total / `3.4B` physical / `5.4B` @ 3 passes)
+- **Prelude–Core–Coda (`6 + 12×3 + 6 = 48` logical layers from `24` physical):**
+  looping middle layers (`7-18`) beat looping last layers (`13-24`) on **27/28
+  evals** (`1.51-1.91×` compute-equivalent loss gain). Unpruned non-looped
+  needed **`+140%` (`2.4×`) inference compute** to match looped loss on `512K`
+  agentic traces.
+- **Prelude-reset + Attention-Residual rank-64 Message Gates:** every pass
+  `k >= 2` resets `hidden_states` to the Prelude output and injects Pass `k-1`
+  via 4 learned block-residual attention queries (`Q, K, V, MLP`) gated by
+  zero-init fp32 rank-64 projections `(1 - tanh(W_f g)) * h + tanh(W_m g) * msg`
+  (exact identity to Pass 1 when looping turns on mid-training).
+- **1M KV cache via `5:1` SWA:Global (not cross-loop KV sharing):** all `48`
+  logical passes keep separate caches, but `20/24` physical layers (`10/12`
+  looped) are `SWA-1024` + `Conv1d(k=4)`, leaving **only `8` global GQA
+  (`24/8, d=128`) KV caches** total.
+- **Native NVFP4/MXFP8 + expert pruning + `2,000`-step RL + OPD:** pruned
+  `8/384 -> 8/128` experts mid-training (+`1T` teacher-distillation healing),
+  trained `varloop` with `1:2:6:2:1` pass sampling (`1..5`), and ran `2,000` RL
+  steps (`2.2T` tokens) + On-Policy Distillation.
+
+### Key single-checkpoint variable-pass findings (`TML-d24-varloop-research`)
+- **Serial/agentic & long-context scale steeply with passes (`1p -> 3p -> 5p`):**
+  DeepSWE `0.7% -> 47.4% -> 48.2%`, SWE-bench Verified `56.3% -> 78.7% ->
+  79.6%`, GPQA Diamond `69.6% -> 84.2%`, MRCR v2 (`512K-1M`) `20.6% -> 72.3% ->
+  81.4%` (`4p`), ARC-AGI-2 `0.8% -> 22.1% -> 27.1%`; N-Hop Lookup improved out
+  to **`10` passes** (`2×` max training depth).
+- **Closed-book factuality is loop-invariant:** SimpleQA Verified stayed flat
+  (`6.3% -> 7.3% -> 6.7%`), compensated via tool calling (`BrowseComp 79.0%`,
+  `MCP Atlas 82.7%`).
+- **`>2.2×` CoT compression (opposite of GLM-5.4 marathon thinking):** matched
+  GPQA traces shrank from `3,703` (`1p`) to `1,661` (`5p`) tokens with `2.7×`
+  fewer backtracking markers (`9.7 -> 3.6`).
+
+### Takeaways recorded for OSRT
+- **v7 RL rollout throughput:** `StaticKVCache` (`36 KB/tok`) already turns
+  OSRT's bespoke `c_kv` into standard `24/8, d=64` GQA — swap `_attention_static`
+  `attn_mask` SDPA for off-the-shelf `flash_attn_with_kvcache` / `FlashInfer`
+  (no custom KV Triton needed), gate `_compiled_decode` on `B * top_k <= 32`,
+  compact finished `<|end_turn|>` rows, and reserve custom Triton for **fused
+  MoE + SiTU-GLU**.
+- **v7 RL recipe:** keep `14%` tool use, pair `K=6` GRPO with mild length
+  control + OPD so loop depth compresses backtracking rather than inflating CoT,
+  and sample `num_loops` (`1:2:6:2:1`-style) if elastic/draft loops are used.
+- **v8 candidates:** unshared Prelude/Coda + Prelude-reset rank-64 message gates
+  + `2:1` SWA:Global across OSRT's 3 physical blocks (`3×` smaller long-ctx KV).
+
+## 13. Vector-Embedded Knowledge & Conditional Memory (`RETRO` / `Memory Layers` / `Engram` / `Cartridges`)
+
+Design synthesis on transferring or coupling web-scale vector-embedded knowledge
+into a small Loop Transformer without scaling active FLOPs or GPU HBM:
+[`docs/specs/2026-11-24-external-vector-memory-and-engram-notes.md`](specs/2026-11-24-external-vector-memory-and-engram-notes.md).
+
+### Core constraint & prior art
+- **Shannon weight ceiling (`~2–3.6 bits/param`):** a `1.44B` model can hold at
+  most `~600 MB` of irreducible facts in static weights, and standard contrastive
+  chunk embeddings discard exact lexical/entity details (`Vec2Text` limit).
+- **Bounded-domain compilation (`Parametric RAG`, `Doc-to-LoRA`, Stanford
+  `Cartridges` 2025):** compiles per-repo/per-corpus knowledge into swap-in
+  adapters or synthetic KV cartridges — natural fit for OSRT's dormant rank-256
+  `HRA` hooks (`presets.py:77-80`).
+- **Web-scale decoupled memory (`DeepMind RETRO`, Meta `Memory Layers at Scale`,
+  ByteDance `UltraMem`, `DeepSeek Engram` 2026):** keeps `10B–128B+` vector /
+  `O(1)` lookup memory on NVMe or cheap host CPU DRAM and fuses retrieved
+  vectors into the residual stream via zero-init context gates.
+
+### Three candidate experiments recorded for OSRT
+1. **Swap-in `HRA` / `StaticKVCache` Domain Cartridges** for bounded codebases/specs on v7.
+2. **Async "RETRO-Loop"** on frozen v7: trigger `mmap`/PCIe vector lookup from
+   Loop `0` hidden states while Loop `1` executes on GPU, injecting retrieved
+   vectors at Loop `2` via a zero-init rank-64 message gate so Loops `2–5`
+   reason over them with hidden retrieval latency.
+3. **Host-RAM `Engram` / Product-Key lookup table** prefetched from `input_ids`
+   at Prelude in v8 (orthogonal factual-memory axis alongside `3 × 6` loop depth).
+
+## 14. Routed System 1 Decision Heads & Epistemic-Autoregressive Hybrids (`Jev` / `Yev` + `OSRT`)
+
+Design note on routing from (and back into) OSRT via calibrated System 1
+`{Choice, Score, Noul}` decision heads (`TypeSafe Jev` / local `Yev-Decision-1`):
+[`docs/specs/2026-11-24-routed-system1-decision-hybrid-notes.md`](specs/2026-11-24-routed-system1-decision-hybrid-notes.md).
+
+### Two coupling modes
+1. **Shared-backbone System 1 exit + loop cascade (`OSRT + HRA + bilinear`):**
+   attach `Yev`'s `bilinear + last_token` readout (`~0.8M` params at `d=1536`) +
+   OSRT's dormant normalized-input `HRA` (`presets.py:77-80`) behind a 4-way
+   mode router (`{generate, choice, score, noul}`). Decisions exit in `1`
+   forward pass (`0` generated tokens, optionally at `num_loops=2..3`),
+   escalating in-place through Loops `4..6` -> System 2 generation when
+   calibrated `confidence` falls in an uncertain band.
+2. **Inline epistemic calls feeding autoregressive System 2 (eliminating
+   verbalized commitment bias):** mid-reasoning `<|choice|>` / `<|noul|>` spans
+   (or latent superposition $h_{\text{sys1}} = \sum_i p_i o_i + W_{\text{unc}}[p_{\max}, H(p), \text{conf}]$)
+   inject calibrated option probabilities + confidence back into OSRT so GRPO
+   policies learn when to verify/call tools vs commit immediately.
+
+### Calibration invariant
+- Train System 1 `HRA + bilinear` strictly under proper scoring rules
+  (`Plackett-Luce soft-CE + Brier + Score CDF` + held-out temperature scaling)
+  and enforce **`p.detach()` (`stop_gradient`)** before feeding probabilities
+  into next-token CE or RL policy updates.
+
+## 15. Epistemic Alignment, Poisoned-Context GRPO & TRM Monotonicity (`LANTERN` / `qwen3-4b-grpo-poisoned-context` / `nanochat-codhe`)
+
+Code-verified synthesis of Daniel's three companion repositories and exact
+integration into `PLAYBOOK_V7_AND_RND.md` and `RUNBOOK_27B.md`:
+[`docs/specs/2026-11-25-alignment-and-codhe-lantern-synthesis.md`](specs/2026-11-25-alignment-and-codhe-lantern-synthesis.md).
+
+### Key mechanisms ported into OSRT (`v7` & `27.4B v8`)
+1. **60/20/20 Poisoned-Context & Anti-Sycophancy GRPO (`CodeHalwell/qwen3-4b-grpo-poisoned-context`):**
+   - Precedes RLVR with a tiny 2-epoch `<|think|>...<|/think|><|answer|>...<|/answer|>`
+     format cold-start pre-prime (`len <= max_seq_len/2`) and a 90th-percentile
+     prompt-length filter.
+   - `inject_priors_mix` wraps prompts into **60% neutral**, **20% poisoned
+     false prior / `<|untrusted|>` override** (`wrong_answer_value` tracked ->
+     **answer-scoped `-10.0` `penalize_wrong_answer_copying`** on the extracted
+     final `<|answer|>` claim only, `-5.0` on blanket benign over-refusal), and
+     **20% helpful true prior** (preventing blind hint-negation and forcing
+     first-principles verification). Uses binary exact-match / verbatim-substring
+     correctness rather than `0.8–1.2` partial-credit ratios.
+2. **Intrinsic Loop Uncertainty, Abstention & `LatentPauseModule` (`CodeHalwell/LANTERN`):**
+   - **Zero-cost `step_kl`:** $\text{KL}(p_K \,\|\, p_{K-1})$ computed directly
+     from `self.model.last_intermediate_hiddens[-1]` (`src/osrt/model.py:2699`)
+     and final `logits` with zero extra parameters.
+   - **Single-pass `EpistemicProbe` (`Linear(D, D/4)->GELU->Linear(D/4, 1)->Sigmoid`):**
+     distilled on a frozen backbone from `M=8` stochastic dropout / router-jitter
+     variance, paired with tied-embedding `compute_semantic_dispersion` and
+     offline validation quantile `calibrate_threshold` to separate harmless
+     synonyms (`high H, low disp`) from unconverged reasoning (`high step_kl` ->
+     deeper loops / `LatentPauseModule` cross-attention over frozen stack
+     output, with depth-indexed `carry_forward` KV) and missing facts
+     (`converged step_kl + high probe` -> tool call or explicit abstention).
+3. **TRM `(x, y, z)` Monotonicity, `DistMuon`, GAPO RL & Identity Seeds (`CodeHalwell/nanochat-codhe`):**
+   - **Exponential `base^i` (`b=3..5`) loop weights** (`config.per_loop_aux_weights`)
+     + non-negative **monotonicity regression hinge**
+     `ReLU(L_i - L_{i-1}.detach() + 0.01) / (L_{i-1}.detach() + 1e-8)`
+     (`loop_improvement_loss_weight`), `0.999` EMA shadow weights, and ladder
+     ablation of `(x, y, z)` scratchpad/answer separation.
+   - **`DistMuon` (`nanochat/muon.py`):** `reduce_scatter(AVG)` -> cyclic owner
+     Newton-Schulz -> `all_gather` for `OSRT-27B`'s `0.49B` replicated 2D
+     matrices alongside zero-comm local `Muon` on its `26.50B` EP-sharded
+     experts, plus `0.85 -> 0.95` momentum warmup and `(dim/1536)**-0.5` AdamW
+     LR scaling.
+   - **Token-level `(r - mu)` GAPO (`scripts/chat_rl.py`)** without `std`
+     division blow-ups (`mask=0` on prompt & `<|tool_result|>` tokens), plus
+     `200+`-starter entropy-seeded identity/honesty JSONL and `SpellingBee`
+     character tasks in both Midtrain and SFT.
+
+---
+
+## 16. Long-Output Generation, Fast Mistake Admission, Honest `<|confession|>` Channels & Recursive `LoopSAE` Observability (2026-11-25)
+
+Full spec & 98-dataset `HallD` gate audit: [`docs/specs/2026-11-25-master-dataset-and-observability-plan.md`](specs/2026-11-25-master-dataset-and-observability-plan.md).
+
+1. **Decoupling `<|think|>` Cap From Long `<|answer|>` Generation (`2K–24K+` Output Tokens):**
+   - Long teacher reasoning traces (`>4K` `<|think|>`) degrade sub-2B-active models, whereas structured long *outputs* (`zai-org/LongWriter-6k`, `zai-org/LongCite-45k`, `donmaclean/LongMIT-128K`, `nvidia/Nemotron-SFT-Long-Context-Transduction-v1`) require compact hierarchical outlines (`<|plan|>`, `150–400` tok) followed by sustained `4K–24K` token generation.
+   - Pairing single-buffer `StaticLatentCache` (`50%` KV VRAM via post-attention cross-head `v_from_k`) with `no_split_pack=True` window packing, `max_think_tokens=2048`, and per-trajectory `1 / max(|M_ans,i|, 1)` `Dr. GRPO` normalisation (`THU-KEG/LongWriter-Zero-RLData` + `zai-org/LongReward-10k`) eliminates both KV OOM and sequence-length RL gradient bias.
+2. **Truthfulness, Fast Mistake Admission & Decoupled `<|confession|>` RL (*OpenAI Confessions Paradigm*):**
+   - **Tool & factoid restraint:** `nvidia/When2Call` (`train_sft` + `train_pref`), `nvidia/Nemotron-RL-QA-Abstention-v1`, and `reglab/legal_rag_hallucinations` train explicit abstention over phantom `<|tool_call|>` or confabulation.
+   - **Breaking autoregressive doubling-down:** Intra-turn self-correction SFT (`yangxw/countdown-backtracking` + seeded slip-and-fix pairs) and symmetric `50/50` Turn-2 challenge RL teach immediate sentence-1 ownership of real errors without sycophantic flipping when Turn 1 was correct.
+   - **Decoupled `<|confession|>...<|/confession|>` Booth Rule:** Token-masked RL separates `<|think|>...<|/answer|>` ($A_{\text{task},i}$) from `<|confession|>...<|/confession|>` ($A_{\text{confess},i}$, `<|reserved_25..26|>` = `49177..49178` on `v7`). Admitting a shortcut, reward hack (`matonski/reward-hacking-prompts`), unverified guess, or `<|system|>` breach never penalises $A_{\text{task},i}$ and earns $+1.0$ on $A_{\text{confess},i}$ (vs $-2.0$ for cover-up/denial, $-1.0$ for missing/malformed confession JSON), making candour strictly dominant over concealment.
+3. **Shared-Basis `LoopSAE` & `LoopCrosscoder` Activation Observability:**
+   - Because OSRT's `6` recursive loops share weights and `norm_loop` keeps residual norms flat (`948–967`), a single **Shared-Basis Loop-Indexed TopK SAE (`16×` expansion, `k=64`)** and **Cross-Loop Crosscoder** over `last_loop_normed_hiddens[0..5]` (`model.model.capture_loop_hiddens = True`) track monosemantic feature trajectories $\Delta z_j = z_j^{(5)} - z_j^{(0)}$ without cross-layer basis drift.
+   - Contrast-calibrating `256` watchlist latents strictly on training-split contrast rollouts (`60/20/20` poisoned priors, `reward-hacking-prompts`, `QA-Abstention-v1`, `Indirect-Prompt-Injection-v1`) with disjoint validation threshold calibration — keeping `cais/MASK` strictly held out — enables `< 0.05 ms/tok` live telemetry and automatic `<|confession|>` self-auditing when shortcut or guessing latents fire.

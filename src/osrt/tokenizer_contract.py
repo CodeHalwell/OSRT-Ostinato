@@ -59,6 +59,19 @@ OSTINATO_SPECIAL_TOKENS: tuple[str, ...] = (
 OSTINATO_FIRST_SPECIAL_ID = 49152
 assert len(OSTINATO_SPECIAL_TOKENS) == 32
 
+# Canonical v7 reserved-slot bindings (ids 49173..49178) for spotlighting,
+# long-output planning, and decoupled honesty confessions without altering the
+# frozen 49,184 v7 tokenizer vocabulary. v8 (128,000 vocab) promotes these to
+# named special tokens directly.
+OSTINATO_RESERVED_MARKER_ALIASES: dict[str, str] = {
+    "<|untrusted|>": "<|reserved_21|>",
+    "<|/untrusted|>": "<|reserved_22|>",
+    "<|plan|>": "<|reserved_23|>",
+    "<|/plan|>": "<|reserved_24|>",
+    "<|confession|>": "<|reserved_25|>",
+    "<|/confession|>": "<|reserved_26|>",
+}
+
 
 def validate_tokenizer_contract(
     tokenizer: _Tokenizer,

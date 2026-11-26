@@ -44,12 +44,20 @@ import torch
 
 from osrt.config import OSRTConfig
 from osrt.train import run_training
-from osrt.train_config import FullSFTConfig, MidtrainConfig, PretrainConfig
+from osrt.train_config import (
+    FullSFTConfig,
+    FullSFTV2Config,
+    MidtrainConfig,
+    MidtrainV5Config,
+    PretrainConfig,
+)
 
 CONFIGS = {
     "pretrain": PretrainConfig,
     "midtrain": MidtrainConfig,
+    "midtrain_v5": MidtrainV5Config,
     "full_sft": FullSFTConfig,
+    "full_sft_v2": FullSFTV2Config,
 }
 
 
@@ -234,11 +242,20 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _exp_loop_weights(n_inter: int = 5, base: float = 3.0) -> list[float]:
+    """Mean-1.0 exponential weights (sum == n_inter) preserving total aux scale."""
+    raw = [base**i for i in range(n_inter)]
+    s = sum(raw)
+    return [n_inter * w / s for w in raw]
+
+
 def _build_model_config(
     tokenizer_path: str,
     legacy_gates: bool = False,
     *,
     mtp_loss_weight: float | None = None,
+    per_loop_aux_weights: list[float] | None = None,
+    loop_improvement_loss_weight: float | None = None,
 ) -> OSRTConfig:
     """Load the tokenizer once to seed vocab/special-token IDs into the config.
 
@@ -281,9 +298,13 @@ def _build_model_config(
             f"a checkpoint trained at one vocab cannot load at another.",
             flush=True,
         )
-    extra = {}
+    extra: dict = {}
     if mtp_loss_weight is not None:
         extra["mtp_loss_weight"] = mtp_loss_weight
+    if per_loop_aux_weights is not None:
+        extra["per_loop_aux_weights"] = per_loop_aux_weights
+    if loop_improvement_loss_weight is not None:
+        extra["loop_improvement_loss_weight"] = loop_improvement_loss_weight
     return build_config(
         vocab_size=padded,
         real_vocab_size=real,
@@ -327,10 +348,22 @@ def main(argv: list[str] | None = None) -> None:
     # The midtrain and full-SFT lineages keep the trunk's routing function
     # (app.py midtrain: router_bias_in_gates=True); the resume check refuses
     # anything else. Full-weight SFT zeros MTP loss to optimise pure assistant CE.
+    is_v5_or_sft2 = args.config in ("midtrain_v5", "full_sft_v2")
     model_config = _build_model_config(
         args.tokenizer_path,
-        legacy_gates=args.config in ("midtrain", "full_sft"),
-        mtp_loss_weight=0.0 if args.config == "full_sft" else None,
+        legacy_gates=args.config in (
+            "midtrain",
+            "midtrain_v5",
+            "full_sft",
+            "full_sft_v2",
+        ),
+        mtp_loss_weight=(
+            0.0
+            if args.config in ("midtrain_v5", "full_sft", "full_sft_v2")
+            else None
+        ),
+        per_loop_aux_weights=_exp_loop_weights(5, 3.0) if is_v5_or_sft2 else None,
+        loop_improvement_loss_weight=0.05 if args.config == "midtrain_v5" else None,
     )
 
     train_cfg = CONFIGS[args.config]()

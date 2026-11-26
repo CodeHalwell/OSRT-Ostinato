@@ -38,7 +38,12 @@ SAMPLE_CHARS = 200
 
 
 @app.function(secrets=[modal.Secret.from_name("hf-secret")], timeout=3600, cpu=4)
-def preflight(phase_filter: str, sft: bool = False, midtrain: bool = False) -> str:
+def preflight(
+    phase_filter: str,
+    sft: bool = False,
+    midtrain: bool = False,
+    config_name: str = "",
+) -> str:
     import os
     import random
     import sys
@@ -46,19 +51,34 @@ def preflight(phase_filter: str, sft: bool = False, midtrain: bool = False) -> s
     from collections import Counter
 
     sys.path.insert(0, "/root/src")
+    from datasets import IterableDataset as HFIterableDataset
     from datasets import load_dataset
+    from huggingface_hub import HfFileSystem
     from transformers import AutoTokenizer
 
     import osrt.sft_data  # noqa: F401 — registers format="sft"
     from osrt.data import process_row
-    from osrt.train_config import MidtrainConfig, PretrainConfig, SFTProbeConfig
+    from osrt.train_config import (
+        FullSFTConfig,
+        FullSFTV2Config,
+        MidtrainConfig,
+        MidtrainV5Config,
+        PretrainConfig,
+        SFTProbeConfig,
+    )
 
     tok = AutoTokenizer.from_pretrained("/root/tokenizer")
     token = os.environ.get("HF_TOKEN")
-    if sft:
+    if config_name == "midtrain_v5":
+        phases = MidtrainV5Config().phases
+    elif config_name == "full_sft":
+        phases = FullSFTConfig().phases
+    elif config_name == "full_sft_v2":
+        phases = FullSFTV2Config().phases
+    elif config_name == "sft_probe" or sft:
         sc = SFTProbeConfig()
         phases = {"sft-probe": {"seq_len": sc.seq_len, "datasets": sc.train_datasets()}}
-    elif midtrain:
+    elif config_name == "midtrain" or midtrain:
         phases = MidtrainConfig().phases
     else:
         phases = PretrainConfig().phases
@@ -71,10 +91,38 @@ def preflight(phase_filter: str, sft: bool = False, midtrain: bool = False) -> s
         for d in ph["datasets"]:
             t0 = time.time()
             try:
-                kw = dict(split=d.get("split", "train"), streaming=True, token=token)
-                if d.get("hf_config"):
-                    kw["name"] = d["hf_config"]
-                ds = load_dataset(d["hf_id"], **kw)
+                jsonl_files = d.get("jsonl_files")
+                if jsonl_files:
+                    rel_list = (
+                        [jsonl_files]
+                        if isinstance(jsonl_files, str)
+                        else list(jsonl_files)
+                    )
+                    rid = d["hf_id"]
+
+                    def _gen_raw(files: list[str] = rel_list, repo_id: str = rid):
+                        fs = HfFileSystem(token=token)
+                        for rel in files:
+                            with fs.open(
+                                f"datasets/{repo_id}/{rel.lstrip('/')}",
+                                "r",
+                                encoding="utf-8",
+                            ) as fh:
+                                for ln in fh:
+                                    s = ln.strip()
+                                    if s:
+                                        yield {"_raw_json": s}
+
+                    ds = HFIterableDataset.from_generator(_gen_raw)
+                else:
+                    kw = dict(
+                        split=d.get("split", "train"), streaming=True, token=token
+                    )
+                    if d.get("hf_config"):
+                        kw["name"] = d["hf_config"]
+                    if d.get("data_files"):
+                        kw["data_files"] = d["data_files"]
+                    ds = load_dataset(d["hf_id"], **kw)
                 seen = passed = 0
                 reasons: Counter[str] = Counter()
                 paths: Counter[str] = Counter()
@@ -136,5 +184,10 @@ def preflight(phase_filter: str, sft: bool = False, midtrain: bool = False) -> s
 
 
 @app.local_entrypoint()
-def main(phase: str = "", sft: bool = False, midtrain: bool = False):
-    print(preflight.remote(phase, sft, midtrain))
+def main(
+    phase: str = "",
+    sft: bool = False,
+    midtrain: bool = False,
+    config: str = "",
+):
+    print(preflight.remote(phase, sft, midtrain, config))
