@@ -1472,8 +1472,15 @@ class LongContext32KConfig(MidtrainConfig):
     dataloader_num_workers: int = 0
     gradient_checkpointing: bool = True
     max_position_embeddings: int = 32_768
-    rope_theta: float = 500_000.0
-    rope_scaling: dict | None = None
+    rope_theta: float = 10_000.0
+    rope_scaling: dict | None = {  # noqa: RUF012
+        "type": "yarn",
+        "factor": 4.0,
+        "original_max_position_embeddings": 8192,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "mscale": 1.0,
+    }
     attn_mscale: float = 1.0
     fused_cross_entropy_chunks: int = 16
     loop_sliding_window: int | None = None
@@ -1491,7 +1498,7 @@ class LongContext32KConfig(MidtrainConfig):
 
 
 class LongContext128KConfig(LongContext32KConfig):
-    """Track LC Stage 2: 32K -> 128K base context extension (ABF + YaRN + mscale)."""
+    """Track LC Stage 2: 32K -> 128K base context extension (YaRN factor=16 + mscale)."""
 
     _total_steps: int = 1_000
     warmup_steps: int = 50
@@ -1502,11 +1509,11 @@ class LongContext128KConfig(LongContext32KConfig):
     muon_lr: float = 6e-4
     muon_min_lr: float = 1.2e-4
     max_position_embeddings: int = 131_072
-    rope_theta: float = 5_000_000.0
+    rope_theta: float = 10_000.0
     rope_scaling: dict | None = {  # noqa: RUF012
         "type": "yarn",
-        "factor": 4.0,
-        "original_max_position_embeddings": 32_768,
+        "factor": 16.0,
+        "original_max_position_embeddings": 8192,
         "beta_fast": 32.0,
         "beta_slow": 1.0,
         "mscale": 1.0,
@@ -1538,11 +1545,11 @@ class LongContext256KConfig(LongContext128KConfig):
     muon_lr: float = 4.5e-4
     muon_min_lr: float = 6e-5
     max_position_embeddings: int = 262_144
-    rope_theta: float = 10_000_000.0
+    rope_theta: float = 10_000.0
     rope_scaling: dict | None = {  # noqa: RUF012
         "type": "yarn",
-        "factor": 8.0,
-        "original_max_position_embeddings": 32_768,
+        "factor": 32.0,
+        "original_max_position_embeddings": 8192,
         "beta_fast": 32.0,
         "beta_slow": 1.0,
         "mscale": 1.0,
@@ -1575,11 +1582,11 @@ class FullSFTLongConfig(FullSFTV2Config):
     eval_batch_size: int = 2
     gradient_checkpointing: bool = True
     max_position_embeddings: int = 262_144
-    rope_theta: float = 10_000_000.0
+    rope_theta: float = 10_000.0
     rope_scaling: dict | None = {  # noqa: RUF012
         "type": "yarn",
-        "factor": 8.0,
-        "original_max_position_embeddings": 32_768,
+        "factor": 32.0,
+        "original_max_position_embeddings": 8192,
         "beta_fast": 32.0,
         "beta_slow": 1.0,
         "mscale": 1.0,

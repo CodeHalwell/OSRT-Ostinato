@@ -124,10 +124,14 @@ OSRT_V7: dict = dict(
 )
 
 # ── Track LC long-context presets (32K -> 128K -> 256K) ──────────────────
+# Empirical zero-shot probe on midtrain_v5 step 23,000 (2026-12-01):
+# keeping native rope_theta=10,000 + YaRN(orig=8192, factor=4) achieves
+# 2.6713 loss (ppl 14.46) zero-shot at 32K vs 6.0532 unscaled and 6.7839
+# for naive ABF 500K, while keeping 8K within +0.027 nats (2.6927 vs 2.6655).
 OSRT_V7_LONG_32K: dict = {
     **OSRT_V7,
     "max_position_embeddings": 32_768,
-    "rope_theta": 500_000.0,
+    "rope_theta": 10_000.0,
     "rope_scaling": {
         "type": "yarn",
         "factor": 4.0,
@@ -142,7 +146,7 @@ OSRT_V7_LONG_32K: dict = {
 OSRT_V7_LONG_128K: dict = {
     **OSRT_V7,
     "max_position_embeddings": 131_072,
-    "rope_theta": 5_000_000.0,
+    "rope_theta": 10_000.0,
     "rope_scaling": {
         "type": "yarn",
         "factor": 16.0,
@@ -157,7 +161,7 @@ OSRT_V7_LONG_128K: dict = {
 OSRT_V7_LONG_256K: dict = {
     **OSRT_V7,
     "max_position_embeddings": 262_144,
-    "rope_theta": 10_000_000.0,
+    "rope_theta": 10_000.0,
     "rope_scaling": {
         "type": "yarn",
         "factor": 32.0,
