@@ -46,7 +46,11 @@ from osrt.config import OSRTConfig
 from osrt.train import run_training
 from osrt.train_config import (
     FullSFTConfig,
+    FullSFTLongConfig,
     FullSFTV2Config,
+    LongContext32KConfig,
+    LongContext128KConfig,
+    LongContext256KConfig,
     MidtrainConfig,
     MidtrainV5Config,
     PretrainConfig,
@@ -56,8 +60,12 @@ CONFIGS = {
     "pretrain": PretrainConfig,
     "midtrain": MidtrainConfig,
     "midtrain_v5": MidtrainV5Config,
+    "long_ctx_32k": LongContext32KConfig,
+    "long_ctx_128k": LongContext128KConfig,
+    "long_ctx_256k": LongContext256KConfig,
     "full_sft": FullSFTConfig,
     "full_sft_v2": FullSFTV2Config,
+    "full_sft_long": FullSFTLongConfig,
 }
 
 
@@ -239,6 +247,42 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "(80 GB H100). An explicit value wins."
         ),
     )
+    p.add_argument(
+        "--rope-theta",
+        type=float,
+        default=None,
+        help="Override model RoPE base frequency (e.g. 500000.0 for 32K ABF).",
+    )
+    p.add_argument(
+        "--max-pos",
+        type=int,
+        default=None,
+        help="Override model max_position_embeddings.",
+    )
+    p.add_argument(
+        "--rope-scaling-json",
+        type=str,
+        default=None,
+        help="Override rope_scaling as JSON string (e.g. '{\"type\":\"yarn\",\"factor\":4.0}').",
+    )
+    p.add_argument(
+        "--attn-mscale",
+        type=float,
+        default=None,
+        help="Override explicit attention temperature mscale multiplier.",
+    )
+    p.add_argument(
+        "--loop-sliding-window",
+        type=int,
+        default=None,
+        help="Override middle-loop sliding window size (0 disables).",
+    )
+    p.add_argument(
+        "--fused-ce-chunks",
+        type=int,
+        default=None,
+        help="Override fused_cross_entropy_chunks (default from config or 8).",
+    )
     return p.parse_args(argv)
 
 
@@ -256,6 +300,12 @@ def _build_model_config(
     mtp_loss_weight: float | None = None,
     per_loop_aux_weights: list[float] | None = None,
     loop_improvement_loss_weight: float | None = None,
+    max_position_embeddings: int | None = None,
+    rope_theta: float | None = None,
+    rope_scaling: dict | None = None,
+    attn_mscale: float | None = None,
+    loop_sliding_window: int | None = None,
+    fused_cross_entropy_chunks: int = 8,
 ) -> OSRTConfig:
     """Load the tokenizer once to seed vocab/special-token IDs into the config.
 
@@ -305,13 +355,23 @@ def _build_model_config(
         extra["per_loop_aux_weights"] = per_loop_aux_weights
     if loop_improvement_loss_weight is not None:
         extra["loop_improvement_loss_weight"] = loop_improvement_loss_weight
+    if max_position_embeddings is not None:
+        extra["max_position_embeddings"] = max_position_embeddings
+    if rope_theta is not None:
+        extra["rope_theta"] = rope_theta
+    if rope_scaling is not None:
+        extra["rope_scaling"] = rope_scaling
+    if attn_mscale is not None:
+        extra["attn_mscale"] = attn_mscale
+    if loop_sliding_window is not None:
+        extra["loop_sliding_window"] = loop_sliding_window
     return build_config(
         vocab_size=padded,
         real_vocab_size=real,
         bos_token_id=tok.bos_token_id,
         eos_token_id=tok.eos_token_id,
         pad_token_id=tok.pad_token_id,
-        fused_cross_entropy_chunks=8,
+        fused_cross_entropy_chunks=fused_cross_entropy_chunks,
         router_bias_in_gates=legacy_gates,
         **extra,
     )
@@ -345,28 +405,70 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(2)
     print(f"CUDA device: {torch.cuda.get_device_name(0)}", flush=True)
 
-    # The midtrain and full-SFT lineages keep the trunk's routing function
-    # (app.py midtrain: router_bias_in_gates=True); the resume check refuses
-    # anything else. Full-weight SFT zeros MTP loss to optimise pure assistant CE.
-    is_v5_or_sft2 = args.config in ("midtrain_v5", "full_sft_v2")
-    model_config = _build_model_config(
-        args.tokenizer_path,
-        legacy_gates=args.config in (
-            "midtrain",
-            "midtrain_v5",
-            "full_sft",
-            "full_sft_v2",
-        ),
-        mtp_loss_weight=(
-            0.0
-            if args.config in ("midtrain_v5", "full_sft", "full_sft_v2")
-            else None
-        ),
-        per_loop_aux_weights=_exp_loop_weights(5, 3.0) if is_v5_or_sft2 else None,
-        loop_improvement_loss_weight=0.05 if args.config == "midtrain_v5" else None,
+    # The midtrain, long-context, and full-SFT lineages keep the trunk's
+    # routing function (router_bias_in_gates=True); the resume check refuses
+    # anything else. Full-weight SFT and post-v5 continued pretrain zero MTP
+    # loss to concentrate budget on main + loop-aux CE.
+    train_cfg = CONFIGS[args.config]()
+    v5_lineage = {
+        "midtrain_v5",
+        "long_ctx_32k",
+        "long_ctx_128k",
+        "long_ctx_256k",
+        "full_sft_v2",
+        "full_sft_long",
+    }
+    legacy_lineage = {"midtrain", "full_sft", *v5_lineage}
+    is_v5_lineage = args.config in v5_lineage
+    is_pretrain_v5_family = args.config in {
+        "midtrain_v5",
+        "long_ctx_32k",
+        "long_ctx_128k",
+        "long_ctx_256k",
+    }
+
+    rope_scaling = getattr(train_cfg, "rope_scaling", None)
+    if args.rope_scaling_json is not None:
+        import json
+        rope_scaling = json.loads(args.rope_scaling_json)
+    loop_sw = getattr(train_cfg, "loop_sliding_window", None)
+    if args.loop_sliding_window is not None:
+        loop_sw = None if args.loop_sliding_window <= 0 else args.loop_sliding_window
+    fce_chunks = (
+        args.fused_ce_chunks
+        if args.fused_ce_chunks is not None
+        else int(getattr(train_cfg, "fused_cross_entropy_chunks", 8))
     )
 
-    train_cfg = CONFIGS[args.config]()
+    model_config = _build_model_config(
+        args.tokenizer_path,
+        legacy_gates=args.config in legacy_lineage,
+        mtp_loss_weight=(
+            0.0
+            if args.config in {"full_sft", *v5_lineage}
+            else None
+        ),
+        per_loop_aux_weights=_exp_loop_weights(5, 3.0) if is_v5_lineage else None,
+        loop_improvement_loss_weight=0.05 if is_pretrain_v5_family else None,
+        max_position_embeddings=(
+            args.max_pos
+            if args.max_pos is not None
+            else getattr(train_cfg, "max_position_embeddings", None)
+        ),
+        rope_theta=(
+            args.rope_theta
+            if args.rope_theta is not None
+            else getattr(train_cfg, "rope_theta", None)
+        ),
+        rope_scaling=rope_scaling,
+        attn_mscale=(
+            args.attn_mscale
+            if args.attn_mscale is not None
+            else getattr(train_cfg, "attn_mscale", None)
+        ),
+        loop_sliding_window=loop_sw,
+        fused_cross_entropy_chunks=fce_chunks,
+    )
     if args.total_steps is not None:
         train_cfg.total_steps = args.total_steps
     scale = args.micro_batch_scale
@@ -457,3 +559,8 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # Non-daemon aiohttp/fsspec threads left behind by streaming HF datasets
+    # can stall CPython interpreter teardown after flush + wandb.finish().
+    os._exit(0)

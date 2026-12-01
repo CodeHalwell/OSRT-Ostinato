@@ -283,6 +283,11 @@ def _model_shape_metadata(cfg) -> dict:
         "top_k_experts": cfg.top_k_experts,
         "expert_hidden": cfg.expert_hidden,
         "router_bias_in_gates": bool(getattr(cfg, "router_bias_in_gates", False)),
+        "max_position_embeddings": int(getattr(cfg, "max_position_embeddings", 8192)),
+        "rope_theta": float(getattr(cfg, "rope_theta", 10000.0)),
+        "rope_scaling": getattr(cfg, "rope_scaling", None),
+        "attn_mscale": float(getattr(cfg, "attn_mscale", 1.0)),
+        "loop_sliding_window": getattr(cfg, "loop_sliding_window", None),
     }
 
 
@@ -448,14 +453,39 @@ def save_checkpoint(
     print(f"  -> Checkpoint saved: {path}")
 
 
+_DERIVED_ROPE_KEYS = frozenset({
+    "model.rope_cos",
+    "model.rope_sin",
+    "rope_cos",
+    "rope_sin",
+})
+
+
 def load_model_state_or_raise(
     model: nn.Module,
     state_dict: dict,
     context: str,
+    *,
+    allow_rope_recompute: bool = False,
 ) -> None:
-    """Load model weights and fail on any key drift."""
+    """Load model weights and fail on any key drift.
+
+    When `allow_rope_recompute=True` (used for fresh-stage `init_weights_path`
+    transfers such as 8K -> 32K -> 128K -> 256K Track LC), derived RoPE
+    `rope_cos` / `rope_sin` buffers are stripped from `state_dict` so the
+    target model keeps the exact RoPE tables computed from its new
+    `(max_position_embeddings, rope_theta, rope_scaling, attn_mscale)` while
+    every learned weight and router bias is still checked strictly.
+    """
     inner = model._orig_mod if hasattr(model, "_orig_mod") else model
-    missing, unexpected = inner.load_state_dict(state_dict, strict=False)
+    sd_to_load = state_dict
+    if allow_rope_recompute:
+        sd_to_load = {
+            k: v for k, v in state_dict.items() if k not in _DERIVED_ROPE_KEYS
+        }
+    missing, unexpected = inner.load_state_dict(sd_to_load, strict=False)
+    if allow_rope_recompute:
+        missing = [k for k in missing if k not in _DERIVED_ROPE_KEYS]
     if missing or unexpected:
         missing_sample = ", ".join(missing[:8])
         unexpected_sample = ", ".join(unexpected[:8])
@@ -1655,7 +1685,12 @@ def run_training(
         # Strict load — a shape or key mismatch means the wrong preset.
         init_ckpt = torch.load(init_path, map_location="cpu", weights_only=False)
         init_sd = init_ckpt.get("model_state_dict", init_ckpt)
-        load_model_state_or_raise(model, init_sd, context=f"init_weights {init_path}")
+        load_model_state_or_raise(
+            model,
+            init_sd,
+            context=f"init_weights {init_path}",
+            allow_rope_recompute=True,
+        )
         del init_ckpt, init_sd
         print(f"Initialised weights from {init_path} (fresh optimizer, step 0)",
               flush=True)
@@ -2304,8 +2339,10 @@ def run_training(
                     wandb.log(eval_metrics, step=step)
         # --- 23h Modal safety (rescue checkpoint + clean exit) ---
         # Rescue filename includes the step so resume scanner can rank it
-        # against numbered checkpoints.
-        if time.time() - start_time > 82_800:
+        # against numbered checkpoints. OSRT_RESCUE_AFTER_SEC overrides the
+        # default 82,800s boundary for session-capped Colab legs.
+        rescue_after = float(os.environ.get("OSRT_RESCUE_AFTER_SEC", "82800"))
+        if time.time() - start_time > rescue_after:
             _save(f"{ckpt_dir}/osrt_rescue_step_{step}.pt", step)
             print(
                 f"\n23h boundary reached at step {step}. "

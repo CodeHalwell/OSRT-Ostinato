@@ -193,6 +193,11 @@ class OSRTConfig(PretrainedConfig):
         # — same loss + gradients (tests/test_fused_ce.py), much lower peak
         # memory. 0 = OFF (bit-identical to the plain F.linear+CE path).
         fused_cross_entropy_chunks: int = 0,
+        # Convenience aliases for long-context configs (Track LC): setting
+        # `use_fused_ce=True` activates chunked linear-CE with `fused_ce_chunks`
+        # chunks when `fused_cross_entropy_chunks` was left at 0.
+        use_fused_ce: bool = False,
+        fused_ce_chunks: int = 64,
         # With fused_cross_entropy_chunks > 0, also route the MAIN +1 head's
         # training loss through the chunked kernel. The unchunked path holds
         # the full (tokens, vocab) logits in bf16 PLUS an fp32 copy PLUS the
@@ -331,10 +336,21 @@ class OSRTConfig(PretrainedConfig):
         # Loop embedding init std (kept from v4 — was correct)
         loop_embedding_init_std: float = 0.1,
 
-        # --- Sequence length (unchanged from v4) ---
+        # --- Sequence length & long-context scaling (Track LC) ---
         max_position_embeddings: int = 8192,
         rope_theta: float = 10000.0,
         rope_scaling: dict | None = None,
+        # Extra attention logit temperature multiplier applied to RoPE cos/sin
+        # (1.0 = no-op; YaRN also computes its own 0.1*ln(scale)+1 factor).
+        attn_mscale: float = 1.0,
+        # Optional hybrid sliding-window attention for middle refinement loops
+        # (loops 1..recursive_loops-2). Loops 0 and recursive_loops-1 always
+        # run full causal attention for global retrieval. None = full causal.
+        loop_sliding_window: int | None = None,
+        # Optional edge KV-memory mode: reuse one latent slot per physical
+        # block across recursive loops during StaticLatentCache decode (6x KV
+        # reduction at recursive_loops=6). False = per-effective-layer cache.
+        last_loop_kv: bool = False,
 
         # --- Training defaults ---
         initializer_range: float = 0.02,
@@ -388,7 +404,13 @@ class OSRTConfig(PretrainedConfig):
         self.loop_improvement_loss_weight = loop_improvement_loss_weight
         self.mtp_heads = mtp_heads
         self.mtp_loss_weight = mtp_loss_weight
-        self.fused_cross_entropy_chunks = fused_cross_entropy_chunks
+        self.use_fused_ce = bool(use_fused_ce)
+        self.fused_ce_chunks = int(fused_ce_chunks)
+        self.fused_cross_entropy_chunks = (
+            self.fused_ce_chunks
+            if self.use_fused_ce and fused_cross_entropy_chunks == 0
+            else fused_cross_entropy_chunks
+        )
         self.fused_main_head = fused_main_head
         self.router_bias_in_gates = router_bias_in_gates
         self.loop_dropout_prob = loop_dropout_prob
@@ -416,6 +438,9 @@ class OSRTConfig(PretrainedConfig):
         self.max_position_embeddings = max_position_embeddings
         self.rope_theta = rope_theta
         self.rope_scaling = rope_scaling
+        self.attn_mscale = float(attn_mscale)
+        self.loop_sliding_window = loop_sliding_window
+        self.last_loop_kv = bool(last_loop_kv)
 
         self.initializer_range = initializer_range
 
@@ -558,6 +583,40 @@ class OSRTConfig(PretrainedConfig):
                 "fused_cross_entropy_chunks must be >= 0 (0 = off), got "
                 f"{self.fused_cross_entropy_chunks}"
             )
+        if self.fused_ce_chunks < 1:
+            raise ValueError(
+                f"fused_ce_chunks must be >= 1, got {self.fused_ce_chunks}"
+            )
+        if self.rope_theta <= 0:
+            raise ValueError(f"rope_theta must be > 0, got {self.rope_theta}")
+        if self.attn_mscale <= 0:
+            raise ValueError(f"attn_mscale must be > 0, got {self.attn_mscale}")
+        if self.loop_sliding_window is not None and self.loop_sliding_window < 1:
+            raise ValueError(
+                f"loop_sliding_window must be >= 1 or None, got "
+                f"{self.loop_sliding_window}"
+            )
+        if self.rope_scaling is not None:
+            if not isinstance(self.rope_scaling, dict):
+                raise ValueError(
+                    f"rope_scaling must be a dict or None, got "
+                    f"{type(self.rope_scaling).__name__}"
+                )
+            stype = str(
+                self.rope_scaling.get("type")
+                or self.rope_scaling.get("rope_type")
+                or ""
+            ).lower()
+            if stype and stype not in ("default", "ntk", "yarn", "linear"):
+                raise ValueError(
+                    f"rope_scaling['type'] must be 'default', 'ntk', 'yarn', "
+                    f"or 'linear', got {stype!r}"
+                )
+            if float(self.rope_scaling.get("factor", 1.0)) <= 0:
+                raise ValueError(
+                    f"rope_scaling['factor'] must be > 0, got "
+                    f"{self.rope_scaling.get('factor')!r}"
+                )
         if self.spec_draft_loops < 1:
             raise ValueError(
                 f"spec_draft_loops must be >= 1, got {self.spec_draft_loops}"

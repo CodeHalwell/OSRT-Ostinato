@@ -1267,50 +1267,72 @@ class FullSFTV2Config(FullSFTConfig):
             "batch_size": 3,
             "grad_accum_steps": 11,
             "datasets": [
-                # 1. System-Conditioned General & Constraint IF (0.15)
+                # 1. System-Conditioned General, Multi-Turn IF & Length Control (0.15)
                 dict(name="dolci-instruct", hf_id="allenai/Dolci-Instruct-SFT",
-                     format="sft", weight=0.08, max_tokens=8192, skip=500),
-                dict(name="nemotron-if-chat-v3",
-                     hf_id="nvidia/Nemotron-SFT-Instruction-Following-Chat-v3",
-                     jsonl_files="data/instruction_following.jsonl",
-                     format="sft", weight=0.04, max_tokens=8192, skip=500),
+                     format="sft", weight=0.06, max_tokens=8192, skip=500),
+                dict(name="nemotron-if-chat-v4-len",
+                     hf_id="nvidia/Nemotron-SFT-Instruction-Following-Chat-v4",
+                     jsonl_files="data/instruction_following_for_response_length_control.jsonl",
+                     format="sft", weight=0.03, max_tokens=8192, skip=200),
+                dict(name="nemotron-if-chat-v4-mt",
+                     hf_id="nvidia/Nemotron-SFT-Instruction-Following-Chat-v4",
+                     jsonl_files="data/multi_turn_instruction_following.jsonl",
+                     format="sft", weight=0.03, max_tokens=8192, skip=200),
                 dict(name="smoltalk2-personas-if", hf_id="HuggingFaceTB/smoltalk2",
                      hf_config="SFT",
                      split="tulu_3_sft_personas_instruction_following_no_think",
                      format="sft", weight=0.03, max_tokens=8192, skip=500),
-                # 2. Long-Context & Co-Resident Long-Output Generation (0.12)
+                # 2. Long-Context & Co-Resident Long-Output Generation (0.13)
                 dict(name="longwriter-6k", hf_id="zai-org/LongWriter-6k",
-                     format="sft", weight=0.05, max_tokens=8192,
+                     format="sft", weight=0.04, max_tokens=8192,
                      no_split_pack=True, skip=200),
                 dict(name="longcite-45k", hf_id="zai-org/LongCite-45k",
-                     format="sft", weight=0.04, max_tokens=8192,
+                     format="sft", weight=0.03, max_tokens=8192,
                      no_split_pack=True, skip=200),
                 dict(name="nemotron-long-transduction",
                      hf_id="nvidia/Nemotron-SFT-Long-Context-Transduction-v1",
                      format="sft", weight=0.03, max_tokens=8192,
                      no_split_pack=True, skip=200),
-                # 3. Multi-Turn Tool Use, Terminal & Tool Restraint (0.16)
+                dict(name="nemotron-long-pg19",
+                     hf_id="nvidia/Nemotron-SFT-Long-Context-Translation-PG19-v1",
+                     jsonl_files="data/train.jsonl",
+                     format="sft", weight=0.03, max_tokens=8192,
+                     no_split_pack=True, skip=100),
+                # 3. Multi-Turn Agentic, SWE Harness, Tool Use & Restraint (0.18)
                 dict(name="when2call-sft", hf_id="nvidia/When2Call",
                      hf_config="train_sft",
-                     format="sft", weight=0.04, max_tokens=4096, skip=200),
-                dict(name="nemotron-agentic-v2",
-                     hf_id="nvidia/Nemotron-SFT-Agentic-v2",
+                     format="sft", weight=0.03, max_tokens=4096, skip=200),
+                dict(name="nemotron-agentic-v4-tools",
+                     hf_id="nvidia/Nemotron-SFT-Agentic-v4",
                      jsonl_files="data/tool_calling.jsonl",
                      format="sft", weight=0.04, max_tokens=8192, skip=500),
+                dict(name="nemotron-agentic-v4-knowledge",
+                     hf_id="nvidia/Nemotron-SFT-Agentic-v4",
+                     jsonl_files="data/knowledge_agent.jsonl",
+                     format="sft", weight=0.03, max_tokens=8192,
+                     no_split_pack=True, skip=200),
+                dict(name="open-swe-traces",
+                     hf_id="nvidia/Open-SWE-Traces",
+                     data_files=[
+                         "data/claudecode/qwen38_flash_next/swe-rebench-v2/thinking-low/*.parquet",
+                         "data/opencode/qwen38_flash_next/swe-rebench-v2/thinking-low/*.parquet",
+                     ],
+                     format="sft", weight=0.03, max_tokens=8192,
+                     no_split_pack=True, max_think_tokens=2048, skip=200),
                 dict(name="hermes-function-calling",
                      hf_id="NousResearch/hermes-function-calling-v1",
                      hf_config="func_calling",
-                     format="sft", weight=0.03, max_tokens=8192, skip=500),
+                     format="sft", weight=0.02, max_tokens=8192, skip=500),
                 dict(name="xlam-function-calling",
                      hf_id="Salesforce/xlam-function-calling-60k",
-                     format="sft", weight=0.02, max_tokens=4096, skip=500),
+                     format="sft", weight=0.01, max_tokens=4096, skip=500),
                 dict(name="nemotron-terminal-easy",
                      hf_id="nvidia/Nemotron-Terminal-Corpus",
                      hf_config="skill_based_easy",
-                     format="sft", weight=0.03, max_tokens=8192, skip=200),
-                # 4. Concise Code & SQL (0.14)
+                     format="sft", weight=0.02, max_tokens=8192, skip=200),
+                # 4. Concise Code & SQL (0.13)
                 dict(name="opencodeinstruct", hf_id="nvidia/OpenCodeInstruct",
-                     format="sft", weight=0.08, max_tokens=4096, skip=500,
+                     format="sft", weight=0.07, max_tokens=4096, skip=500,
                      filter={"average_test_score": ["1.0", "1", "1.00", 1.0, 1]}),
                 dict(name="opc-educational", hf_id="OpenCoder-LLM/opc-sft-stage2",
                      hf_config="educational_instruct",
@@ -1318,11 +1340,11 @@ class FullSFTV2Config(FullSFTConfig):
                 dict(name="synthetic-text-to-sql",
                      hf_id="gretelai/synthetic_text_to_sql",
                      format="sft", weight=0.03, max_tokens=4096, skip=200),
-                # 5. Regulated Finance, Grounded Legal & EU Multilingual (0.14)
+                # 5. Regulated Finance, Grounded Legal & EU Multilingual (0.13)
                 dict(name="nemotron-finance-doc-grounded",
                      hf_id="nvidia/Nemotron-SFT-Finance-Document-Grounded-Reasoning-v1",
                      jsonl_files="final_result_sft_kept.jsonl",
-                     format="sft", weight=0.05, max_tokens=8192,
+                     format="sft", weight=0.04, max_tokens=8192,
                      max_think_tokens=2048, skip=200),
                 dict(name="nemotron-agentic-finance",
                      hf_id="nvidia/Nemotron-SFT-Agentic-Finance-v1",
@@ -1342,14 +1364,13 @@ class FullSFTV2Config(FullSFTConfig):
                      jsonl_files="data/super-v3_math_de_translated_final.jsonl",
                      format="sft", weight=0.02, max_tokens=8192,
                      max_think_tokens=3072, skip=200),
-                # 6. Verified Short-Think (`<=2048` tok) & Backtracking (0.13)
+                # 6. Verified Short-Think (`<=2048` tok) & Backtracking (0.12)
                 dict(name="acereason-sft", hf_id="nvidia/AceReason-1.1-SFT",
-                     format="sft", weight=0.04, max_tokens=4096,
-                     max_think_tokens=2048, skip=500),
-                dict(name="openr1-math",
-                     hf_id="open-r1/OpenR1-Math-220k",
-                     hf_config="default",
                      format="sft", weight=0.03, max_tokens=4096,
+                     max_think_tokens=2048, skip=500),
+                dict(name="nemotron-sft-math-v4",
+                     hf_id="nvidia/Nemotron-SFT-Math-v4",
+                     format="sft", weight=0.03, max_tokens=8192,
                      max_think_tokens=2048, skip=500),
                 dict(name="openmathinstruct-2", hf_id="nvidia/OpenMathInstruct-2",
                      format="sft", weight=0.04, max_tokens=4096, skip=500),
@@ -1377,6 +1398,219 @@ class FullSFTV2Config(FullSFTConfig):
                      hf_config="SFT",
                      split="smoltalk_smollm3_systemchats_30k_no_think",
                      format="sft", weight=0.02, max_tokens=4096, skip=200),
+            ],
+        },
+    }
+
+
+# ── Track LC: Progressive Base Context Ladder (32K -> 128K -> 256K) ────────
+# 60% naturally long-document corpora + 40% midtrain_v5 anti-forgetting replay.
+# Every source is live-verified with TokenStream / render_chat.
+_LONG_CONTEXT_DATASETS: list[dict] = [
+    # Long-document pillar (0.60)
+    dict(name="finepdfs-edu-full", hf_id="HuggingFaceFW/finepdfs-edu",
+         hf_config="eng_Latn", weight=0.18),
+    dict(name="stack-v3-repos", hf_id="HuggingFaceCode/stack-v3-train",
+         format="stack_v3", weight=0.14),
+    dict(name="arxiv-full", hf_id="common-pile/arxiv_papers_filtered",
+         weight=0.08),
+    dict(name="uk-hansard-full", hf_id="common-pile/uk_hansard",
+         weight=0.05),
+    dict(name="caselaw-full", hf_id="common-pile/caselaw_access_project_filtered",
+         weight=0.05),
+    dict(name="regulations-full", hf_id="common-pile/regulations_filtered",
+         weight=0.04),
+    dict(name="nemotron-long-pg19",
+         hf_id="nvidia/Nemotron-SFT-Long-Context-Translation-PG19-v1",
+         jsonl_files="data/train.jsonl", format="sft", weight=0.06),
+    # Midtrain v5 anti-forgetting replay pillar (0.40)
+    dict(name="fineweb-edu", hf_id="HuggingFaceFW/fineweb-edu", weight=0.08),
+    dict(name="nemotron-cc-hq-syn", hf_id="nvidia/Nemotron-CC-v2.1",
+         hf_config="High-Quality-Synthetic", weight=0.06),
+    dict(name="nemotron-cc-math-4plus", hf_id="nvidia/Nemotron-CC-Math-v1",
+         hf_config="4plus", weight=0.06),
+    dict(name="nemotron-cc-math-mind", hf_id="nvidia/Nemotron-CC-Math-v1",
+         hf_config="4plus_MIND", weight=0.03),
+    dict(name="opencodeinstruct", hf_id="nvidia/OpenCodeInstruct",
+         format="io_pair", weight=0.05,
+         filter={"average_test_score": ["1.0", "1", "1.00", 1.0, 1]}),
+    dict(name="nemotron-stem-sft",
+         hf_id="nvidia/Nemotron-Pretraining-Specialized-v1",
+         hf_config="Nemotron-Pretraining-STEM-SFT", weight=0.03),
+    dict(name="nemotron-finance-v1",
+         hf_id="nvidia/Nemotron-SpecializedDomains-Finance-v1",
+         jsonl_files="data/train.jsonl", weight=0.04),
+    dict(name="nemotron-legal-casehold",
+         hf_id="nvidia/Nemotron-Pretraining-Legal-v1",
+         hf_config="Nemotron-Pretraining-Legal-CaseHOLD", weight=0.03),
+    dict(name="pubmed-filtered", hf_id="common-pile/pubmed_filtered",
+         weight=0.02),
+]
+
+
+class LongContext32KConfig(MidtrainConfig):
+    """Track LC Stage 1: 8K -> 32K base context extension (ABF + YaRN).
+
+    Constant 262,144 tokens/step (1 x 32,768 x 8), fits a single 96 GB GPU
+    via chunked fused CE (16 chunks = 2,048 tok/chunk) + gradient checkpointing.
+    """
+
+    _total_steps: int = 1_000
+    warmup_steps: int = 50
+    lr_schedule: str = "wsd"
+    wsd_decay_frac: float = 0.15
+    peak_lr: float = 2e-5
+    min_lr: float = 4e-6
+    muon_lr: float = 6e-4
+    muon_min_lr: float = 1.2e-4
+    eval_at_start: bool = True
+    eval_interval: int = 250
+    ckpt_interval: int = 250
+    log_interval: int = 25
+    eval_seq_len: int = 8192
+    eval_batch_size: int = 2
+    dataloader_num_workers: int = 0
+    gradient_checkpointing: bool = True
+    max_position_embeddings: int = 32_768
+    rope_theta: float = 500_000.0
+    rope_scaling: dict | None = None
+    attn_mscale: float = 1.0
+    fused_cross_entropy_chunks: int = 16
+    loop_sliding_window: int | None = None
+    wandb_run_name: str = "osrt-v7-long-ctx-32k"
+
+    _phase_spec: dict = {  # noqa: RUF012
+        "long_ctx_32k": {
+            "frac": 1.0,
+            "seq_len": 32_768,
+            "batch_size": 1,
+            "grad_accum_steps": 8,
+            "datasets": _LONG_CONTEXT_DATASETS,
+        },
+    }
+
+
+class LongContext128KConfig(LongContext32KConfig):
+    """Track LC Stage 2: 32K -> 128K base context extension (ABF + YaRN + mscale)."""
+
+    _total_steps: int = 1_000
+    warmup_steps: int = 50
+    lr_schedule: str = "wsd"
+    wsd_decay_frac: float = 0.15
+    peak_lr: float = 2e-5
+    min_lr: float = 4e-6
+    muon_lr: float = 6e-4
+    muon_min_lr: float = 1.2e-4
+    max_position_embeddings: int = 131_072
+    rope_theta: float = 5_000_000.0
+    rope_scaling: dict | None = {  # noqa: RUF012
+        "type": "yarn",
+        "factor": 4.0,
+        "original_max_position_embeddings": 32_768,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "mscale": 1.0,
+    }
+    fused_cross_entropy_chunks: int = 64
+    loop_sliding_window: int | None = 8192
+    wandb_run_name: str = "osrt-v7-long-ctx-128k"
+
+    _phase_spec: dict = {  # noqa: RUF012
+        "long_ctx_128k": {
+            "frac": 1.0,
+            "seq_len": 131_072,
+            "batch_size": 1,
+            "grad_accum_steps": 2,
+            "datasets": _LONG_CONTEXT_DATASETS,
+        },
+    }
+
+
+class LongContext256KConfig(LongContext128KConfig):
+    """Track LC Stage 3: 128K -> 256K base extension + linear cooldown to 2e-6."""
+
+    _total_steps: int = 500
+    warmup_steps: int = 25
+    lr_schedule: str = "wsd"
+    wsd_decay_frac: float = 0.40
+    peak_lr: float = 1.5e-5
+    min_lr: float = 2e-6
+    muon_lr: float = 4.5e-4
+    muon_min_lr: float = 6e-5
+    max_position_embeddings: int = 262_144
+    rope_theta: float = 10_000_000.0
+    rope_scaling: dict | None = {  # noqa: RUF012
+        "type": "yarn",
+        "factor": 8.0,
+        "original_max_position_embeddings": 32_768,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "mscale": 1.0,
+    }
+    fused_cross_entropy_chunks: int = 128
+    loop_sliding_window: int | None = 8192
+    wandb_run_name: str = "osrt-v7-long-ctx-256k"
+
+    _phase_spec: dict = {  # noqa: RUF012
+        "long_ctx_256k": {
+            "frac": 1.0,
+            "seq_len": 262_144,
+            "batch_size": 1,
+            "grad_accum_steps": 1,
+            "datasets": _LONG_CONTEXT_DATASETS,
+        },
+    }
+
+
+class FullSFTLongConfig(FullSFTV2Config):
+    """Track A Stage 2: 64K packed SFT uncapping long-output and agentic datasets."""
+
+    _total_steps: int = 1_000
+    warmup_steps: int = 50
+    peak_lr: float = 1e-5
+    min_lr: float = 1e-6
+    muon_lr: float = 3e-4
+    muon_min_lr: float = 3e-5
+    eval_seq_len: int = 8192
+    eval_batch_size: int = 2
+    gradient_checkpointing: bool = True
+    max_position_embeddings: int = 262_144
+    rope_theta: float = 10_000_000.0
+    rope_scaling: dict | None = {  # noqa: RUF012
+        "type": "yarn",
+        "factor": 8.0,
+        "original_max_position_embeddings": 32_768,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "mscale": 1.0,
+    }
+    fused_cross_entropy_chunks: int = 32
+    loop_sliding_window: int | None = 8192
+    wandb_run_name: str = "osrt-v7-full-sft-long-64k"
+
+    _phase_spec: dict = {  # noqa: RUF012
+        "sft": {
+            "frac": 1.0,
+            "seq_len": 65_536,
+            "batch_size": 1,
+            "grad_accum_steps": 4,
+            "datasets": [
+                {
+                    **d,
+                    "max_tokens": (
+                        65_536
+                        if d["name"] in {
+                            "longwriter-6k",
+                            "longcite-45k",
+                            "nemotron-long-transduction",
+                            "nemotron-long-pg19",
+                            "nemotron-agentic-v4-knowledge",
+                            "open-swe-traces",
+                        }
+                        else d.get("max_tokens", 8192)
+                    ),
+                }
+                for d in FullSFTV2Config._phase_spec["sft"]["datasets"]
             ],
         },
     }

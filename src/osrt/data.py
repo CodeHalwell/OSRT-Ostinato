@@ -651,6 +651,9 @@ def process_row(
                 if len(encode_with_markers(tok, tm.group(1))) > max_think:
                     return RowResult(None, "max_think_tokens", path, text)
         tokens = encode_with_markers(tok, text)
+        min_tok = ds_cfg.get("min_tokens")
+        if min_tok and len(tokens) < min_tok:
+            return RowResult(None, "min_tokens", path, text)
         max_tok = ds_cfg.get("max_tokens")
         if max_tok and len(tokens) > max_tok:
             # e.g. cap Nemotron-Science MCQ traces at 2K (data plan §1.3)

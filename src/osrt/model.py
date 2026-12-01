@@ -43,35 +43,96 @@ from osrt.fused_ce import fused_linear_cross_entropy
 # ── RoPE ────────────────────────────────────────────────────────────────
 
 
+def yarn_get_mscale(scale: float, mscale: float = 1.0) -> float:
+    """YaRN attention logit temperature factor (Peng et al., 2023 §3.2)."""
+    if scale <= 1.0:
+        return 1.0
+    return 0.1 * mscale * math.log(scale) + 1.0
+
+
+def _yarn_find_correction_dim(
+    num_rotations: float, dim: int, base: float, max_pos: int,
+) -> float:
+    return (
+        dim * math.log(max_pos / (num_rotations * 2.0 * math.pi))
+    ) / (2.0 * math.log(base))
+
+
+def _yarn_find_correction_range(
+    low_rot: float, high_rot: float, dim: int, base: float, max_pos: int,
+) -> tuple[int, int]:
+    low = math.floor(_yarn_find_correction_dim(low_rot, dim, base, max_pos))
+    high = math.ceil(_yarn_find_correction_dim(high_rot, dim, base, max_pos))
+    return max(low, 0), min(high, dim // 2 - 1)
+
+
 def compute_rope_freqs(
     seq_len: int,
     dim: int,
     theta: float = 10000.0,
     device: torch.device | None = None,
     scaling: dict | None = None,
+    attn_mscale: float = 1.0,
 ) -> tuple[Tensor, Tensor]:
-    """Pre-compute RoPE cos/sin tensors. Shape: (1, seq_len, 1, dim)."""
+    """Pre-compute RoPE cos/sin tensors. Shape: (1, seq_len, 1, dim).
+
+    Supports:
+      - `scaling=None`: standard RoPE / ABF with base `theta`.
+      - `scaling={"type": "ntk", "factor": s}`: NTK-aware base scaling.
+      - `scaling={"type": "linear", "factor": s}`: linear position interpolation.
+      - `scaling={"type": "yarn", "factor": s, ...}`: YaRN NTK-by-parts frequency
+        ramp + automatic `mscale` attention temperature scaling.
+    """
     if dim % 2 != 0:
         raise ValueError(f"RoPE requires even dimension, got dim={dim}")
 
-    effective_theta = theta
+    pair_idx = torch.arange(0, dim // 2, dtype=torch.float32, device=device)
+    effective_theta = float(theta)
+    inv_freq: Tensor | None = None
+    scale_mscale = 1.0
+
     if scaling is not None:
-        stype = scaling.get("type", "").lower()
+        stype = str(
+            scaling.get("type") or scaling.get("rope_type") or ""
+        ).lower()
         factor = float(scaling.get("factor", 1.0))
         if stype == "ntk" and factor > 1.0:
-            effective_theta = theta * (factor ** (dim / (dim - 2)))
+            effective_theta = effective_theta * (factor ** (dim / (dim - 2)))
+        elif stype == "linear" and factor > 1.0:
+            inv_freq = (
+                1.0 / (effective_theta ** (2.0 * pair_idx / dim))
+            ) / factor
+        elif stype == "yarn" and factor > 1.0:
+            orig_ctx = int(scaling.get("original_max_position_embeddings", 8192))
+            beta_fast = float(scaling.get("beta_fast", 32.0))
+            beta_slow = float(scaling.get("beta_slow", 1.0))
+            inv_freq_extrap = 1.0 / (effective_theta ** (2.0 * pair_idx / dim))
+            inv_freq_interp = inv_freq_extrap / factor
+            low, high = _yarn_find_correction_range(
+                beta_fast, beta_slow, dim, effective_theta, orig_ctx,
+            )
+            span = max(float(high - low), 1e-3)
+            ramp = ((pair_idx - float(low)) / span).clamp(0.0, 1.0)
+            inv_freq = inv_freq_interp * ramp + inv_freq_extrap * (1.0 - ramp)
+            if "attention_factor" in scaling and scaling["attention_factor"] is not None:
+                scale_mscale = float(scaling["attention_factor"])
+            else:
+                scale_mscale = yarn_get_mscale(
+                    factor, float(scaling.get("mscale", 1.0)),
+                )
 
-    freqs = 1.0 / (
-        effective_theta ** (
-            torch.arange(0, dim, 2, dtype=torch.float32, device=device)[: dim // 2]
-            / dim
-        )
-    )
+    if inv_freq is None:
+        inv_freq = 1.0 / (effective_theta ** (2.0 * pair_idx / dim))
+
     t = torch.arange(seq_len, device=device, dtype=torch.float32)
-    freqs = torch.outer(t, freqs)
+    freqs = torch.outer(t, inv_freq)
     cos = torch.cat([torch.cos(freqs), torch.cos(freqs)], dim=-1)
-    cos = cos.unsqueeze(0).unsqueeze(2)
     sin = torch.cat([torch.sin(freqs), torch.sin(freqs)], dim=-1)
+    total_mscale = scale_mscale * float(attn_mscale)
+    if total_mscale != 1.0:
+        cos = cos * total_mscale
+        sin = sin * total_mscale
+    cos = cos.unsqueeze(0).unsqueeze(2)
     sin = sin.unsqueeze(0).unsqueeze(2)
     return cos, sin
 
@@ -1516,6 +1577,94 @@ class _StaticLayerView(NamedTuple):
     py_cursor: int = 0
 
 
+def _quantize_latent(c: Tensor, kv_quant: str) -> tuple[Tensor, Tensor]:
+    """Per-token symmetric quantisation for compressed `c_kv` latents."""
+    if kv_quant == "int8":
+        scale = c.float().abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+        q = (c.float() / scale).round().clamp(-127.0, 127.0).to(torch.int8)
+        return q, scale
+    if kv_quant == "fp8":
+        fp8_dtype = getattr(torch, "float8_e4m3fn", None)
+        if fp8_dtype is None:
+            raise ValueError("torch.float8_e4m3fn is unavailable in this PyTorch build")
+        scale = c.float().abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 448.0
+        q = (c.float() / scale).clamp(-448.0, 448.0).to(fp8_dtype)
+        return q, scale
+    raise ValueError(f"Unsupported kv_quant={kv_quant!r}; expected None, 'int8', or 'fp8'")
+
+
+def _dequantize_latent(c_q: Tensor, scale: Tensor, out_dtype: torch.dtype) -> Tensor:
+    return (c_q.float() * scale.float()).to(out_dtype)
+
+
+_SW_BLOCK_MASK_CACHE: dict[tuple[int, int, str], object] = {}
+_COMPILED_FLEX_ATTN = None
+
+
+def _sliding_window_sdpa(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    S: int,
+    total_len: int,
+    past_len: int,
+    window: int,
+    gqa: bool,
+    key_padding_mask: Tensor | None = None,
+) -> Tensor:
+    """Causal sliding-window SDPA with O(S) FlexAttention on CUDA when S > window."""
+    global _COMPILED_FLEX_ATTN
+    if (
+        q.is_cuda
+        and S > window
+        and past_len == 0
+        and key_padding_mask is None
+    ):
+        try:
+            from torch.nn.attention.flex_attention import (
+                create_block_mask,
+                flex_attention,
+            )
+
+            key = (S, window, str(q.device))
+            bmask = _SW_BLOCK_MASK_CACHE.get(key)
+            if bmask is None:
+                def _sw_mask(b, h, q_idx, kv_idx, _w=window):
+                    return (q_idx >= kv_idx) & ((q_idx - kv_idx) < _w)
+
+                bmask = create_block_mask(
+                    _sw_mask, B=None, H=None, Q_LEN=S, KV_LEN=total_len,
+                    device=q.device,
+                )
+                _SW_BLOCK_MASK_CACHE[key] = bmask
+            if _COMPILED_FLEX_ATTN is None:
+                _COMPILED_FLEX_ATTN = torch.compile(flex_attention)
+            return _COMPILED_FLEX_ATTN(q, k, v, block_mask=bmask, enable_gqa=gqa)
+        except Exception:  # noqa: BLE001 — fall back to masked SDPA cleanly
+            pass
+
+    neg = torch.finfo(q.dtype).min
+    qpos = torch.arange(past_len, total_len, device=q.device).view(S, 1)
+    kpos = torch.arange(total_len, device=q.device).view(1, total_len)
+    masked = (kpos > qpos) | (kpos <= (qpos - window))
+    if key_padding_mask is not None:
+        B = q.shape[0]
+        pad = (key_padding_mask == 0).view(B, 1, total_len)
+        masked_b = masked.view(1, S, total_len) | pad
+        self_pos = (kpos == qpos).view(1, S, total_len)
+        masked_b = masked_b & ~self_pos
+        attn_mask = torch.zeros(
+            B, 1, S, total_len, device=q.device, dtype=q.dtype,
+        ).masked_fill(masked_b.view(B, 1, S, total_len), neg)
+    else:
+        attn_mask = torch.zeros(
+            S, total_len, device=q.device, dtype=q.dtype,
+        ).masked_fill(masked, neg)
+    return F.scaled_dot_product_attention(
+        q, k, v, attn_mask=attn_mask, enable_gqa=gqa,
+    )
+
+
 class StaticLatentCache:
     """Single-buffer static `c_kv` decode cache (50% KV VRAM + post-attn v_from_k).
 
@@ -1523,9 +1672,20 @@ class StaticLatentCache:
     `kv_heads * head_dim` per effective layer instead of separate `K` and `V`
     buffers) while eliminating `torch.cat` allocations and `O(L)` `v_from_k`
     history recomputation by applying the learned `K -> V` transform (`v_from_k`)
-    ONCE after the attention-weighted sum on `S=1`. Also supports LANTERN-style
-    depth-indexed `carry_forward_range` when early tokens run fewer loops.
+    ONCE after the attention-weighted sum on `S=1`.
+
+    Track LC extensions:
+      - `grow_slabs=True`: starts at the smallest slab in `slab_sizes` that fits
+        `initial_capacity` (default `4K -> 16K -> 64K -> 256K`) and grows on
+        demand via `ensure_capacity(required_len)` so short chats stay tiny while
+        long sessions scale seamlessly to `256K`.
+      - `kv_quant`: optional `'int8'` or `'fp8'` per-token quantised `c_kv`
+        storage (another 2x KV VRAM reduction on edge hardware).
+      - `last_loop_kv=True`: allocates one latent slot per physical block instead
+        of per effective layer (6x reduction at `recursive_loops=6`).
     """
+
+    DEFAULT_SLAB_SIZES: tuple[int, ...] = (4096, 16384, 65536, 262144)
 
     def __init__(
         self,
@@ -1536,22 +1696,125 @@ class StaticLatentCache:
         max_len: int,
         device: torch.device,
         dtype: torch.dtype = torch.bfloat16,
+        *,
+        grow_slabs: bool = False,
+        initial_capacity: int | None = None,
+        slab_sizes: tuple[int, ...] = DEFAULT_SLAB_SIZES,
+        kv_quant: str | None = None,
+        last_loop_kv: bool = False,
     ) -> None:
-        self.max_len = max_len
+        if kv_quant not in (None, "int8", "fp8"):
+            raise ValueError(
+                f"kv_quant must be None, 'int8', or 'fp8', got {kv_quant!r}"
+            )
+        self.num_layers = num_layers
+        self.batch = batch
+        self.kv_heads = kv_heads
+        self.head_dim = head_dim
         self.kv_dim = kv_heads * head_dim
+        self.device = device
+        self.compute_dtype = dtype
+        self.kv_quant = kv_quant
+        self.last_loop_kv = bool(last_loop_kv)
+        self.grow_slabs = bool(grow_slabs)
+        self.slab_sizes = tuple(sorted(slab_sizes))
+        self.hard_max_len = int(max_len)
+
+        if self.grow_slabs:
+            target = initial_capacity if initial_capacity is not None else min(max_len, self.slab_sizes[0])
+            alloc_len = self._pick_slab(max(1, int(target)))
+        else:
+            alloc_len = int(max_len)
+        self.max_len = alloc_len
+
+        storage_dtype = self._storage_dtype()
         self.c = [
-            torch.zeros(batch, max_len, self.kv_dim, device=device, dtype=dtype)
+            torch.zeros(batch, alloc_len, self.kv_dim, device=device, dtype=storage_dtype)
             for _ in range(num_layers)
         ]
+        self.c_scale: list[Tensor] | None = (
+            [
+                torch.ones(batch, alloc_len, 1, device=device, dtype=torch.float32)
+                for _ in range(num_layers)
+            ]
+            if kv_quant is not None
+            else None
+        )
         self.cursor = torch.zeros(1, dtype=torch.long, device=device)
         self.py_cursor: int = 0
-        self.kpos = torch.arange(max_len, device=device)
-        try:
-            from torch._dynamo import mark_static_address
-            for t in (*self.c, self.cursor, self.kpos):
-                mark_static_address(t)
-        except ImportError:
-            pass
+        self.kpos = torch.arange(alloc_len, device=device)
+        if not self.grow_slabs:
+            try:
+                from torch._dynamo import mark_static_address
+                tensors = [*self.c, self.cursor, self.kpos]
+                if self.c_scale is not None:
+                    tensors.extend(self.c_scale)
+                for t in tensors:
+                    mark_static_address(t)
+            except ImportError:
+                pass
+
+    def _storage_dtype(self) -> torch.dtype:
+        if self.kv_quant == "int8":
+            return torch.int8
+        if self.kv_quant == "fp8":
+            fp8_dtype = getattr(torch, "float8_e4m3fn", None)
+            if fp8_dtype is None:
+                raise ValueError("torch.float8_e4m3fn is unavailable in this PyTorch build")
+            return fp8_dtype
+        return self.compute_dtype
+
+    def _pick_slab(self, needed: int) -> int:
+        for s in self.slab_sizes:
+            if s >= needed:
+                return min(s, self.hard_max_len) if self.hard_max_len >= needed else s
+        return max(needed, self.hard_max_len)
+
+    def ensure_capacity(self, required_len: int) -> None:
+        """Grow slab-allocated buffers when `required_len` exceeds current `max_len`."""
+        if required_len <= self.max_len:
+            return
+        if not self.grow_slabs:
+            raise ValueError(
+                f"StaticLatentCache overflow: required {required_len} > max_len={self.max_len}"
+            )
+        new_len = self._pick_slab(required_len)
+        storage_dtype = self._storage_dtype()
+        used = self.py_cursor
+        new_c: list[Tensor] = []
+        for buf in self.c:
+            nb = torch.zeros(
+                self.batch, new_len, self.kv_dim,
+                device=self.device, dtype=storage_dtype,
+            )
+            if used > 0:
+                nb[:, :used] = buf[:, :used]
+            new_c.append(nb)
+        self.c = new_c
+        if self.c_scale is not None:
+            new_s: list[Tensor] = []
+            for sbuf in self.c_scale:
+                ns = torch.ones(
+                    self.batch, new_len, 1,
+                    device=self.device, dtype=torch.float32,
+                )
+                if used > 0:
+                    ns[:, :used] = sbuf[:, :used]
+                new_s.append(ns)
+            self.c_scale = new_s
+        self.kpos = torch.arange(new_len, device=self.device)
+        self.max_len = new_len
+
+    def write_range(self, layer_idx: int, start: int, end: int, c_val: Tensor) -> None:
+        """Write prefill latent slice `(B, end-start, kv_dim)` into `layer_idx`."""
+        self.ensure_capacity(end)
+        if self.kv_quant is None:
+            self.c[layer_idx][:, start:end] = c_val.to(self.compute_dtype)
+        else:
+            q, scale = _quantize_latent(c_val, self.kv_quant)
+            self.c[layer_idx][:, start:end] = q
+            assert self.c_scale is not None
+            self.c_scale[layer_idx][:, start:end] = scale
 
     def advance(self) -> None:
         """Advance past the token just written. Call once per decode forward."""
@@ -1562,12 +1825,16 @@ class StaticLatentCache:
         self, start_pos: int, end_pos: int, from_loop: int, num_blocks: int
     ) -> None:
         """Propagate halted token latents from `from_loop` into deeper loop slots."""
+        if self.last_loop_kv:
+            return
         total_loops = len(self.c) // num_blocks
         for dst_loop in range(from_loop + 1, total_loops):
             for b in range(num_blocks):
                 src = from_loop * num_blocks + b
                 dst = dst_loop * num_blocks + b
                 self.c[dst][:, start_pos:end_pos] = self.c[src][:, start_pos:end_pos]
+                if self.c_scale is not None:
+                    self.c_scale[dst][:, start_pos:end_pos] = self.c_scale[src][:, start_pos:end_pos]
 
     def layer(self, idx: int) -> "_StaticLatentView":
         return _StaticLatentView(
@@ -1576,6 +1843,9 @@ class StaticLatentCache:
             kpos=self.kpos,
             max_len=self.max_len,
             py_cursor=self.py_cursor,
+            c_scale=self.c_scale[idx] if self.c_scale is not None else None,
+            kv_quant=self.kv_quant,
+            compute_dtype=self.compute_dtype,
         )
 
 
@@ -1587,6 +1857,9 @@ class _StaticLatentView(NamedTuple):
     kpos: Tensor
     max_len: int
     py_cursor: int = 0
+    c_scale: Tensor | None = None
+    kv_quant: str | None = None
+    compute_dtype: torch.dtype = torch.bfloat16
 
 
 class RecursiveBlock(nn.Module):
@@ -1608,6 +1881,8 @@ class RecursiveBlock(nn.Module):
         self.kv_heads = config.num_kv_heads
         self.kv_dim = self.kv_heads * self.head_dim
         self.group_size = self.heads // self.kv_heads
+        self.recursive_loops = config.recursive_loops
+        self.loop_sliding_window = getattr(config, "loop_sliding_window", None)
 
         # Attention — GQA with an MLA-style compressed K/V latent.
         #   q_proj:    full query projection (heads × head_dim)
@@ -1671,6 +1946,15 @@ class RecursiveBlock(nn.Module):
     def effective_moe_gate(self) -> Tensor:
         return F.softplus(self.moe_gate)
 
+    def _effective_window(self, loop_idx: int) -> int | None:
+        """Sliding window applies only to middle loops (1..recursive_loops-2)."""
+        if (
+            self.loop_sliding_window is not None
+            and 0 < loop_idx < self.recursive_loops - 1
+        ):
+            return self.loop_sliding_window
+        return None
+
     def _attention(
         self,
         x_in: Tensor,
@@ -1682,21 +1966,23 @@ class RecursiveBlock(nn.Module):
         past_key_value: Tensor | None,
         use_cache: bool,
         key_padding_mask: Tensor | None = None,
+        loop_idx: int = 0,
     ) -> tuple[Tensor, Tensor | None]:
         """Attention sub-block contribution (pre-residual): GQA + MLA latent.
 
         Returns (out_proj(attn) + adapter, present_latent). The caller adds it
         into the residual stream.
         """
+        window = self._effective_window(loop_idx)
         if isinstance(past_key_value, _StaticLayerView):
             return self._attention_static(
                 x_in, adapter_a, adapter_b, adapter_scale,
-                rope_cos, rope_sin, past_key_value,
+                rope_cos, rope_sin, past_key_value, window=window,
             )
         if isinstance(past_key_value, _StaticLatentView):
             return self._attention_static_latent(
                 x_in, adapter_a, adapter_b, adapter_scale,
-                rope_cos, rope_sin, past_key_value,
+                rope_cos, rope_sin, past_key_value, window=window,
             )
         B, S, D = x_in.shape
         h = self.norm_attn(x_in)
@@ -1750,6 +2036,11 @@ class RecursiveBlock(nn.Module):
             # It honours the key-padding mask (left-padded batches) too.
             attn_out = self._attention_with_sink(
                 q, k, v, S, total_len, past_len,
+                key_padding_mask=key_padding_mask,
+            )
+        elif window is not None and total_len > window:
+            attn_out = _sliding_window_sdpa(
+                q, k, v, S, total_len, past_len, window, gqa,
                 key_padding_mask=key_padding_mask,
             )
         elif key_padding_mask is not None:
@@ -1824,6 +2115,7 @@ class RecursiveBlock(nn.Module):
         rope_cos: Tensor,
         rope_sin: Tensor,
         view: _StaticLayerView,
+        window: int | None = None,
     ) -> tuple[Tensor, None]:
         """Single-token decode against a StaticKVCache ("speed mode").
 
@@ -1864,19 +2156,23 @@ class RecursiveBlock(nn.Module):
             view.k.index_copy_(2, pos, k_new.transpose(1, 2).to(view.k.dtype))
             view.v.index_copy_(2, pos, v_new.transpose(1, 2).to(view.v.dtype))
 
-            # Validity mask over the whole buffer: keep [0, cursor] (history +
-            # the token just written). Device-side compare — no Python :cursor.
-            mask = (view.kpos <= pos).view(1, 1, 1, view.max_len)
+            # Validity mask over the whole buffer: keep [0, cursor] (or sliding
+            # window (cursor-window, cursor] on middle loops). Device-side compare.
+            valid = view.kpos <= pos
+            if window is not None:
+                valid = valid & (view.kpos > (pos - window))
+            mask = valid.view(1, 1, 1, view.max_len)
             attn_out = F.scaled_dot_product_attention(
                 q.transpose(1, 2).to(view.k.dtype), view.k, view.v,
                 attn_mask=mask, enable_gqa=self.group_size > 1,
             )
         else:
-            # MPS / CPU (no CUDA-graph stream capture): slice [:end] directly so
+            # MPS / CPU (no CUDA-graph stream capture): slice [start:end] directly so
             # Metal's unmasked FlashAttention GQA kernel runs (14.4x faster on
             # Apple Silicon than masked SDPA over the full preallocated span).
             cur = view.py_cursor
             end = cur + S
+            start = max(0, end - window) if window is not None else 0
             cos = rope_cos[:, cur:end]
             sin = rope_sin[:, cur:end]
             q = apply_rope(self.norm_q(q), cos, sin)
@@ -1889,8 +2185,8 @@ class RecursiveBlock(nn.Module):
             view.v[:, :, cur:end] = v_new.transpose(1, 2).to(view.v.dtype)
             attn_out = F.scaled_dot_product_attention(
                 q.transpose(1, 2).to(view.k.dtype),
-                view.k[:, :, :end],
-                view.v[:, :, :end],
+                view.k[:, :, start:end],
+                view.v[:, :, start:end],
                 is_causal=False,
                 enable_gqa=self.group_size > 1,
             )
@@ -1927,24 +2223,28 @@ class RecursiveBlock(nn.Module):
         rope_cos: Tensor,
         rope_sin: Tensor,
         view: _StaticLatentView,
+        window: int | None = None,
     ) -> tuple[Tensor, None]:
         """Single-token decode against a 50%-VRAM `StaticLatentCache`.
 
         Stores ONLY `c_kv` (`kv_dim` per token) and commutes the full cross-head
         `v_from_k` (`[kv_dim, kv_dim]`) past the attention sum so `K -> V` runs
         once on `S=1` (`O(1)`) instead of across all `L` cached positions.
+        Supports optional `int8`/`fp8` latent storage (`view.kv_quant`) and
+        sliding-window masking on middle loops (`window`).
         """
         B, S, D = x_in.shape
         h = self.norm_attn(x_in)
         adapter_out = (adapter_scale * (h @ adapter_a @ adapter_b)
                        if adapter_a is not None else 0.0)
         q = self.q_proj(h).view(B, S, self.heads, self.head_dim)
-        c_new = self.kv_down(h).to(view.c.dtype)
+        cdtype = view.compute_dtype if view.kv_quant is not None else view.c.dtype
+        c_new = self.kv_down(h).to(cdtype)
 
-        w_vk = _effective_weight(self.v_from_k).to(view.c.dtype)
+        w_vk = _effective_weight(self.v_from_k).to(cdtype)
         w_vk_t = w_vk.view(self.kv_heads, self.head_dim, self.kv_dim).transpose(1, 2)
         b_vk = (
-            self.v_from_k.bias.to(view.c.dtype).view(
+            self.v_from_k.bias.to(cdtype).view(
                 1, self.kv_heads, 1, self.head_dim
             )
             if self.v_from_k.bias is not None
@@ -1957,33 +2257,49 @@ class RecursiveBlock(nn.Module):
             cos_q = rope_cos.index_select(1, pos)
             sin_q = rope_sin.index_select(1, pos)
             q_rot = apply_rope(self.norm_q(q), cos_q, sin_q).transpose(1, 2)
-            view.c.index_copy_(1, pos, c_new)
-            c_view = view.c.view(B, view.max_len, self.kv_heads, self.head_dim)
+            if view.kv_quant is None:
+                view.c.index_copy_(1, pos, c_new)
+                c_all = view.c
+            else:
+                q_c, s_c = _quantize_latent(c_new, view.kv_quant)
+                view.c.index_copy_(1, pos, q_c)
+                assert view.c_scale is not None
+                view.c_scale.index_copy_(1, pos, s_c)
+                c_all = _dequantize_latent(view.c, view.c_scale, cdtype)
+            c_view = c_all.view(B, view.max_len, self.kv_heads, self.head_dim)
             k_all = apply_rope(
                 self.norm_k(c_view),
                 rope_cos[:, : view.max_len],
                 rope_sin[:, : view.max_len],
             ).transpose(1, 2)
-            q_g = q_rot.to(view.c.dtype).view(
+            q_g = q_rot.to(cdtype).view(
                 B, self.kv_heads, self.group_size, self.head_dim
             )
-            k_t = k_all.to(view.c.dtype).transpose(-1, -2)
+            k_t = k_all.to(cdtype).transpose(-1, -2)
             scores = torch.matmul(q_g, k_t) * scale
-            valid = (view.kpos <= pos).view(1, 1, 1, view.max_len)
+            valid = view.kpos <= pos
+            if window is not None:
+                valid = valid & (view.kpos > (pos - window))
+            valid = valid.view(1, 1, 1, view.max_len)
             scores = scores.float().masked_fill(~valid, float("-inf"))
             probs = (
                 F.softmax(scores, dim=-1)
-                .to(view.c.dtype)
+                .to(cdtype)
                 .view(B, self.heads, view.max_len)
             )
-            bar_c = torch.bmm(probs, view.c).view(
+            bar_c = torch.bmm(probs, c_all).view(
                 B, self.kv_heads, self.group_size, self.kv_dim
             )
             attn_v = torch.einsum("bgrm,gmk->bgrk", bar_c, w_vk_t)
             if b_vk is not None:
                 attn_v = attn_v + b_vk
             attn_out = attn_v.reshape(B, S, D).to(x_in.dtype)
-        elif x_in.device.type == "mps" and (view.py_cursor + S) <= 384:
+        elif (
+            x_in.device.type == "mps"
+            and view.kv_quant is None
+            and window is None
+            and (view.py_cursor + S) <= 384
+        ):
             # Below L=384 on eager MPS, a single fused Metal FlashAttention GQA
             # kernel avoids 6 separate Python/Metal kernel dispatches per layer
             # while still reading from the same 50%-VRAM `view.c` latent buffer.
@@ -2000,7 +2316,7 @@ class RecursiveBlock(nn.Module):
                 rope_sin[:, :end],
             ).transpose(1, 2)
             b_lin = (
-                self.v_from_k.bias.to(view.c.dtype)
+                self.v_from_k.bias.to(cdtype)
                 if self.v_from_k.bias is not None
                 else None
             )
@@ -2010,8 +2326,8 @@ class RecursiveBlock(nn.Module):
                 .transpose(1, 2)
             )
             ao = F.scaled_dot_product_attention(
-                q_rot.to(view.c.dtype),
-                k_slice.to(view.c.dtype),
+                q_rot.to(cdtype),
+                k_slice.to(cdtype),
                 v_slice,
                 is_causal=False,
                 enable_gqa=self.group_size > 1,
@@ -2020,25 +2336,36 @@ class RecursiveBlock(nn.Module):
         else:
             cur = view.py_cursor
             end = cur + S
+            start = max(0, end - window) if window is not None else 0
+            span = end - start
             q_rot = apply_rope(
                 self.norm_q(q), rope_cos[:, cur:end], rope_sin[:, cur:end]
             ).transpose(1, 2)
-            view.c[:, cur:end] = c_new
-            c_slice = view.c[:, :end]
+            if view.kv_quant is None:
+                view.c[:, cur:end] = c_new
+                c_slice = view.c[:, start:end]
+            else:
+                q_c, s_c = _quantize_latent(c_new, view.kv_quant)
+                view.c[:, cur:end] = q_c
+                assert view.c_scale is not None
+                view.c_scale[:, cur:end] = s_c
+                c_slice = _dequantize_latent(
+                    view.c[:, start:end], view.c_scale[:, start:end], cdtype,
+                )
             k_slice = apply_rope(
-                self.norm_k(c_slice.view(B, end, self.kv_heads, self.head_dim)),
-                rope_cos[:, :end],
-                rope_sin[:, :end],
+                self.norm_k(c_slice.view(B, span, self.kv_heads, self.head_dim)),
+                rope_cos[:, start:end],
+                rope_sin[:, start:end],
             ).transpose(1, 2)
-            q_g = q_rot.to(view.c.dtype).view(
+            q_g = q_rot.to(cdtype).view(
                 B, self.kv_heads, self.group_size, self.head_dim
             )
-            k_t = k_slice.to(view.c.dtype).transpose(-1, -2)
+            k_t = k_slice.to(cdtype).transpose(-1, -2)
             scores = torch.matmul(q_g, k_t) * scale
             probs = (
                 F.softmax(scores.float(), dim=-1)
-                .to(view.c.dtype)
-                .view(B, self.heads, end)
+                .to(cdtype)
+                .view(B, self.heads, span)
             )
             bar_c = torch.bmm(probs, c_slice).view(
                 B, self.kv_heads, self.group_size, self.kv_dim
@@ -2158,6 +2485,7 @@ class RecursiveBlock(nn.Module):
             x, adapter_a, adapter_b, adapter_scale,
             rope_cos, rope_sin, past_key_value, use_cache,
             key_padding_mask=key_padding_mask,
+            loop_idx=loop_idx,
         )
         x = x + f_attn
         x = x + self._moe(x, loop_idx, token_ids=token_ids)
@@ -2236,6 +2564,7 @@ class OSRTModel(OSRTPreTrainedModel):
             config.head_dim,
             config.rope_theta,
             scaling=config.rope_scaling,
+            attn_mscale=getattr(config, "attn_mscale", 1.0),
         )
         # persistent=True so the rope tables are saved in the checkpoint and
         # restored by from_pretrained. They're derived from config, but HF's
@@ -2303,6 +2632,31 @@ class OSRTModel(OSRTPreTrainedModel):
         # to compute the aux loss term, and by the train loop for
         # per-loop logging.
         self.last_intermediate_hiddens: list[Tensor] | None = None
+
+    def _get_rope(
+        self, required_seq_len: int, device: torch.device,
+    ) -> tuple[Tensor, Tensor]:
+        if required_seq_len <= self.rope_cos.shape[1]:
+            return (
+                self.rope_cos[:, :required_seq_len, :, :],
+                self.rope_sin[:, :required_seq_len, :, :],
+            )
+        rope_cos, rope_sin = compute_rope_freqs(
+            required_seq_len,
+            self.rope_cos.shape[-1],
+            theta=getattr(self.config, "rope_theta", 10000.0),
+            device=device,
+            scaling=getattr(self.config, "rope_scaling", None),
+            attn_mscale=getattr(self.config, "attn_mscale", 1.0),
+        )
+        return (
+            rope_cos[:, :required_seq_len, :, :].to(
+                device=self.rope_cos.device, dtype=self.rope_cos.dtype,
+            ),
+            rope_sin[:, :required_seq_len, :, :].to(
+                device=self.rope_sin.device, dtype=self.rope_sin.dtype,
+            ),
+        )
 
     def _resolve_num_loops(self, num_loops: int | None) -> int:
         """Validate and resolve the variable loop count (docs/ARCHITECTURE.md §12.2).
@@ -2413,10 +2767,14 @@ class OSRTModel(OSRTPreTrainedModel):
                 if isinstance(static_cache, StaticKVCache)
                 else len(static_cache.c)
             )
-            if n_cached_layers != expected_past_layers:
+            last_loop_kv = bool(getattr(static_cache, "last_loop_kv", False))
+            expected_static_layers = (
+                self.config.num_blocks if last_loop_kv else expected_past_layers
+            )
+            if n_cached_layers != expected_static_layers:
                 raise ValueError(
                     f"{type(static_cache).__name__} has {n_cached_layers} layers, "
-                    f"expected {expected_past_layers}."
+                    f"expected {expected_static_layers}."
                 )
         elif past_key_values is not None:
             if len(past_key_values) != expected_past_layers:
@@ -2448,23 +2806,7 @@ class OSRTModel(OSRTPreTrainedModel):
         # rebuilt un-rotated from the cached latent and must be rotated over
         # the whole span, while Q is rotated only at its new positions. The
         # block slices each internally from past_len.
-        if required_seq_len <= self.rope_cos.shape[1]:
-            cos = self.rope_cos[:, :required_seq_len, :, :]
-            sin = self.rope_sin[:, :required_seq_len, :, :]
-        else:
-            rope_cos, rope_sin = compute_rope_freqs(
-                required_seq_len,
-                self.rope_cos.shape[-1],
-                theta=getattr(self.config, "rope_theta", 10000.0),
-                device=x.device,
-                scaling=getattr(self.config, "rope_scaling", None),
-            )
-            cos = rope_cos[:, :required_seq_len, :, :].to(
-                device=self.rope_cos.device, dtype=self.rope_cos.dtype
-            )
-            sin = rope_sin[:, :required_seq_len, :, :].to(
-                device=self.rope_sin.device, dtype=self.rope_sin.dtype
-            )
+        cos, sin = self._get_rope(required_seq_len, x.device)
 
         loop_rms: list[Tensor] = []
         total_balance_loss = torch.tensor(0.0, device=x.device)
@@ -2528,7 +2870,12 @@ class OSRTModel(OSRTPreTrainedModel):
                 adapter_a = self.adapters_a[idx] if self.use_hra else None
                 adapter_b = self.adapters_b[idx] if self.use_hra else None
                 if static_cache is not None:
-                    layer_past = static_cache.layer(idx)
+                    cache_idx = (
+                        block_idx
+                        if getattr(static_cache, "last_loop_kv", False)
+                        else idx
+                    )
+                    layer_past = static_cache.layer(cache_idx)
                 elif past_key_values is not None:
                     layer_past = past_key_values[idx]
                 else:
@@ -3129,6 +3476,8 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
         spec_draft_tokens: int = 4,
         spec_drafter: str = "loops",
         cache_impl: str = "latent",
+        kv_quant: str | None = None,
+        last_loop_kv: bool | None = None,
         **kwargs,
     ) -> Tensor:
         """Autoregressive generation with KV cache.
@@ -3273,15 +3622,33 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
                 else torch.float32
             )
             if cache_impl == "static_latent":
+                use_last_loop = bool(
+                    self.config.last_loop_kv
+                    if last_loop_kv is None
+                    else last_loop_kv
+                )
+                n_cache_layers = (
+                    self.config.num_blocks if use_last_loop else len(latents)
+                )
+                grow_slabs = max_len > 4096 and self._compiled_decode is None
                 static_cache = StaticLatentCache(
-                    num_layers=len(latents), batch=B,
+                    num_layers=n_cache_layers, batch=B,
                     kv_heads=self.config.num_kv_heads,
                     head_dim=self.config.head_dim,
                     max_len=max_len, device=context.device,
                     dtype=cache_dtype,
+                    grow_slabs=grow_slabs,
+                    initial_capacity=prompt_len + 64 if grow_slabs else None,
+                    kv_quant=kv_quant,
+                    last_loop_kv=use_last_loop,
                 )
-                for idx, c_kv in enumerate(latents):
-                    static_cache.c[idx][:, :prompt_len] = c_kv.to(cache_dtype)
+                src_latents = (
+                    latents[-self.config.num_blocks:]
+                    if use_last_loop
+                    else latents
+                )
+                for idx, c_kv in enumerate(src_latents):
+                    static_cache.write_range(idx, 0, prompt_len, c_kv)
             else:
                 static_cache = StaticKVCache(
                     num_layers=len(latents), batch=B,
@@ -3290,8 +3657,9 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
                     max_len=max_len, device=context.device,
                     dtype=cache_dtype,
                 )
-                cos = mdl.rope_cos[:, :max_len].to(latents[0].dtype)
-                sin = mdl.rope_sin[:, :max_len].to(latents[0].dtype)
+                cos, sin = mdl._get_rope(max_len, context.device)
+                cos = cos.to(latents[0].dtype)
+                sin = sin.to(latents[0].dtype)
                 for idx, c_kv in enumerate(latents):
                     blk = mdl.blocks[idx % self.config.num_blocks]
                     blk.write_latent_to_static(
@@ -3364,6 +3732,8 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
                         dim=1,
                     )
                 if static_cache is not None:
+                    if isinstance(static_cache, StaticLatentCache):
+                        static_cache.ensure_capacity(static_cache.py_cursor + 1)
                     out = self._fwd(
                         new_tok,
                         past_key_values=static_cache,

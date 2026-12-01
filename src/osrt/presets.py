@@ -123,6 +123,52 @@ OSRT_V7: dict = dict(
     max_position_embeddings=8192,
 )
 
+# ── Track LC long-context presets (32K -> 128K -> 256K) ──────────────────
+OSRT_V7_LONG_32K: dict = {
+    **OSRT_V7,
+    "max_position_embeddings": 32_768,
+    "rope_theta": 500_000.0,
+    "rope_scaling": {
+        "type": "yarn",
+        "factor": 4.0,
+        "original_max_position_embeddings": 8192,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "mscale": 1.0,
+    },
+    "fused_cross_entropy_chunks": 16,
+}
+
+OSRT_V7_LONG_128K: dict = {
+    **OSRT_V7,
+    "max_position_embeddings": 131_072,
+    "rope_theta": 5_000_000.0,
+    "rope_scaling": {
+        "type": "yarn",
+        "factor": 16.0,
+        "original_max_position_embeddings": 8192,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "mscale": 1.0,
+    },
+    "fused_cross_entropy_chunks": 64,
+}
+
+OSRT_V7_LONG_256K: dict = {
+    **OSRT_V7,
+    "max_position_embeddings": 262_144,
+    "rope_theta": 10_000_000.0,
+    "rope_scaling": {
+        "type": "yarn",
+        "factor": 32.0,
+        "original_max_position_embeddings": 8192,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "mscale": 1.0,
+    },
+    "fused_cross_entropy_chunks": 128,
+}
+
 
 def build_v7_config(**overrides) -> OSRTConfig:
     """The committed v7 shape. Alias kept so both repos read the same."""
