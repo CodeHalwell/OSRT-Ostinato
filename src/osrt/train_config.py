@@ -1278,6 +1278,20 @@ class FullSFTV2Config(FullSFTConfig):
     warmup_steps: int = 150
     eval_seq_len: int = 8192
     eval_batch_size: int = 3
+    gradient_checkpointing: bool = True
+    max_position_embeddings: int = 262_144
+    rope_theta: float = 10_000.0
+    rope_scaling: dict | None = {  # noqa: RUF012
+        "type": "yarn",
+        "factor": 32.0,
+        "original_max_position_embeddings": 8192,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "mscale": 1.0,
+    }
+    attn_mscale: float = 1.0
+    fused_cross_entropy_chunks: int = 8
+    loop_sliding_window: int | None = 8192
     wandb_run_name: str = "osrt-v7-full-sft-v2"
 
     _phase_spec: dict = {  # noqa: RUF012

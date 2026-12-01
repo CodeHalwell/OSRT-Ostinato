@@ -965,6 +965,7 @@ class TokenStream(IterableDataset):
             "Cannot send a request, as the client has been closed")."""
             ds_cfg = self.dataset_configs[i]
             jsonl_files = ds_cfg.get("jsonl_files")
+            local_jsonl = ds_cfg.get("local_jsonl")
             load_kwargs = {
                 "split": ds_cfg.get("split", "train"),
                 "streaming": True,
@@ -976,7 +977,25 @@ class TokenStream(IterableDataset):
             last_exc = None
             for attempt in range(1, 6):  # 5 attempts max
                 try:
-                    if jsonl_files:
+                    if local_jsonl:
+                        from datasets import IterableDataset as HFIterableDataset
+
+                        paths = (
+                            [local_jsonl]
+                            if isinstance(local_jsonl, str)
+                            else list(local_jsonl)
+                        )
+
+                        def _gen_local_jsonl(files: list[str] = paths):
+                            for path in files:
+                                with open(path, "r", encoding="utf-8") as fh:
+                                    for ln in fh:
+                                        s = ln.strip()
+                                        if s:
+                                            yield {"_raw_json": s}
+
+                        ds = HFIterableDataset.from_generator(_gen_local_jsonl)
+                    elif jsonl_files:
                         from datasets import IterableDataset as HFIterableDataset
                         from huggingface_hub import HfFileSystem
 

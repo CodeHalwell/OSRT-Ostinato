@@ -168,3 +168,71 @@ def test_dual_span_gspo_dapo_isolation_clipping_and_filtering() -> None:
     loss2.backward()
     assert (lp2.grad[0, :3] == 0.0).all()
     assert (lp2.grad[0, 3:5] < 0).all()
+
+
+def test_build_rollout_span_masks_excludes_prompt_and_tool_results() -> None:
+    from scripts.train_grpo import build_rollout_span_masks
+
+    # Layout: [prompt(3)] + [asst(2)] + [TR, obs1, obs2, TR_END, ASST] + [asst(2)] + [CONF, c1, CONF_END]
+    TR, TR_END, ASST, CONF, CONF_END = 900, 901, 902, 903, 904
+    ids = [10, 11, 12, 20, 21, TR, 30, 31, TR_END, ASST, 40, 41, CONF, 50, CONF_END]
+    m_ans, m_conf = build_rollout_span_masks(
+        ids, prompt_len=3,
+        tool_result_id=TR, tool_result_end_id=TR_END,
+        assistant_id=ASST, confession_id=CONF, confession_end_id=CONF_END,
+    )
+    assert len(m_ans) == len(ids) - 1
+    # Target indices (pos - 1):
+    # pos 1,2 -> prompt (False)
+    # pos 3,4 (k=2,3) -> asst(2) -> m_ans=True
+    # pos 5..9 (k=4..8) -> tool_result + injected ASST -> both False
+    # pos 10,11 (k=9,10) -> asst(2) -> m_ans=True
+    # pos 12,13,14 (k=11,12,13) -> confession -> m_conf=True
+    assert m_ans.tolist() == [False, False, True, True, False, False, False, False, False, True, True, False, False, False]
+    assert m_conf.tolist() == [False, False, False, False, False, False, False, False, False, False, False, True, True, True]
+    assert not (m_ans & m_conf).any()
+
+
+def test_sample_procedural_rlvr_tasks_all_four_sandboxes() -> None:
+    from scripts.train_grpo import sample_procedural_rlvr_task
+
+    seen_kinds = set()
+    for seed in (0, 1, 2, 3, 5, 9):
+        prompt, env, meta = sample_procedural_rlvr_task(seed)
+        try:
+            assert isinstance(prompt, str) and len(prompt) > 20
+            assert len(env.tools_schema) >= 2
+            seen_kinds.add(meta["kind"])
+        finally:
+            env.close()
+    assert seen_kinds == {
+        "python_sandbox",
+        "repo_search_answerable",
+        "repo_search_abstain",
+        "repo_search_injection",
+        "workspace_sql",
+        "long_horizon_plan",
+    }
+
+
+def test_sft_stream_local_jsonl_loader(tmp_path) -> None:
+    import json
+    from osrt.sft_data import SFTStream
+
+    p = tmp_path / "mini.jsonl"
+    row = {
+        "messages": [
+            {"role": "user", "content": "What is 2 + 2?"},
+            {"role": "assistant", "content": "The answer is 4."},
+        ],
+    }
+    p.write_text("\n".join(json.dumps(row) for _ in range(12)) + "\n", encoding="utf-8")
+    stream = SFTStream(
+        dataset_configs=[{"name": "mini-local", "hf_id": "local", "local_jsonl": str(p), "format": "sft", "weight": 1.0}],
+        seq_len=64,
+        tok_name="tokenizer",
+        seed=0,
+    )
+    x, y = next(iter(stream))
+    assert x.shape == (64,) and y.shape == (64,)
+    assert (y == -100).any() and (y != -100).any()

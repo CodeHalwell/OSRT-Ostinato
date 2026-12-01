@@ -761,6 +761,277 @@ def run_stage(
     return result
 
 
+vision_image = image.pip_install("pillow")
+
+
+@app.function(
+    gpu=TRUNK_GPU,
+    timeout=4 * 3600,
+    volumes={"/vol": vol},
+    secrets=[modal.Secret.from_name("hf-secret")],
+)
+def run_eval_long_ctx(
+    init_hf_repo: str,
+    init_hf_file: str,
+    lengths: str = "4096,32768,131072",
+    max_pos: int = 131_072,
+    yarn_factor: float = 16.0,
+    loop_sliding_window: int = 8192,
+    kv_quant: str = "",
+    longwriter_tokens: int = 0,
+) -> dict:
+    """Run synthetic RULER + LongWriter eval directly on Modal B200."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    from huggingface_hub import hf_hub_download
+
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    ckpt_path = hf_hub_download(
+        init_hf_repo, init_hf_file, local_dir="/root/eval_ckpt",
+    )
+    out_json = "/tmp/eval_long_ctx.json"
+    rope_scaling = (
+        {
+            "type": "yarn",
+            "factor": yarn_factor,
+            "original_max_position_embeddings": 8192,
+            "beta_fast": 32.0,
+            "beta_slow": 1.0,
+            "mscale": 1.0,
+        }
+        if yarn_factor > 1.0
+        else None
+    )
+    cmd = [
+        sys.executable,
+        "/root/scripts/eval_long_context.py",
+        "--ckpt", ckpt_path,
+        "--tokenizer-path", "/root/tokenizer",
+        "--lengths", lengths,
+        "--max-pos", str(max_pos),
+        "--rope-theta", "10000",
+        "--attn-mscale", "1.0",
+        "--out-json", out_json,
+    ]
+    if rope_scaling is not None:
+        cmd.extend(["--rope-scaling-json", json.dumps(rope_scaling)])
+    if loop_sliding_window > 0:
+        cmd.extend(["--loop-sliding-window", str(loop_sliding_window)])
+    if kv_quant:
+        cmd.extend(["--kv-quant", kv_quant])
+    if longwriter_tokens > 0:
+        cmd.extend(["--longwriter-tokens", str(longwriter_tokens)])
+
+    env = {**os.environ, "PYTHONPATH": "/root/src:/root"}
+    subprocess.run(cmd, env=env, check=True)
+    with open(out_json, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+@app.function(
+    gpu=TRUNK_GPU,
+    timeout=TRUNK_TIMEOUT_H * 3600,
+    volumes={"/vol": vol},
+    secrets=[modal.Secret.from_name("hf-secret"),
+             modal.Secret.from_name("wandb-secret")],
+)
+def run_rlvr(
+    init_hf_repo: str,
+    init_hf_file: str,
+    hf_repo: str = "HallD/OSRT-Ostinato-rlvr-v1",
+    steps: int = 1500,
+    group_size: int = 4,
+    prompts_per_step: int = 2,
+    lr: float = 5e-6,
+) -> dict:
+    """Track R: Dual-Span GSPO + DAPO Agentic RLVR on Modal B200."""
+    import os
+    import subprocess
+    import sys
+
+    from huggingface_hub import HfApi, hf_hub_download
+
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    vol.reload()
+    if hf_repo:
+        HfApi().create_repo(hf_repo, private=True, exist_ok=True)
+    ckpt_path = hf_hub_download(
+        init_hf_repo, init_hf_file, local_dir="/root/base_rlvr",
+    )
+    out_dir = "/vol/rlvr"
+    os.makedirs(out_dir, exist_ok=True)
+    cmd = [
+        sys.executable,
+        "/root/scripts/train_grpo.py",
+        "--ckpt", ckpt_path,
+        "--tokenizer-path", "/root/tokenizer",
+        "--out-dir", out_dir,
+        "--steps", str(steps),
+        "--group-size", str(group_size),
+        "--prompts-per-step", str(prompts_per_step),
+        "--lr", str(lr),
+    ]
+    if hf_repo:
+        cmd.extend(["--hf-repo", hf_repo])
+    env = {**os.environ, "PYTHONPATH": "/root/src:/root"}
+    try:
+        subprocess.run(cmd, env=env, check=True)
+    finally:
+        vol.commit()
+    return {"stage": "rlvr", "steps": steps, "hf_repo": hf_repo}
+
+
+@app.function(
+    gpu=TRUNK_GPU,
+    image=vision_image,
+    timeout=TRUNK_TIMEOUT_H * 3600,
+    volumes={"/vol": vol},
+    secrets=[modal.Secret.from_name("hf-secret"),
+             modal.Secret.from_name("wandb-secret")],
+)
+def run_vision(
+    stage: str,
+    init_hf_repo: str,
+    init_hf_file: str,
+    hf_repo: str = "",
+    init_proj_repo: str = "",
+    init_proj_file: str = "",
+    total_steps: int | None = None,
+) -> dict:
+    """Track B: SigLIP-2 projector alignment (`align`) or multimodal SFT (`sft`)."""
+    import os
+    import subprocess
+    import sys
+
+    from huggingface_hub import HfApi, hf_hub_download
+
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    vol.reload()
+    target_repo = hf_repo or f"HallD/OSRT-Ostinato-vision-{stage}"
+    HfApi().create_repo(target_repo, private=True, exist_ok=True)
+    lm_ckpt = hf_hub_download(
+        init_hf_repo, init_hf_file, local_dir=f"/root/base_vision_{stage}",
+    )
+    ckpt_dir = f"/vol/vision_{stage}"
+    os.makedirs(ckpt_dir, exist_ok=True)
+    cmd = [
+        sys.executable,
+        "/root/scripts/train_vision.py",
+        "--stage", stage,
+        "--init-lm-ckpt", lm_ckpt,
+        "--tokenizer-path", "/root/tokenizer",
+        "--ckpt-dir", ckpt_dir,
+        "--hf-repo", target_repo,
+    ]
+    if init_proj_repo and init_proj_file:
+        proj_ckpt = hf_hub_download(
+            init_proj_repo, init_proj_file, local_dir=f"/root/base_proj_{stage}",
+        )
+        cmd.extend(["--init-projector-ckpt", proj_ckpt])
+    if total_steps:
+        cmd.extend(["--total-steps", str(total_steps)])
+    env = {**os.environ, "PYTHONPATH": "/root/src:/root"}
+    try:
+        subprocess.run(cmd, env=env, check=True)
+    finally:
+        vol.commit()
+    return {"stage": f"vision_{stage}", "hf_repo": target_repo}
+
+
+@app.function(
+    gpu=TRUNK_GPU,
+    timeout=12 * 3600,
+    volumes={"/vol": vol},
+    secrets=[modal.Secret.from_name("hf-secret"),
+             modal.Secret.from_name("wandb-secret")],
+)
+def run_qat(
+    mode: str,
+    init_hf_repo: str,
+    init_hf_file: str,
+    hf_repo: str = "",
+    steps: int = 1000,
+    group_size: int = 64,
+) -> dict:
+    """Track Q: Self-distilled STE QAT-KD (`q4` or `q2`) + packed export."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    from huggingface_hub import HfApi, hf_hub_download
+
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    vol.reload()
+    target_repo = hf_repo or f"HallD/OSRT-Ostinato-v7-qat-{mode}"
+    api = HfApi()
+    api.create_repo(target_repo, private=True, exist_ok=True)
+    ckpt_path = hf_hub_download(
+        init_hf_repo, init_hf_file, local_dir=f"/root/base_qat_{mode}",
+    )
+    out_dir = f"/vol/qat_{mode}"
+    export_dir = f"/vol/qat_{mode}/export"
+    os.makedirs(export_dir, exist_ok=True)
+    env = {**os.environ, "PYTHONPATH": "/root/src:/root"}
+    try:
+        subprocess.run(
+            [
+                sys.executable,
+                "/root/scripts/train_qat.py",
+                "--ckpt", ckpt_path,
+                "--tokenizer-path", "/root/tokenizer",
+                "--mode", mode,
+                "--group-size", str(group_size),
+                "--steps", str(steps),
+                "--out-dir", out_dir,
+            ],
+            env=env,
+            check=True,
+        )
+        qat_ckpt = f"{out_dir}/osrt_qat_{mode}_final.pt"
+        subprocess.run(
+            [
+                sys.executable,
+                "/root/scripts/export_quant.py",
+                "--ckpt", qat_ckpt,
+                "--mode", mode,
+                "--group-size", str(group_size),
+                "--out-dir", export_dir,
+            ],
+            env=env,
+            check=True,
+        )
+        api.upload_folder(
+            folder_path=export_dir,
+            repo_id=target_repo,
+            repo_type="model",
+            path_in_repo="export",
+        )
+        api.upload_file(
+            path_or_fileobj=qat_ckpt,
+            path_in_repo=f"osrt_qat_{mode}_final.pt",
+            repo_id=target_repo,
+            repo_type="model",
+        )
+    finally:
+        vol.commit()
+    manifest_path = f"{export_dir}/osrt_v7_{mode}_manifest.json"
+    manifest = {}
+    if os.path.exists(manifest_path):
+        with open(manifest_path, encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    return {
+        "stage": f"qat_{mode}",
+        "steps": steps,
+        "hf_repo": target_repo,
+        "total_mb": manifest.get("total_mb"),
+        "mean_rel_error": manifest.get("mean_rel_error"),
+    }
+
+
 @app.local_entrypoint()
 def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          spawn: bool = False, sanity: bool = False, sanity_steps: int = 30,
@@ -770,10 +1041,60 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          midtrain_v5_run: bool = False,
          stage_config: str = "", init_hf_repo: str = "", init_hf_file: str = "",
          stage_steps: int = 0,
+         eval_long_ctx: bool = False, eval_lengths: str = "4096,32768,131072",
+         eval_max_pos: int = 131_072, eval_yarn_factor: float = 16.0,
+         eval_window: int = 8192, eval_kv_quant: str = "",
+         eval_longwriter: int = 0,
+         rlvr_run: bool = False, rlvr_steps: int = 1500,
+         rlvr_group_size: int = 4, rlvr_prompts: int = 2,
+         vision_stage: str = "", vision_steps: int = 0,
+         init_proj_repo: str = "", init_proj_file: str = "",
+         qat_mode: str = "", qat_steps: int = 1000, qat_group_size: int = 64,
          micro_batch_scale: float = 1.0, wandb_run_id: str = "") -> None:
     """Stages: --stage-config <name> (long_ctx_32k/128k/256k, full_sft_v2/long),
+    --eval-long-ctx, --rlvr-run, --vision-stage align|sft, --qat-mode q4|q2,
     --midtrain-v5-run, --trunk-run (the run), --sanity (30-step gate), or one
     ladder --arm (a, b, c, dense, hra, g4)."""
+    if eval_long_ctx:
+        res = run_eval_long_ctx.remote(
+            init_hf_repo, init_hf_file, eval_lengths, eval_max_pos,
+            eval_yarn_factor, eval_window, eval_kv_quant, eval_longwriter,
+        )
+        print(res)
+        return
+    if rlvr_run:
+        target_repo = hf_repo or "HallD/OSRT-Ostinato-rlvr-v1"
+        call = run_rlvr.spawn(
+            init_hf_repo, init_hf_file, target_repo,
+            rlvr_steps, rlvr_group_size, rlvr_prompts,
+        )
+        print(
+            f"spawned rlvr: {call.object_id} — mirrors to {target_repo} "
+            f"(init={init_hf_repo}/{init_hf_file})"
+        )
+        return
+    if vision_stage:
+        target_repo = hf_repo or f"HallD/OSRT-Ostinato-vision-{vision_stage}"
+        call = run_vision.spawn(
+            vision_stage, init_hf_repo, init_hf_file, target_repo,
+            init_proj_repo, init_proj_file, vision_steps or None,
+        )
+        print(
+            f"spawned vision-{vision_stage}: {call.object_id} — mirrors to {target_repo} "
+            f"(init={init_hf_repo}/{init_hf_file})"
+        )
+        return
+    if qat_mode:
+        target_repo = hf_repo or f"HallD/OSRT-Ostinato-v7-qat-{qat_mode}"
+        call = run_qat.spawn(
+            qat_mode, init_hf_repo, init_hf_file, target_repo,
+            qat_steps, qat_group_size,
+        )
+        print(
+            f"spawned qat-{qat_mode}: {call.object_id} — mirrors to {target_repo} "
+            f"(init={init_hf_repo}/{init_hf_file})"
+        )
+        return
     if stage_config:
         target_repo = hf_repo or f"HallD/OSRT-Ostinato-{stage_config.replace('_', '-')}"
         call = run_stage.spawn(

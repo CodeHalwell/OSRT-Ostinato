@@ -33,7 +33,8 @@ from transformers import AutoImageProcessor, AutoTokenizer
 from osrt.chat_format import IMAGE
 from osrt.config import OSRTConfig
 from osrt.model import OSRTForCausalLM
-from osrt.train_config import FullSFTConfig, VisionAlignConfig, VisionSFTConfig
+from osrt.train import load_model_state_or_raise
+from osrt.train_config import FullSFTV2Config, VisionAlignConfig, VisionSFTConfig
 from osrt.vision import OSRTVisionForCausalLM, VisionConfig
 from osrt.vision_data import VisionCollator, build_vision_sft_example, num_visual_tokens
 
@@ -259,7 +260,11 @@ def main() -> None:
     lm_ckpt = torch.load(args.init_lm_ckpt, map_location="cpu", weights_only=False)
     lm_cfg = OSRTConfig(**lm_ckpt["config"]) if "config" in lm_ckpt else OSRTConfig()
     lm = OSRTForCausalLM(lm_cfg)
-    lm.load_state_dict(lm_ckpt["model_state_dict"], strict=True)
+    load_model_state_or_raise(
+        lm, lm_ckpt["model_state_dict"],
+        context=f"vision init {args.init_lm_ckpt}",
+        allow_rope_recompute=True,
+    )
 
     v_cfg = VisionConfig(
         vision_model_name=cfg.vision_model_name,
@@ -314,7 +319,10 @@ def main() -> None:
             },
         ]
         mm_specs = cfg.multimodal_datasets
-        text_specs = FullSFTConfig().phases["sft"]["datasets"]
+        text_specs = [
+            d for d in FullSFTV2Config().phases["sft"]["datasets"]
+            if not d.get("jsonl_files") and not d.get("local_jsonl")
+        ]
         text_prob = cfg.text_replay_weight
 
     optimizer = torch.optim.AdamW(param_groups, weight_decay=cfg.weight_decay)
@@ -392,9 +400,10 @@ def main() -> None:
             )
             print(f"[vision-{args.stage}] saved {ckpt_path}", flush=True)
             if args.hf_repo:
-                from scripts.hf_ckpt_sync import push_checkpoint
-                push_checkpoint(args.hf_repo, ckpt_path, keep=3)
+                from scripts import hf_ckpt_sync as sync
+                sync.flush(args.hf_repo, args.ckpt_dir, "osrt_vision", keep_remote=3)
 
 
 if __name__ == "__main__":
     main()
+    os._exit(0)
