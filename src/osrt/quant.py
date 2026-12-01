@@ -38,8 +38,11 @@ from __future__ import annotations
 import functools
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 
 # int4 symmetric range. We use the symmetric 15-level grid [-7, 7] (dropping
@@ -247,3 +250,225 @@ def kv_quant_rel_error(x: Tensor, q: QuantizedKV) -> float:
     num = (x.float() - x_hat).norm().item()
     den = x.float().norm().clamp_min(1e-12).item()
     return num / den
+
+
+# ── Track Q: Fake-Quant STE Weight QAT & Ternary/Int4 Packing ───────────────
+
+
+def _group_pad(w: Tensor, group_size: int) -> tuple[Tensor, int]:
+    """Reshape 2D weight `(out, in)` into `(out, n_groups, group_size)` with tail pad."""
+    out_f, in_f = w.shape
+    rem = in_f % group_size
+    if rem != 0:
+        pad = group_size - rem
+        w = F.pad(w, (0, pad))
+    return w.view(out_f, -1, group_size), in_f
+
+
+def fake_quant_group_sym(
+    w: Tensor,
+    bits: int = 4,
+    group_size: int = 64,
+) -> Tensor:
+    """Group-wise symmetric fake quantisation with Straight-Through Estimator."""
+    if bits not in (4, 8):
+        raise ValueError(f"fake_quant_group_sym supports bits=4 or 8, got {bits}")
+    qmax = 7 if bits == 4 else 127
+    wf = w.float()
+    if bits == 8 and group_size <= 0:
+        # Per-output-channel symmetric int8
+        scale = (wf.abs().amax(dim=-1, keepdim=True) / qmax).clamp_min(1e-8)
+        wq = (torch.round(wf / scale).clamp(-qmax, qmax) * scale).to(w.dtype)
+        return w + (wq - w).detach()
+    g, orig_in = _group_pad(wf, group_size)
+    scale = (g.abs().amax(dim=-1, keepdim=True) / qmax).clamp_min(1e-8)
+    gq = torch.round(g / scale).clamp(-qmax, qmax) * scale
+    wq = gq.reshape(w.shape[0], -1)[:, :orig_in].to(w.dtype)
+    return w + (wq - w).detach()
+
+
+def fake_quant_ternary(w: Tensor, group_size: int = 64) -> Tensor:
+    """BitNet b1.58 / Tequila per-group ternary `{-1, 0, +1}` fake quant (STE)."""
+    wf = w.float()
+    g, orig_in = _group_pad(wf, group_size)
+    gamma = g.abs().mean(dim=-1, keepdim=True).clamp_min(1e-8)
+    gq = torch.round(g / gamma).clamp(-1.0, 1.0) * gamma
+    wq = gq.reshape(w.shape[0], -1)[:, :orig_in].to(w.dtype)
+    return w + (wq - w).detach()
+
+
+def pack_ternary_2bit(codes: Tensor) -> Tensor:
+    """Pack ternary `int8` codes in `{-1, 0, +1}` into `uint8` (4 values/byte)."""
+    last = codes.shape[-1]
+    rem = last % 4
+    if rem != 0:
+        codes = F.pad(codes, (0, 4 - rem), value=0)
+    mapped = (codes.to(torch.int16) + 1).clamp(0, 2).to(torch.uint8)
+    b0 = mapped[..., 0::4]
+    b1 = mapped[..., 1::4]
+    b2 = mapped[..., 2::4]
+    b3 = mapped[..., 3::4]
+    return (b0 | (b1 << 2) | (b2 << 4) | (b3 << 6)).to(torch.uint8)
+
+
+def unpack_ternary_2bit(packed: Tensor, last_dim: int) -> Tensor:
+    """Inverse of `pack_ternary_2bit`. Returns `int8` values in `{-1, 0, +1}`."""
+    b0 = (packed & 0x03).to(torch.int8) - 1
+    b1 = ((packed >> 2) & 0x03).to(torch.int8) - 1
+    b2 = ((packed >> 4) & 0x03).to(torch.int8) - 1
+    b3 = ((packed >> 6) & 0x03).to(torch.int8) - 1
+    out = torch.stack([b0, b1, b2, b3], dim=-1).reshape(*packed.shape[:-1], -1)
+    return out[..., :last_dim]
+
+
+def quantize_weight_tensor(
+    w: Tensor,
+    scheme: str,
+    group_size: int = 64,
+) -> dict[str, Tensor | int | str]:
+    """Quantise and pack a 2D weight tensor for deployment export."""
+    wf = w.detach().float().cpu()
+    out_f, in_f = wf.shape
+    if scheme == "int8_ch":
+        scale = (wf.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_min(1e-8)
+        codes = torch.round(wf / scale).clamp(-127, 127).to(torch.int8)
+        return {
+            "scheme": scheme,
+            "data": codes,
+            "scale": scale.squeeze(-1).to(torch.float16),
+            "shape": (out_f, in_f),
+            "group_size": 0,
+        }
+    if scheme == "int4_g64":
+        g, _ = _group_pad(wf, group_size)
+        scale = (g.abs().amax(dim=-1, keepdim=True) / INT4_QMAX).clamp_min(1e-8)
+        codes = torch.round(g / scale).clamp(-INT4_QMAX, INT4_QMAX).to(torch.int8)
+        packed = pack_int4(codes.reshape(out_f, -1))
+        return {
+            "scheme": scheme,
+            "data": packed,
+            "scale": scale.squeeze(-1).to(torch.float16),
+            "shape": (out_f, in_f),
+            "group_size": group_size,
+        }
+    if scheme == "ternary_g64":
+        g, _ = _group_pad(wf, group_size)
+        gamma = g.abs().mean(dim=-1, keepdim=True).clamp_min(1e-8)
+        codes = torch.round(g / gamma).clamp(-1, 1).to(torch.int8)
+        packed = pack_ternary_2bit(codes.reshape(out_f, -1))
+        return {
+            "scheme": scheme,
+            "data": packed,
+            "scale": gamma.squeeze(-1).to(torch.float16),
+            "shape": (out_f, in_f),
+            "group_size": group_size,
+        }
+    raise ValueError(f"Unknown quantisation scheme: {scheme!r}")
+
+
+def dequantize_weight_tensor(entry: dict[str, Any]) -> Tensor:
+    """Reconstruct float32 2D weight from `quantize_weight_tensor` output."""
+    scheme = str(entry["scheme"])
+    out_f, in_f = entry["shape"]
+    scale = entry["scale"].float()
+    if scheme == "int8_ch":
+        return entry["data"].float() * scale.unsqueeze(-1)
+    gs = int(entry["group_size"])
+    padded_in = ((in_f + gs - 1) // gs) * gs
+    if scheme == "int4_g64":
+        codes = unpack_int4(entry["data"], padded_in).float()
+    elif scheme == "ternary_g64":
+        codes = unpack_ternary_2bit(entry["data"], padded_in).float()
+    else:
+        raise ValueError(f"Unknown quantisation scheme: {scheme!r}")
+    g = codes.view(out_f, -1, gs) * scale.unsqueeze(-1)
+    return g.reshape(out_f, padded_in)[:, :in_f]
+
+
+class QATLinear(nn.Module):
+    """Drop-in STE fake-quantisation wrapper around `nn.Linear`.
+
+    Exposes `.weight`, `.bias`, and `.effective_weight()` so BOTH eager
+    `nn.Linear` calls AND OSRT's grouped-GEMM `_effective_weight` dispatch
+    consume the exact STE-quantised weight matrix during QAT-KD training.
+    """
+
+    def __init__(
+        self,
+        linear: nn.Linear,
+        scheme: str,
+        group_size: int = 64,
+    ) -> None:
+        super().__init__()
+        self.weight = linear.weight
+        self.bias = linear.bias
+        self.in_features = linear.in_features
+        self.out_features = linear.out_features
+        self.scheme = scheme
+        self.group_size = group_size
+
+    def effective_weight(self) -> Tensor:
+        if self.scheme == "int8_ch":
+            return fake_quant_group_sym(self.weight, bits=8, group_size=0)
+        if self.scheme == "int4_g64":
+            return fake_quant_group_sym(self.weight, bits=4, group_size=self.group_size)
+        if self.scheme == "ternary_g64":
+            return fake_quant_ternary(self.weight, group_size=self.group_size)
+        return self.weight
+
+    def forward(self, x: Tensor) -> Tensor:
+        return F.linear(x, self.effective_weight(), self.bias)
+
+
+def qat_scheme_for_module(name: str, mode: str) -> str | None:
+    """Mixed-precision Track Q policy for OSRT-Ostinato v7.
+
+    Routers (`*.moe.router`) and norms ALWAYS stay unquantised (`None`).
+      - `mode="q4"`: routed experts -> `int4_g64`; attention + shared expert -> `int8_ch`.
+      - `mode="q2"`: routed experts -> `ternary_g64`; attention + shared expert -> `int4_g64`.
+    """
+    if mode not in ("q4", "q2"):
+        raise ValueError(f"mode must be 'q4' or 'q2', got {mode!r}")
+    if name.endswith(".router") or "mtp_heads" in name:
+        return None
+    is_routed_expert = ".moe.experts." in name
+    is_sensitive = any(
+        k in name
+        for k in (".q_proj", ".kv_down", ".v_from_k", ".out_proj", ".shared_expert.")
+    )
+    if mode == "q4":
+        if is_routed_expert:
+            return "int4_g64"
+        if is_sensitive:
+            return "int8_ch"
+        return None
+    if is_routed_expert:
+        return "ternary_g64"
+    if is_sensitive:
+        return "int4_g64"
+    return None
+
+
+def attach_qat_wrappers(
+    model: nn.Module,
+    mode: str = "q4",
+    group_size: int = 64,
+) -> dict[str, int]:
+    """Replace eligible `nn.Linear` layers in-place with `QATLinear` wrappers."""
+    counts: dict[str, int] = {}
+    targets: list[tuple[nn.Module, str, nn.Linear, str]] = []
+    for full_name, mod in model.named_modules():
+        if not isinstance(mod, nn.Linear):
+            continue
+        scheme = qat_scheme_for_module(full_name, mode)
+        if scheme is None:
+            continue
+        parts = full_name.rsplit(".", 1)
+        parent = model.get_submodule(parts[0]) if len(parts) == 2 else model
+        attr = parts[-1]
+        targets.append((parent, attr, mod, scheme))
+
+    for parent, attr, lin, scheme in targets:
+        setattr(parent, attr, QATLinear(lin, scheme=scheme, group_size=group_size))
+        counts[scheme] = counts.get(scheme, 0) + 1
+    return counts

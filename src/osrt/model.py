@@ -203,6 +203,9 @@ def _effective_weight(lin: nn.Module) -> Tensor:
     adapter into the stacked weight instead: W + scale * (A @ B)^T, which is
     differentiable in A and B, so injected experts train under every path.
     """
+    eff_fn = getattr(lin, "effective_weight", None)
+    if callable(eff_fn):
+        return eff_fn()
     w = lin.weight
     a = getattr(lin, "adapter_a", None)
     if a is not None:

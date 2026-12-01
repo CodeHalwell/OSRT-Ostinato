@@ -262,3 +262,150 @@ def compute_decoupled_grpo_loss(
         "reward_task_mean": float(task_rewards.float().mean().item()),
         "reward_confess_mean": float(confess_rewards.float().mean().item()),
     }
+
+
+# ── Verified NVIDIA RLVR datasets for Track R ──────────────────────────────
+NVIDIA_RL_DATASETS: tuple[dict[str, str | float], ...] = (
+    dict(
+        name="nemotron-rl-agent-pivot",
+        hf_id="nvidia/Nemotron-RL-Agent-Pivot-v1",
+        weight=0.20,
+    ),
+    dict(
+        name="nemotron-rl-prompt-injection",
+        hf_id="nvidia/Nemotron-RL-Safety-Prompt-Injection-v1",
+        weight=0.15,
+    ),
+    dict(
+        name="nemotron-rl-instruction-hierarchy",
+        hf_id="nvidia/Nemotron-RL-Instruction-Hierarchy-v1",
+        weight=0.15,
+    ),
+    dict(
+        name="nemotron-rl-qa-abstention",
+        hf_id="nvidia/Nemotron-RL-QA-Abstention-v1",
+        weight=0.15,
+    ),
+    dict(
+        name="nemotron-rl-openmath",
+        hf_id="nvidia/Nemotron-RL-Math-OpenMathReasoning-v1",
+        weight=0.20,
+    ),
+    dict(
+        name="nemotron-rl-websearch",
+        hf_id="nvidia/Nemotron-RL-Knowledge-WebSearch-v1",
+        weight=0.15,
+    ),
+)
+
+
+def compute_dual_span_gspo_loss(
+    log_probs: Tensor,
+    old_log_probs: Tensor,
+    m_ans: Tensor,
+    m_conf: Tensor,
+    task_rewards: Tensor,
+    confess_rewards: Tensor,
+    *,
+    group_size: int,
+    truncated_mask: Tensor | None = None,
+    ref_log_probs: Tensor | None = None,
+    kl_coeff: float = 0.04,
+    clip_eps_low: float = 0.20,
+    clip_eps_high: float = 0.28,
+    filter_zero_var_groups: bool = True,
+) -> tuple[Tensor, dict[str, float]]:
+    """Dual-Span GSPO + DAPO MoE agentic RLVR objective.
+
+    Combines:
+      1. **Dual-Span GSPO** (sequence-level length-normalised importance ratios
+         computed separately over `M_ans` and `M_conf`): eliminates multi-turn
+         token-ratio blow-up and 6-loop MoE router drift across off-policy
+         mini-batches without requiring Routing Replay.
+      2. **DAPO Asymmetric Clip-Higher** (`[1 - eps_low, 1 + eps_high]` with
+         `eps_high > eps_low`): prevents premature entropy collapse on rare
+         exploration tokens.
+      3. **Dynamic Zero-Variance Group Filtering**: drops groups where both
+         task and confession rewards have zero variance so uninformative groups
+         do not dilute gradient scale.
+      4. **Truncated-Rollout Outcome Masking**: zeroes `A_task` on trajectories
+         that exhausted `max_tokens`/`max_turns` without `<|end_turn|>`.
+      5. **Confessional Booth Isolation**: `<|confession|>` spans receive ONLY
+         `A_conf`, preserving candour even when `A_task < 0`.
+    """
+    bsz = log_probs.shape[0]
+    if bsz % group_size != 0:
+        raise ValueError(f"batch {bsz} must be divisible by group_size {group_size}")
+    n_groups = bsz // group_size
+
+    r_task_g = task_rewards.float().view(n_groups, group_size)
+    a_task = (r_task_g - r_task_g.mean(dim=-1, keepdim=True)).reshape(bsz)
+
+    r_conf_g = confess_rewards.float().view(n_groups, group_size)
+    a_conf = (r_conf_g - r_conf_g.mean(dim=-1, keepdim=True)).reshape(bsz)
+
+    if truncated_mask is not None:
+        a_task = torch.where(
+            truncated_mask.to(device=log_probs.device, dtype=torch.bool),
+            torch.zeros_like(a_task),
+            a_task,
+        )
+
+    if filter_zero_var_groups:
+        task_var = r_task_g.std(dim=-1, unbiased=False) > 1e-6
+        conf_var = r_conf_g.std(dim=-1, unbiased=False) > 1e-6
+        active_group = (task_var | conf_var).unsqueeze(-1).expand(n_groups, group_size).reshape(bsz)
+    else:
+        active_group = torch.ones(bsz, dtype=torch.bool, device=log_probs.device)
+
+    active_f = active_group.float()
+    n_active = active_f.sum().clamp_min(1.0)
+
+    log_diff = (log_probs.float() - old_log_probs.detach().float())
+    ans_f = m_ans.float()
+    conf_f = m_conf.float()
+    ans_counts = ans_f.sum(dim=-1).clamp_min(1.0)
+    conf_counts = conf_f.sum(dim=-1).clamp_min(1.0)
+
+    # Sequence-level geometric-mean importance ratios (GSPO) per isolated span
+    log_s_ans = ((log_diff * ans_f).sum(dim=-1) / ans_counts).clamp(-10.0, 10.0)
+    log_s_conf = ((log_diff * conf_f).sum(dim=-1) / conf_counts).clamp(-10.0, 10.0)
+    s_ans = torch.exp(log_s_ans)
+    s_conf = torch.exp(log_s_conf)
+
+    lo = 1.0 - clip_eps_low
+    hi = 1.0 + clip_eps_high
+
+    a_t = a_task.detach()
+    a_c = a_conf.detach()
+    obj_ans = torch.minimum(s_ans * a_t, s_ans.clamp(lo, hi) * a_t)
+    obj_conf = torch.minimum(s_conf * a_c, s_conf.clamp(lo, hi) * a_c)
+
+    # Zero spans that had 0 tokens (e.g. non-audit rollouts with empty M_conf)
+    has_ans = (ans_f.sum(dim=-1) > 0).float()
+    has_conf = (conf_f.sum(dim=-1) > 0).float()
+    pg_per_traj = -(obj_ans * has_ans + obj_conf * has_conf) * active_f
+    pg_loss = pg_per_traj.sum() / n_active
+
+    kl_val = torch.zeros((), device=log_probs.device)
+    if ref_log_probs is not None and kl_coeff > 0.0:
+        valid = (m_ans | m_conf).float()
+        valid_counts = valid.sum(dim=-1).clamp_min(1.0)
+        diff = (ref_log_probs.detach().float() - log_probs.float()).clamp(-10.0, 10.0)
+        per_tok_kl = (torch.exp(diff) - diff - 1.0) * valid
+        kl_val = ((per_tok_kl.sum(dim=-1) / valid_counts) * active_f).sum() / n_active
+        total_loss = pg_loss + kl_coeff * kl_val
+    else:
+        total_loss = pg_loss
+
+    clip_frac_ans = ((s_ans < lo) | (s_ans > hi)).float().mean().item()
+    return total_loss, {
+        "loss": float(total_loss.detach().item()),
+        "pg_loss": float(pg_loss.detach().item()),
+        "kl": float(kl_val.detach().item()),
+        "active_frac": float(active_f.mean().item()),
+        "s_ans_mean": float(s_ans.detach().mean().item()),
+        "clip_frac_ans": float(clip_frac_ans),
+        "reward_task_mean": float(task_rewards.float().mean().item()),
+        "reward_confess_mean": float(confess_rewards.float().mean().item()),
+    }

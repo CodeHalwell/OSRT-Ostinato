@@ -1,0 +1,244 @@
+"""Track Q: Quantisation-Aware Training + Self-Distillation (QAT-KD) for OSRT v7.
+
+Trains a Fake-Quant STE student (`q4` ~510 MB or `q2` ~320 MB) against a frozen
+`bf16` teacher from the same post-RL checkpoint with:
+  1. Task CE (`alpha_ce = 0.2`)
+  2. Temperature-scaled forward KL logit distillation (`alpha_kl = 0.7`, `T = 2.0`)
+  3. Per-loop hidden-state trajectory alignment (`alpha_loop = 0.1`, MSE across
+     all 6 recursive loops so quantisation noise does not compound across depth)
+
+Usage:
+    PYTHONPATH=src .venv/bin/python scripts/train_qat.py \\
+        --ckpt checkpoints/rlvr/osrt_final.pt \\
+        --mode q4 --steps 1000 --out-dir checkpoints/qat_q4
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import math
+import os
+import sys
+import time
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from osrt.model import OSRTForCausalLM  # noqa: E402
+from osrt.quant import attach_qat_wrappers  # noqa: E402
+from osrt.train import load_model_state_or_raise  # noqa: E402
+from osrt.train_config import FullSFTV2Config  # noqa: E402
+from osrt.train_main import _build_model_config, _exp_loop_weights  # noqa: E402
+
+
+def compute_qat_kd_loss(
+    student_logits: Tensor,
+    teacher_logits: Tensor,
+    labels: Tensor,
+    *,
+    student_loop_hiddens: list[Tensor] | None = None,
+    teacher_loop_hiddens: list[Tensor] | None = None,
+    real_vocab_size: int | None = None,
+    alpha_ce: float = 0.2,
+    alpha_kl: float = 0.7,
+    alpha_loop: float = 0.1,
+    temperature: float = 2.0,
+) -> tuple[Tensor, dict[str, float]]:
+    """Composite QAT-KD + recursive loop-trajectory distillation loss."""
+    v = real_vocab_size or student_logits.shape[-1]
+    s_shift = student_logits[:, :-1, :v].float()
+    t_shift = teacher_logits.detach()[:, :-1, :v].float()
+    y_shift = labels[:, 1:].contiguous()
+
+    valid_mask = y_shift != -100
+    if not valid_mask.any():
+        zero = student_logits.sum() * 0.0
+        return zero, {"loss": 0.0, "ce": 0.0, "kl": 0.0, "loop_mse": 0.0}
+
+    ce_loss = F.cross_entropy(
+        s_shift.reshape(-1, v), y_shift.reshape(-1), ignore_index=-100,
+    )
+
+    s_valid = s_shift[valid_mask]
+    t_valid = t_shift[valid_mask]
+    inv_t = 1.0 / max(temperature, 1e-4)
+    log_p_s = F.log_softmax(s_valid * inv_t, dim=-1)
+    log_p_t = F.log_softmax(t_valid * inv_t, dim=-1)
+    kl_loss = F.kl_div(log_p_s, log_p_t, log_target=True, reduction="batchmean") * (
+        temperature ** 2
+    )
+
+    loop_mse = torch.zeros((), device=student_logits.device)
+    if (
+        alpha_loop > 0.0
+        and student_loop_hiddens
+        and teacher_loop_hiddens
+    ):
+        n_loops = min(len(student_loop_hiddens), len(teacher_loop_hiddens))
+        if n_loops > 0:
+            terms = [
+                F.mse_loss(
+                    student_loop_hiddens[i].float(),
+                    teacher_loop_hiddens[i].detach().float(),
+                )
+                for i in range(n_loops)
+            ]
+            loop_mse = torch.stack(terms).mean()
+
+    total = alpha_ce * ce_loss + alpha_kl * kl_loss + alpha_loop * loop_mse
+    return total, {
+        "loss": float(total.detach().item()),
+        "ce": float(ce_loss.detach().item()),
+        "kl": float(kl_loss.detach().item()),
+        "loop_mse": float(loop_mse.detach().item()),
+    }
+
+
+def _parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="QAT-KD trainer for OSRT-Ostinato v7.")
+    p.add_argument("--ckpt", type=str, required=True)
+    p.add_argument("--tokenizer-path", type=str, default=str(REPO_ROOT / "tokenizer"))
+    p.add_argument("--mode", type=str, default="q4", choices=("q4", "q2"))
+    p.add_argument("--group-size", type=int, default=64)
+    p.add_argument("--steps", type=int, default=1000)
+    p.add_argument("--warmup-steps", type=int, default=50)
+    p.add_argument("--lr", type=float, default=1e-5)
+    p.add_argument("--seq-len", type=int, default=4096)
+    p.add_argument("--batch-size", type=int, default=1)
+    p.add_argument("--grad-accum", type=int, default=16)
+    p.add_argument("--alpha-ce", type=float, default=0.2)
+    p.add_argument("--alpha-kl", type=float, default=0.7)
+    p.add_argument("--alpha-loop", type=float, default=0.1)
+    p.add_argument("--temperature", type=float, default=2.0)
+    p.add_argument("--max-pos", type=int, default=262_144)
+    p.add_argument("--rope-theta", type=float, default=10_000.0)
+    p.add_argument("--yarn-factor", type=float, default=32.0)
+    p.add_argument("--out-dir", type=str, required=True)
+    return p.parse_args()
+
+
+def main() -> None:
+    args = _parse_args()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    rope_scaling = (
+        {
+            "type": "yarn",
+            "factor": args.yarn_factor,
+            "original_max_position_embeddings": 8192,
+            "beta_fast": 32.0,
+            "beta_slow": 1.0,
+            "mscale": 1.0,
+        }
+        if args.yarn_factor > 1.0
+        else None
+    )
+    cfg = _build_model_config(
+        args.tokenizer_path,
+        legacy_gates=True,
+        mtp_loss_weight=0.0,
+        per_loop_aux_weights=_exp_loop_weights(5, 3.0),
+        max_position_embeddings=args.max_pos,
+        rope_theta=args.rope_theta,
+        rope_scaling=rope_scaling,
+        fused_cross_entropy_chunks=0,
+    )
+    ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+    sd = ckpt.get("model_state_dict", ckpt)
+
+    teacher = OSRTForCausalLM(cfg)
+    load_model_state_or_raise(teacher, sd, context="qat teacher", allow_rope_recompute=True)
+    teacher.to(device=device, dtype=torch.bfloat16).eval()
+    teacher.set_moe_telemetry(False)
+    teacher.model.capture_loop_hiddens = True
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+
+    student = OSRTForCausalLM(copy.deepcopy(cfg))
+    load_model_state_or_raise(student, sd, context="qat student", allow_rope_recompute=True)
+    wrapped = attach_qat_wrappers(student, mode=args.mode, group_size=args.group_size)
+    print(f"Attached QAT wrappers ({args.mode}, g={args.group_size}): {wrapped}", flush=True)
+    student.to(device=device).train()
+    student.model._osrt_grad_ckpt = True
+    student.model.capture_loop_hiddens = True
+    student.set_moe_telemetry(False)
+
+    opt = torch.optim.AdamW(student.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+
+    from osrt.sft_data import make_sft_loader
+    sft_ds = FullSFTV2Config().phases["sft"]["datasets"]
+    loader = make_sft_loader(
+        sft_ds, args.seq_len, args.tokenizer_path, args.batch_size, step_num=0, num_workers=0,
+    )
+    it = iter(loader)
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+
+    for step in range(args.steps):
+        if step < args.warmup_steps:
+            lr = args.lr * (step + 1) / max(args.warmup_steps, 1)
+        else:
+            prog = (step - args.warmup_steps) / max(args.steps - args.warmup_steps, 1)
+            lr = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+        for g in opt.param_groups:
+            g["lr"] = lr
+
+        opt.zero_grad(set_to_none=True)
+        agg = {"loss": 0.0, "ce": 0.0, "kl": 0.0, "loop_mse": 0.0}
+        for _ in range(args.grad_accum):
+            input_ids, labels = next(it)
+            input_ids = input_ids.to(device, non_blocking=True)
+            labels = labels.to(device, non_blocking=True)
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                t_out = teacher(input_ids)
+                t_loops = list(teacher.model.last_loop_normed_hiddens or [])
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                s_out = student(input_ids, return_logits=True)
+                s_loops = list(student.model.last_loop_normed_hiddens or [])
+                loss, stats = compute_qat_kd_loss(
+                    s_out.logits,
+                    t_out.logits,
+                    labels,
+                    student_loop_hiddens=s_loops,
+                    teacher_loop_hiddens=t_loops,
+                    real_vocab_size=cfg.real_vocab_size,
+                    alpha_ce=args.alpha_ce,
+                    alpha_kl=args.alpha_kl,
+                    alpha_loop=args.alpha_loop,
+                    temperature=args.temperature,
+                )
+            (loss / args.grad_accum).backward()
+            for k in agg:
+                agg[k] += stats[k] / args.grad_accum
+
+        torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+        opt.step()
+        if step % 25 == 0 or step == args.steps - 1:
+            print(
+                f"QAT[{args.mode}] step {step + 1:4d}/{args.steps} | "
+                f"loss {agg['loss']:.4f} (ce {agg['ce']:.4f}, kl {agg['kl']:.4f}, "
+                f"loop {agg['loop_mse']:.5f}) | lr {lr:.2e} | {time.time() - t0:.0f}s",
+                flush=True,
+            )
+
+    final_path = out_dir / f"osrt_qat_{args.mode}_final.pt"
+    torch.save({
+        "step": args.steps,
+        "mode": args.mode,
+        "group_size": args.group_size,
+        "model_state_dict": student.state_dict(),
+    }, final_path)
+    print(f"Saved QAT checkpoint -> {final_path}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
+    os._exit(0)
