@@ -17,6 +17,9 @@ dependencies = [
     "wandb>=0.25.1",
 ]
 
+[project.entry-points."vllm.general_plugins"]
+osrt = "osrt.vllm_plugin:register"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

@@ -457,11 +457,31 @@ class OSRTConfig(PretrainedConfig):
         self.assistant_token_id = assistant_token_id
         self.system_token_id = system_token_id
 
+        # Standard HF / vLLM aliases (derived from OSRT fields so vLLM's
+        # ModelConfig sizes KV cache for all num_blocks * recursive_loops
+        # effective layers automatically). Pop any stale copies from kwargs
+        # when deserialising an exported config.json.
+        for _alias in (
+            "hidden_size",
+            "num_attention_heads",
+            "num_key_value_heads",
+            "num_hidden_layers",
+            "intermediate_size",
+        ):
+            kwargs.pop(_alias, None)
+        self.hidden_size = dim
+        self.num_attention_heads = heads
+        self.num_key_value_heads = self.num_kv_heads
+        self.num_hidden_layers = num_blocks * recursive_loops
+        self.intermediate_size = shared_expert_hidden
+        tie_word_embeddings = kwargs.pop("tie_word_embeddings", True)
+
         super().__init__(
             vocab_size=vocab_size,
             bos_token_id=bos_token_id,
             eos_token_id=eos_token_id,
             pad_token_id=pad_token_id,
+            tie_word_embeddings=tie_word_embeddings,
             **kwargs,
         )
         self._validate()
