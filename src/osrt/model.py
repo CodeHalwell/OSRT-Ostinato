@@ -1600,8 +1600,38 @@ def _dequantize_latent(c_q: Tensor, scale: Tensor, out_dtype: torch.dtype) -> Te
     return (c_q.float() * scale.float()).to(out_dtype)
 
 
-_SW_BLOCK_MASK_CACHE: dict[tuple[int, int, str], object] = {}
+_SW_BLOCK_MASK_CACHE: dict[tuple[int, int, int, str], object] = {}
+_SW_LOGGED: set[tuple[int, int]] = set()
 _COMPILED_FLEX_ATTN = None
+
+
+@torch.compiler.disable
+def _get_sw_block_mask(
+    seq_len: int, total_len: int, window: int, device: torch.device,
+):
+    """Build and cache a FlexAttention BlockMask outside Dynamo tracing."""
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    key = (seq_len, total_len, window, str(device))
+    bmask = _SW_BLOCK_MASK_CACHE.get(key)
+    if bmask is None:
+        def _sw_mask(b, h, q_idx, kv_idx, _w=window):
+            return (q_idx >= kv_idx) & ((q_idx - kv_idx) < _w)
+
+        bmask = create_block_mask(
+            _sw_mask, B=None, H=None, Q_LEN=seq_len, KV_LEN=total_len,
+            device=device,
+        )
+        _SW_BLOCK_MASK_CACHE[key] = bmask
+    log_key = (seq_len, window)
+    if log_key not in _SW_LOGGED:
+        _SW_LOGGED.add(log_key)
+        print(
+            f"[sliding_window] FlexAttention BlockMask active "
+            f"(S={seq_len}, window={window})",
+            flush=True,
+        )
+    return bmask
 
 
 def _sliding_window_sdpa(
@@ -1624,27 +1654,23 @@ def _sliding_window_sdpa(
         and key_padding_mask is None
     ):
         try:
-            from torch.nn.attention.flex_attention import (
-                create_block_mask,
-                flex_attention,
-            )
+            from torch.nn.attention.flex_attention import flex_attention
 
-            key = (S, window, str(q.device))
-            bmask = _SW_BLOCK_MASK_CACHE.get(key)
-            if bmask is None:
-                def _sw_mask(b, h, q_idx, kv_idx, _w=window):
-                    return (q_idx >= kv_idx) & ((q_idx - kv_idx) < _w)
-
-                bmask = create_block_mask(
-                    _sw_mask, B=None, H=None, Q_LEN=S, KV_LEN=total_len,
-                    device=q.device,
+            bmask = _get_sw_block_mask(S, total_len, window, q.device)
+            if torch.compiler.is_compiling():
+                return flex_attention(
+                    q, k, v, block_mask=bmask, enable_gqa=gqa,
                 )
-                _SW_BLOCK_MASK_CACHE[key] = bmask
             if _COMPILED_FLEX_ATTN is None:
                 _COMPILED_FLEX_ATTN = torch.compile(flex_attention)
             return _COMPILED_FLEX_ATTN(q, k, v, block_mask=bmask, enable_gqa=gqa)
-        except Exception:  # noqa: BLE001 — fall back to masked SDPA cleanly
-            pass
+        except Exception as exc:  # noqa: BLE001
+            if S > 16_384:
+                raise RuntimeError(
+                    f"FlexAttention sliding-window failed at S={S}, "
+                    f"window={window} (refusing to allocate dense O(S^2) mask): "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
 
     neg = torch.finfo(q.dtype).min
     qpos = torch.arange(past_len, total_len, device=q.device).view(S, 1)

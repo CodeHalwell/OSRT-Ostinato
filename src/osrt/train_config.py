@@ -1522,6 +1522,7 @@ class LongContext128KConfig(LongContext32KConfig):
 
     _total_steps: int = 1_000
     warmup_steps: int = 50
+    ckpt_interval: int = 100
     lr_schedule: str = "wsd"
     wsd_decay_frac: float = 0.15
     peak_lr: float = 2e-5
