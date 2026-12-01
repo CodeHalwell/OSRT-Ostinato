@@ -645,6 +645,122 @@ def midtrain_v5(
     return result
 
 
+@app.function(
+    gpu=TRUNK_GPU,
+    timeout=TRUNK_TIMEOUT_H * 3600,
+    volumes={"/vol": vol},
+    secrets=[modal.Secret.from_name("hf-secret"),
+             modal.Secret.from_name("wandb-secret")],
+)
+def run_stage(
+    config_name: str,
+    hf_repo: str,
+    init_hf_repo: str = "",
+    init_hf_file: str = "",
+    total_steps: int | None = None,
+    micro_batch_scale: float = 1.0,
+    wandb_run_id: str = "",
+) -> dict:
+    """Generic Modal B200 stage launcher for Track LC (`long_ctx_32k/128k/256k`)
+    and Track A (`full_sft_v2`, `full_sft_long`)."""
+    import glob
+    import os
+    import sys
+
+    sys.path.insert(0, "/root/src")
+    sys.path.insert(0, "/root")
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+
+    from huggingface_hub import HfApi, hf_hub_download
+
+    from osrt.train import run_training
+    from osrt.train_main import (
+        CONFIGS,
+        _build_model_config,
+        _exp_loop_weights,
+        persisted_wandb_run_id,
+    )
+
+    if config_name not in CONFIGS:
+        raise ValueError(f"Unknown config_name={config_name!r}; valid={sorted(CONFIGS)}")
+
+    vol.reload()
+    train_cfg = CONFIGS[config_name]()
+    if total_steps is not None:
+        train_cfg.total_steps = total_steps
+    train_cfg.scale_micro_batches(micro_batch_scale)
+    train_cfg.dataloader_num_workers = 0
+
+    v5_lineage = {
+        "midtrain_v5", "long_ctx_32k", "long_ctx_128k",
+        "long_ctx_256k", "full_sft_v2", "full_sft_long",
+    }
+    pretrain_v5 = {"midtrain_v5", "long_ctx_32k", "long_ctx_128k", "long_ctx_256k"}
+    cfg = _build_model_config(
+        "/root/tokenizer",
+        legacy_gates=config_name in {"midtrain", "full_sft", *v5_lineage},
+        mtp_loss_weight=0.0 if config_name in {"full_sft", *v5_lineage} else None,
+        per_loop_aux_weights=_exp_loop_weights(5, 3.0) if config_name in v5_lineage else None,
+        loop_improvement_loss_weight=0.05 if config_name in pretrain_v5 else None,
+        max_position_embeddings=getattr(train_cfg, "max_position_embeddings", None),
+        rope_theta=getattr(train_cfg, "rope_theta", None),
+        rope_scaling=getattr(train_cfg, "rope_scaling", None),
+        attn_mscale=getattr(train_cfg, "attn_mscale", None),
+        loop_sliding_window=getattr(train_cfg, "loop_sliding_window", None),
+        fused_cross_entropy_chunks=int(getattr(train_cfg, "fused_cross_entropy_chunks", 8)),
+    )
+
+    ckpt_dir = f"/vol/{config_name}"
+    os.makedirs(ckpt_dir, exist_ok=True)
+    sync = None
+    if hf_repo:
+        HfApi().create_repo(hf_repo, private=True, exist_ok=True)
+        from scripts import hf_ckpt_sync as sync
+        sync.pull_latest(hf_repo, ckpt_dir, "osrt")
+    if not glob.glob(f"{ckpt_dir}/osrt_*step_*.pt") and init_hf_repo and init_hf_file:
+        print(f"[{config_name}] pulling init {init_hf_file} from {init_hf_repo}", flush=True)
+        train_cfg.init_weights_path = hf_hub_download(
+            init_hf_repo, init_hf_file, local_dir=f"/root/base_{config_name}",
+        )
+    run_id = persisted_wandb_run_id(ckpt_dir, wandb_run_id or None)
+    vol.commit()
+    train_cfg.wandb_run_id = run_id
+    if sync is not None:
+        sync.start_push_daemon(hf_repo, ckpt_dir, "osrt")
+
+    class _Vol:
+        def commit(self) -> None:
+            vol.commit()
+
+    try:
+        status = run_training(
+            model_config=cfg,
+            train_cfg=train_cfg,
+            vol=_Vol(),
+            tokenizer_name="/root/tokenizer",
+            ckpt_dir=ckpt_dir,
+        )
+    finally:
+        vol.commit()
+        if sync is not None:
+            sync.flush(hf_repo, ckpt_dir, "osrt")
+    print(f"[{config_name}] run_training -> {status}", flush=True)
+    result = {
+        "stage": config_name,
+        "steps": train_cfg.total_steps,
+        "status": status,
+        "wandb_run_id": run_id,
+    }
+    if status == "rescued":
+        call = run_stage.spawn(
+            config_name, hf_repo, init_hf_repo, init_hf_file,
+            total_steps, micro_batch_scale, run_id,
+        )
+        result["next_call_id"] = call.object_id
+    return result
+
+
 @app.local_entrypoint()
 def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          spawn: bool = False, sanity: bool = False, sanity_steps: int = 30,
@@ -652,17 +768,28 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          sft_probe_run: bool = False, sft_steps: int = 0,
          midtrain_run: bool = False, midtrain_steps: int = 0,
          midtrain_v5_run: bool = False,
+         stage_config: str = "", init_hf_repo: str = "", init_hf_file: str = "",
+         stage_steps: int = 0,
          micro_batch_scale: float = 1.0, wandb_run_id: str = "") -> None:
-    """Stages: --trunk-run (the run), --sanity (30-step gate), or one ladder
-    --arm (a, b, c, dense, hra, g4).
-
-    --total-steps is the LADDER budget: 8000 at seq 2048 is ~1.07B tokens per
-    arm. The trunk uses PretrainConfig's own budget (18,000 steps ≈ 5.43B
-    tokens) unless --trunk-steps is given (0 = that default). Trunk-only:
-    --micro-batch-scale (1.0 = the B200 shape; 0.5 on a 96 GB card, 0.25 on
-    80 GB) and --wandb-run-id (leave empty and the trunk persists one on the
-    volume, so every re-invocation continues the same W&B run).
-    """
+    """Stages: --stage-config <name> (long_ctx_32k/128k/256k, full_sft_v2/long),
+    --midtrain-v5-run, --trunk-run (the run), --sanity (30-step gate), or one
+    ladder --arm (a, b, c, dense, hra, g4)."""
+    if stage_config:
+        target_repo = hf_repo or f"HallD/OSRT-Ostinato-{stage_config.replace('_', '-')}"
+        call = run_stage.spawn(
+            stage_config,
+            target_repo,
+            init_hf_repo,
+            init_hf_file,
+            stage_steps or None,
+            micro_batch_scale,
+            wandb_run_id,
+        )
+        print(
+            f"spawned {stage_config}: {call.object_id} — mirrors to {target_repo} "
+            f"(init={init_hf_repo}/{init_hf_file})"
+        )
+        return
     if midtrain_v5_run:
         call = midtrain_v5.spawn(
             hf_repo or MIDTRAIN_V5_HF_REPO,

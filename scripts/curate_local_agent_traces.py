@@ -389,26 +389,39 @@ def _is_error_output(text: str) -> bool:
     )
 
 
-def _is_verified_success(tool_outputs: list[str], final_assistant_text: str) -> bool:
-    """Execution-verified outcome check: at least one passing check and clean end."""
-    if not tool_outputs:
+def _is_verified_success(
+    tool_outputs: list[str],
+    tool_errors: list[bool],
+    tool_names: list[str],
+    final_assistant_text: str,
+) -> bool:
+    """Execution-verified outcome check across Claude Code, Codex, and Antigravity."""
+    if not tool_outputs or not final_assistant_text.strip():
         return False
-    # Look at the last 3 tool outputs for explicit passing verification
+    if tool_errors[-1] or _is_error_output(tool_outputs[-1]):
+        return False
     tail = "\n".join(tool_outputs[-3:]).lower()
-    has_pass = any(
+    explicit_pass = any(
         marker in tail
         for marker in (
             "passed in ",
             "command exited with code 0",
+            "process exited with code 0",
             "exit code: 0",
             "ok (",
             "100%",
             "made 1 replacement",
             "created file",
+            "updated ",
+            "wrote ",
+            "fast-forward",
         )
     )
-    ends_in_error = _is_error_output(tool_outputs[-1])
-    return has_pass and not ends_in_error and bool(final_assistant_text.strip())
+    if explicit_pass:
+        return True
+    # Claude Code / Codex: explicit non-error terminal shell/edit/write turn
+    action_tools = {"run_shell", "edit_file", "write_file"}
+    return any(t in action_tools for t in tool_names[-3:]) and not tool_errors[-1]
 
 
 @dataclass
@@ -465,7 +478,11 @@ def parse_claude_jsonl(path: Path, allowed_repos: set[Path]) -> tuple[str | None
                                         for x in rc
                                         if isinstance(x, dict)
                                     )
-                                turns.append({"role": "tool", "content": str(rc)})
+                                turns.append({
+                                    "role": "tool",
+                                    "content": str(rc),
+                                    "is_error": bool(block.get("is_error", False)),
+                                })
                             elif btype == "text" and isinstance(block.get("text"), str):
                                 user_texts.append(block["text"])
                         if user_texts:
@@ -569,7 +586,7 @@ def curate_raw_turns(
     repo_name: str,
     tok=None,
     require_verified: bool = True,
-    max_tool_turns: int = 40,
+    max_tool_turns: int = 80,
     max_think_tokens: int = 2048,
     max_seq_tokens: int = 65_536,
     max_consecutive_errors: int = 3,
@@ -582,6 +599,8 @@ def curate_raw_turns(
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": _SYSTEM_PROMPT}]
     tool_outputs: list[str] = []
+    tool_errors: list[bool] = []
+    tool_names: list[str] = []
     tool_turns = 0
     error_streak = 0
     error_recoveries = 0
@@ -624,6 +643,9 @@ def curate_raw_turns(
             if tcs:
                 msg["tool_calls"] = tcs
                 tool_turns += 1
+                for tc in tcs:
+                    if isinstance(tc, dict) and isinstance(tc.get("name"), str):
+                        tool_names.append(tc["name"])
                 if tool_turns > max_tool_turns:
                     return None
             elif not combined:
@@ -635,7 +657,7 @@ def curate_raw_turns(
             raw_out = scrub_text(str(t.get("content", "")))
             if BLOCKED_CONTENT_RE.search(raw_out):
                 return None
-            err = _is_error_output(raw_out)
+            err = bool(t.get("is_error", False)) or _is_error_output(raw_out)
             if err:
                 error_streak += 1
                 in_error_state = True
@@ -652,6 +674,7 @@ def curate_raw_turns(
                 tail_tokens=tail_tool_tokens,
             )
             tool_outputs.append(capped)
+            tool_errors.append(err)
             messages.append({
                 "role": "tool",
                 "content": f"{UNTRUSTED}{capped}{UNTRUSTED_END}",
@@ -659,7 +682,9 @@ def curate_raw_turns(
 
     if tool_turns < 1:
         return None
-    verified = _is_verified_success(tool_outputs, final_assistant_text)
+    verified = _is_verified_success(
+        tool_outputs, tool_errors, tool_names, final_assistant_text,
+    )
     if require_verified and not verified:
         return None
 
