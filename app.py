@@ -762,6 +762,7 @@ def run_stage(
 
 
 vision_image = image.pip_install("pillow")
+rlvr_image = image.pip_install("vllm")
 
 
 @app.function(
@@ -833,6 +834,7 @@ def run_eval_long_ctx(
 
 @app.function(
     gpu=TRUNK_GPU,
+    image=rlvr_image,
     timeout=TRUNK_TIMEOUT_H * 3600,
     volumes={"/vol": vol},
     secrets=[modal.Secret.from_name("hf-secret"),
@@ -843,9 +845,11 @@ def run_rlvr(
     init_hf_file: str,
     hf_repo: str = "HallD/OSRT-Ostinato-rlvr-v1",
     steps: int = 1500,
-    group_size: int = 4,
-    prompts_per_step: int = 2,
+    group_size: int = 8,
+    prompts_per_step: int = 4,
     lr: float = 5e-6,
+    use_vllm: bool = True,
+    vllm_gpu_util: float = 0.35,
 ) -> dict:
     """Track R: Dual-Span GSPO + DAPO Agentic RLVR on Modal B200."""
     import os
@@ -855,6 +859,7 @@ def run_rlvr(
     from huggingface_hub import HfApi, hf_hub_download
 
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     vol.reload()
     if hf_repo:
         HfApi().create_repo(hf_repo, private=True, exist_ok=True)
@@ -874,6 +879,8 @@ def run_rlvr(
         "--prompts-per-step", str(prompts_per_step),
         "--lr", str(lr),
     ]
+    if use_vllm:
+        cmd.extend(["--use-vllm", "--vllm-gpu-util", str(vllm_gpu_util)])
     if hf_repo:
         cmd.extend(["--hf-repo", hf_repo])
     env = {**os.environ, "PYTHONPATH": "/root/src:/root"}
@@ -881,7 +888,7 @@ def run_rlvr(
         subprocess.run(cmd, env=env, check=True)
     finally:
         vol.commit()
-    return {"stage": "rlvr", "steps": steps, "hf_repo": hf_repo}
+    return {"stage": "rlvr", "steps": steps, "hf_repo": hf_repo, "use_vllm": use_vllm}
 
 
 @app.function(
@@ -1046,7 +1053,8 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          eval_window: int = 8192, eval_kv_quant: str = "",
          eval_longwriter: int = 0,
          rlvr_run: bool = False, rlvr_steps: int = 1500,
-         rlvr_group_size: int = 4, rlvr_prompts: int = 2,
+         rlvr_group_size: int = 8, rlvr_prompts: int = 4,
+         rlvr_use_vllm: bool = True, rlvr_vllm_gpu_util: float = 0.35,
          vision_stage: str = "", vision_steps: int = 0,
          init_proj_repo: str = "", init_proj_file: str = "",
          qat_mode: str = "", qat_steps: int = 1000, qat_group_size: int = 64,
@@ -1067,10 +1075,11 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
         call = run_rlvr.spawn(
             init_hf_repo, init_hf_file, target_repo,
             rlvr_steps, rlvr_group_size, rlvr_prompts,
+            5e-6, rlvr_use_vllm, rlvr_vllm_gpu_util,
         )
         print(
             f"spawned rlvr: {call.object_id} — mirrors to {target_repo} "
-            f"(init={init_hf_repo}/{init_hf_file})"
+            f"(init={init_hf_repo}/{init_hf_file}, vllm={rlvr_use_vllm})"
         )
         return
     if vision_stage:

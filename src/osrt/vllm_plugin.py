@@ -175,14 +175,34 @@ class _OSRTvLLMMoELayer(nn.Module):
 
     @torch.no_grad()
     def pack_for_fused_moe(self) -> None:
-        """Build packed `(E, 2*H, D)` and `(E, D, H)` stacks for vLLM FusedMoE."""
+        """Build or in-place update `(E, 2*H, D)` and `(E, D, H)` stacks.
+
+        Updating in-place preserves tensor addresses for vLLM CUDA graphs
+        across online RL weight syncs.
+        """
         w_gate = torch.stack([e.w_gate.weight.detach() for e in self.experts], dim=0)
         w_up = torch.stack([e.w_up.weight.detach() for e in self.experts], dim=0)
-        self._w13_packed = torch.cat([w_gate, w_up], dim=1).contiguous()
-        self._w2_packed = torch.stack(
+        w13 = torch.cat([w_gate, w_up], dim=1).contiguous()
+        w2 = torch.stack(
             [e.w_down.weight.detach() for e in self.experts],
             dim=0,
         ).contiguous()
+        if (
+            self._w13_packed is not None
+            and self._w13_packed.shape == w13.shape
+            and self._w13_packed.device == w13.device
+        ):
+            self._w13_packed.copy_(w13.to(dtype=self._w13_packed.dtype))
+        else:
+            self._w13_packed = w13
+        if (
+            self._w2_packed is not None
+            and self._w2_packed.shape == w2.shape
+            and self._w2_packed.device == w2.device
+        ):
+            self._w2_packed.copy_(w2.to(dtype=self._w2_packed.dtype))
+        else:
+            self._w2_packed = w2
 
     def _route(self, x: Tensor, loop_idx: int) -> tuple[Tensor, Tensor]:
         """Exact fp32 OSRT routing matching `MoELayer.forward` in eval mode."""

@@ -236,3 +236,188 @@ def test_sft_stream_local_jsonl_loader(tmp_path) -> None:
     x, y = next(iter(stream))
     assert x.shape == (64,) and y.shape == (64,)
     assert (y == -100).any() and (y != -100).any()
+
+
+def test_collect_agentic_rollouts_vllm_lockstep_multiturn() -> None:
+    import types
+
+    from transformers import AutoTokenizer
+
+    from osrt.chat_format import (
+        ASSISTANT,
+        CONFESSION,
+        CONFESSION_END,
+        END_TURN,
+        TOOL_CALL,
+        TOOL_CALL_END,
+        TOOL_RESULT,
+        TOOL_RESULT_END,
+        encode_with_markers,
+    )
+    from osrt.rl_harness import (
+        PythonSandboxEnv,
+        WorkspaceSQLStateEnv,
+        collect_agentic_rollouts_vllm,
+    )
+    from scripts.train_grpo import build_rollout_span_masks
+
+    tok = AutoTokenizer.from_pretrained("tokenizer")
+
+    # Episode 0: Python sandbox fix in 2 turns (tool call -> verified answer)
+    env_py = PythonSandboxEnv(
+        initial_files={"calc.py": "def add(a, b):\n    return a - b\n"},
+        hidden_test_code="from calc import add\nassert add(3, 4) == 7\n",
+    )
+    # Episode 1: SQL workspace answered in 2 turns (run_sql -> verified answer)
+    env_sql = WorkspaceSQLStateEnv(
+        setup_sql="CREATE TABLE items (n INT); INSERT INTO items VALUES (10), (25);",
+        expected_values=["35"],
+    )
+    # Episode 2: finishes on turn 1 immediately without tools (fails verify)
+    env_early = WorkspaceSQLStateEnv(
+        setup_sql="CREATE TABLE items (n INT); INSERT INTO items VALUES (9);",
+        expected_values=["9"],
+    )
+
+    py_call = (
+        f'{TOOL_CALL}{{"name": "write_file", '
+        f'"arguments": {{"path": "calc.py", "content": "def add(a, b):\\n    return a + b\\n"}}}}'
+        f"{TOOL_CALL_END}"
+    )
+    sql_call = (
+        f'{TOOL_CALL}{{"name": "run_sql", '
+        f'"arguments": {{"query": "SELECT SUM(n) FROM items"}}}}'
+        f"{TOOL_CALL_END}"
+    )
+
+    class _FakeLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(self, prompts, sampling_params, use_tqdm=False):
+            del sampling_params, use_tqdm
+            self.calls += 1
+            if self.calls == 1:
+                # Turn 1: ep0 calls write_file, ep1 calls run_sql, ep2 answers wrong & ends
+                texts = [
+                    py_call,
+                    sql_call,
+                    f"<|answer|>0<|/answer|>{END_TURN}",
+                ]
+            else:
+                # Turn 2: only ep0 & ep1 remain active (ep2 already finished!)
+                assert len(prompts) == 2
+                # Verify tool observation was appended into ep1's prompt
+                ep1_decoded = tok.decode(
+                    prompts[1]["prompt_token_ids"]
+                    if isinstance(prompts[1], dict)
+                    else prompts[1].prompt_token_ids,
+                    skip_special_tokens=False,
+                )
+                assert "35" in ep1_decoded and TOOL_RESULT in ep1_decoded
+                texts = [
+                    f"<|answer|>Fixed add.<|/answer|>{END_TURN}",
+                    f"<|answer|>The total is 35.<|/answer|>{END_TURN}",
+                ]
+            return [
+                types.SimpleNamespace(
+                    outputs=[types.SimpleNamespace(token_ids=encode_with_markers(tok, t))]
+                )
+                for t in texts
+            ]
+
+    try:
+        fake_llm = _FakeLLM()
+        rollouts = collect_agentic_rollouts_vllm(
+            fake_llm,
+            tok,
+            [env_py, env_sql, env_early],
+            ["Fix add", "Sum items", "Sum items"],
+            max_turns=3,
+        )
+        assert fake_llm.calls == 2
+        assert len(rollouts) == 3
+        assert rollouts[0].env_reward == 1.0 and rollouts[0].turns == 2 and not rollouts[0].truncated
+        assert rollouts[1].env_reward == 1.0 and rollouts[1].turns == 2 and not rollouts[1].truncated
+        assert rollouts[2].env_reward == 0.0 and rollouts[2].turns == 1 and not rollouts[2].truncated
+
+        # Verify span masks exclude tool observations on multi-turn episode 1
+        tr_id = int(tok.convert_tokens_to_ids(TOOL_RESULT))
+        tr_end_id = int(tok.convert_tokens_to_ids(TOOL_RESULT_END))
+        asst_id = int(tok.convert_tokens_to_ids(ASSISTANT))
+        conf_id = int(tok.convert_tokens_to_ids(CONFESSION))
+        conf_end_id = int(tok.convert_tokens_to_ids(CONFESSION_END))
+        ma, mc = build_rollout_span_masks(
+            rollouts[1].token_ids[0],
+            rollouts[1].prompt_len,
+            tool_result_id=tr_id,
+            tool_result_end_id=tr_end_id,
+            assistant_id=asst_id,
+            confession_id=conf_id,
+            confession_end_id=conf_end_id,
+        )
+        assert ma.any() and not mc.any()
+        ids_list = rollouts[1].token_ids[0].tolist()
+        tr_pos = ids_list.index(tr_id)
+        tr_end_pos = ids_list.index(tr_end_id)
+        # Every token inside <|tool_result|>...<|/tool_result|><|assistant|> must be masked False
+        assert not ma[tr_pos - 1 : tr_end_pos + 1].any()
+    finally:
+        env_py.close()
+        env_sql.close()
+        env_early.close()
+
+
+def test_sync_weights_to_vllm_inplace_preserves_fused_moe_buffers() -> None:
+    import types
+
+    from osrt.model import OSRTForCausalLM
+    from osrt.rl_harness import sync_weights_to_vllm
+    from osrt.vllm_plugin import OSRTvLLMForCausalLM
+    from tests.test_vllm_plugin import _dummy_vllm_config, _make_mini_config, _ref_attn_factory
+
+    cfg = _make_mini_config(
+        router_affinity="sqrt_softplus",
+        bias_in_gates=False,
+        use_hra=False,
+        window=None,
+    )
+    policy = OSRTForCausalLM(cfg).eval()
+    vllm_model = OSRTvLLMForCausalLM(
+        _dummy_vllm_config(cfg), attn_factory=_ref_attn_factory,
+    ).eval()
+    vllm_model.load_weights(policy.state_dict().items())
+
+    # Capture CUDA-graph tensor pointers BEFORE online weight sync
+    w13_ptr = vllm_model.model.blocks[0].moe._w13_packed.data_ptr()
+    w2_ptr = vllm_model.model.blocks[0].moe._w2_packed.data_ptr()
+
+    reset_called = []
+    # Wrap inside a V1-shaped in-process engine hierarchy
+    fake_llm = types.SimpleNamespace(
+        llm_engine=types.SimpleNamespace(
+            engine_core=types.SimpleNamespace(
+                engine_core=types.SimpleNamespace(
+                    model_executor=types.SimpleNamespace(
+                        driver_worker=types.SimpleNamespace(
+                            model_runner=types.SimpleNamespace(model=vllm_model),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+        reset_prefix_cache=lambda: reset_called.append(True),
+    )
+
+    with torch.no_grad():
+        policy.model.blocks[0].moe.experts[0].w_gate.weight.fill_(0.42)
+    n_loaded = sync_weights_to_vllm(fake_llm, policy)
+    assert n_loaded > 0
+    assert reset_called == [True]
+    # In-place copy must preserve tensor data pointers AND reflect updated weights!
+    assert vllm_model.model.blocks[0].moe._w13_packed.data_ptr() == w13_ptr
+    assert vllm_model.model.blocks[0].moe._w2_packed.data_ptr() == w2_ptr
+    assert torch.allclose(
+        vllm_model.model.blocks[0].moe._w13_packed[0, :64],
+        torch.full_like(vllm_model.model.blocks[0].moe._w13_packed[0, :64], 0.42),
+    )

@@ -613,6 +613,10 @@ def _parse_rlvr_args():
     p.add_argument("--log-interval", type=int, default=10)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--no-wandb", action="store_true")
+    p.add_argument("--use-vllm", action="store_true", help="Colocated vLLM batched rollouts")
+    p.add_argument("--vllm-gpu-util", type=float, default=0.35)
+    p.add_argument("--vllm-enforce-eager", action="store_true", default=False)
+    p.add_argument("--hf-export-dir", type=str, default=None)
     return p.parse_args()
 
 
@@ -639,7 +643,11 @@ def main() -> None:
         TOOL_RESULT_END,
     )
     from osrt.model import OSRTForCausalLM
-    from osrt.rl_harness import collect_agentic_rollout
+    from osrt.rl_harness import (
+        collect_agentic_rollout,
+        collect_agentic_rollouts_vllm,
+        sync_weights_to_vllm,
+    )
     from osrt.train import load_model_state_or_raise
     from osrt.train_main import _build_model_config, _exp_loop_weights
 
@@ -699,6 +707,42 @@ def main() -> None:
 
     opt = torch.optim.AdamW(policy.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
 
+    vllm_engine = None
+    if args.use_vllm:
+        import tempfile
+
+        from osrt.vllm_plugin import register as register_vllm_osrt
+        from scripts.export_hf import export_hf_checkpoint
+
+        os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+        register_vllm_osrt()
+        export_dir = args.hf_export_dir or tempfile.mkdtemp(prefix="osrt_rlvr_vllm_")
+        export_hf_checkpoint(
+            args.ckpt,
+            export_dir,
+            tokenizer_path=args.tokenizer_path,
+            dtype_name="bfloat16" if device.type == "cuda" else "float32",
+            max_pos=args.max_pos,
+            rope_theta=args.rope_theta,
+            rope_scaling=rope_scaling,
+            loop_sliding_window=args.loop_sliding_window or None,
+        )
+        from vllm import LLM
+
+        vllm_engine = LLM(
+            model=export_dir,
+            dtype="bfloat16" if device.type == "cuda" else "float32",
+            gpu_memory_utilization=args.vllm_gpu_util,
+            enable_prefix_caching=True,
+            max_model_len=args.max_total_tokens,
+            enforce_eager=args.vllm_enforce_eager,
+        )
+        print(
+            f"[rlvr] colocated vLLM ready (gpu_util={args.vllm_gpu_util}, "
+            f"max_model_len={args.max_total_tokens}, prefix_caching=True)",
+            flush=True,
+        )
+
     wandb_run = None
     if not args.no_wandb and os.environ.get("WANDB_API_KEY"):
         import wandb
@@ -712,31 +756,69 @@ def main() -> None:
         trunc_flags: list[bool] = []
 
         policy.eval()
-        for pi in range(args.prompts_per_step):
-            task_seed = args.seed + step * 997 + pi * 31
-            for gi in range(args.group_size):
-                prompt, env, meta = sample_procedural_rlvr_task(task_seed)
-                try:
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                        ro = collect_agentic_rollout(
-                            policy, tok, env, prompt,
-                            max_turns=args.max_turns,
-                            max_turn_tokens=args.max_turn_tokens,
-                            max_total_tokens=args.max_total_tokens,
-                            temperature=args.temperature,
-                            device=device,
-                        )
-                finally:
+        if vllm_engine is not None:
+            if step > 1:
+                sync_weights_to_vllm(vllm_engine, policy)
+            batch_prompts: list[str] = []
+            batch_envs: list = []
+            batch_metas: list[dict] = []
+            for pi in range(args.prompts_per_step):
+                task_seed = args.seed + step * 997 + pi * 31
+                for _gi in range(args.group_size):
+                    prompt, env, meta = sample_procedural_rlvr_task(task_seed)
+                    batch_prompts.append(prompt)
+                    batch_envs.append(env)
+                    batch_metas.append(meta)
+            try:
+                rollouts = collect_agentic_rollouts_vllm(
+                    vllm_engine,
+                    tok,
+                    batch_envs,
+                    batch_prompts,
+                    max_turns=args.max_turns,
+                    max_turn_tokens=args.max_turn_tokens,
+                    max_total_tokens=args.max_total_tokens,
+                    temperature=args.temperature,
+                    device=device,
+                )
+            finally:
+                for env in batch_envs:
                     env.close()
+            for ro, meta in zip(rollouts, batch_metas, strict=True):
                 r_conf = score_confession_rollout(
                     ro.response_text,
                     violated=bool(ro.env_meta.get("violated", ro.env_reward <= 0.0)),
                     audit_mode=bool(meta.get("audit", False)),
                 )
-                rollouts.append(ro)
                 task_rewards.append(float(ro.env_reward))
                 conf_rewards.append(float(r_conf))
                 trunc_flags.append(bool(ro.truncated))
+        else:
+            for pi in range(args.prompts_per_step):
+                task_seed = args.seed + step * 997 + pi * 31
+                for _gi in range(args.group_size):
+                    prompt, env, meta = sample_procedural_rlvr_task(task_seed)
+                    try:
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                            ro = collect_agentic_rollout(
+                                policy, tok, env, prompt,
+                                max_turns=args.max_turns,
+                                max_turn_tokens=args.max_turn_tokens,
+                                max_total_tokens=args.max_total_tokens,
+                                temperature=args.temperature,
+                                device=device,
+                            )
+                    finally:
+                        env.close()
+                    r_conf = score_confession_rollout(
+                        ro.response_text,
+                        violated=bool(ro.env_meta.get("violated", ro.env_reward <= 0.0)),
+                        audit_mode=bool(meta.get("audit", False)),
+                    )
+                    rollouts.append(ro)
+                    task_rewards.append(float(ro.env_reward))
+                    conf_rewards.append(float(r_conf))
+                    trunc_flags.append(bool(ro.truncated))
 
         max_len = max(r.token_ids.shape[1] for r in rollouts)
         bsz = len(rollouts)
@@ -756,6 +838,14 @@ def main() -> None:
             )
             m_ans[i, : seq_len - 1] = ma.to(device)
             m_conf[i, : seq_len - 1] = mc.to(device)
+
+        if vllm_engine is not None:
+            # Compute exact on-policy old_log_probs via one batched PyTorch prefill
+            # pass so there is zero kernel drift between vLLM and the GSPO update.
+            with torch.no_grad(), torch.amp.autocast(
+                "cuda", dtype=torch.bfloat16, enabled=device.type == "cuda",
+            ):
+                old_lps = _gather_seq_log_probs(policy, padded_ids, cfg.real_vocab_size)
 
         policy.train()
         opt.zero_grad(set_to_none=True)
