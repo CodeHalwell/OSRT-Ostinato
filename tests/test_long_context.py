@@ -278,6 +278,16 @@ def test_long_context_train_configs_and_presets() -> None:
         cfg.validate()
         assert cfg.total_tokens() > 0
 
+    # Verify all pretrain long-context dataset format keys are valid in TokenStream
+    from osrt.data import TokenStream
+    ts = TokenStream(
+        LongContext32KConfig().phases["long_ctx_32k"]["datasets"],
+        seq_len=32_768,
+        tok_name="dummy",
+        seed=42,
+    )
+    assert len(ts.dataset_configs) == 16
+
 
 def test_eval_long_context_builders_and_scorers() -> None:
     from scripts.eval_long_context import (

@@ -1422,7 +1422,7 @@ _LONG_CONTEXT_DATASETS: list[dict] = [
          weight=0.04),
     dict(name="nemotron-long-pg19",
          hf_id="nvidia/Nemotron-SFT-Long-Context-Translation-PG19-v1",
-         jsonl_files="data/train.jsonl", format="sft", weight=0.06),
+         jsonl_files="data/train.jsonl", weight=0.06),
     # Midtrain v5 anti-forgetting replay pillar (0.40)
     dict(name="fineweb-edu", hf_id="HuggingFaceFW/fineweb-edu", weight=0.08),
     dict(name="nemotron-cc-hq-syn", hf_id="nvidia/Nemotron-CC-v2.1",
