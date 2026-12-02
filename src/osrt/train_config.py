@@ -1589,7 +1589,7 @@ class LongContext256KConfig(LongContext128KConfig):
         "beta_slow": 1.0,
         "mscale": 1.0,
     }
-    fused_cross_entropy_chunks: int = 128
+    fused_cross_entropy_chunks: int = 256
     loop_sliding_window: int | None = 8192
     wandb_run_name: str = "osrt-v7-long-ctx-256k"
 
