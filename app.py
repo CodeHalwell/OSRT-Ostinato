@@ -762,7 +762,11 @@ def run_stage(
 
 
 vision_image = image.pip_install("pillow")
-rlvr_image = image.pip_install("vllm")
+rlvr_image = (
+    image.pip_install("vllm")
+    if __import__("os").environ.get("OSRT_MODAL_VLLM") == "1"
+    else image
+)
 
 
 @app.function(
