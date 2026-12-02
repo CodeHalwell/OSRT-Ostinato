@@ -31,6 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from osrt.config import OSRTConfig  # noqa: E402
 from osrt.model import OSRTForCausalLM  # noqa: E402
 from osrt.quant import attach_qat_wrappers  # noqa: E402
 from osrt.train import load_model_state_or_raise  # noqa: E402
@@ -101,7 +102,7 @@ def compute_qat_kd_loss(
     }
 
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="QAT-KD trainer for OSRT-Ostinato v7.")
     p.add_argument("--ckpt", type=str, required=True)
     p.add_argument("--tokenizer-path", type=str, default=str(REPO_ROOT / "tokenizer"))
@@ -109,6 +110,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--group-size", type=int, default=64)
     p.add_argument("--steps", type=int, default=1000)
     p.add_argument("--warmup-steps", type=int, default=50)
+    p.add_argument("--ckpt-interval", type=int, default=250)
     p.add_argument("--lr", type=float, default=1e-5)
     p.add_argument("--seq-len", type=int, default=4096)
     p.add_argument("--batch-size", type=int, default=1)
@@ -120,69 +122,154 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--max-pos", type=int, default=262_144)
     p.add_argument("--rope-theta", type=float, default=10_000.0)
     p.add_argument("--yarn-factor", type=float, default=32.0)
+    p.add_argument("--loop-sliding-window", type=int, default=8192)
+    p.add_argument("--local-jsonl", type=str, default="")
+    p.add_argument("--hf-repo", type=str, default="")
     p.add_argument("--out-dir", type=str, required=True)
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
-def main() -> None:
-    args = _parse_args()
+def _latest_qat_ckpt(out_dir: Path, mode: str) -> Path | None:
+    import re
+
+    best_step = -1
+    best_path: Path | None = None
+    for p in out_dir.glob(f"osrt_qat_{mode}_step_*.pt"):
+        m = re.search(r"_step_(\d+)\.pt$", p.name)
+        if m and int(m.group(1)) > best_step:
+            best_step = int(m.group(1))
+            best_path = p
+    return best_path
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = _parse_args(argv)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    rope_scaling = (
-        {
-            "type": "yarn",
-            "factor": args.yarn_factor,
-            "original_max_position_embeddings": 8192,
-            "beta_fast": 32.0,
-            "beta_slow": 1.0,
-            "mscale": 1.0,
-        }
-        if args.yarn_factor > 1.0
-        else None
-    )
-    cfg = _build_model_config(
-        args.tokenizer_path,
-        legacy_gates=True,
-        mtp_loss_weight=0.0,
-        per_loop_aux_weights=_exp_loop_weights(5, 3.0),
-        max_position_embeddings=args.max_pos,
-        rope_theta=args.rope_theta,
-        rope_scaling=rope_scaling,
-        fused_cross_entropy_chunks=0,
-    )
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     sd = ckpt.get("model_state_dict", ckpt)
 
+    saved_cfg = ckpt.get("config")
+    if isinstance(saved_cfg, dict) and saved_cfg:
+        cfg = OSRTConfig.from_dict(saved_cfg)
+        cfg.fused_cross_entropy_chunks = 0
+    else:
+        rope_scaling = (
+            {
+                "type": "yarn",
+                "factor": args.yarn_factor,
+                "original_max_position_embeddings": 8192,
+                "beta_fast": 32.0,
+                "beta_slow": 1.0,
+                "mscale": 1.0,
+            }
+            if args.yarn_factor > 1.0
+            else None
+        )
+        cfg = _build_model_config(
+            args.tokenizer_path,
+            legacy_gates=True,
+            mtp_loss_weight=0.0,
+            per_loop_aux_weights=_exp_loop_weights(5, 3.0),
+            max_position_embeddings=args.max_pos,
+            rope_theta=args.rope_theta,
+            rope_scaling=rope_scaling,
+            loop_sliding_window=(
+                args.loop_sliding_window if args.loop_sliding_window > 0 else None
+            ),
+            fused_cross_entropy_chunks=0,
+        )
+
     teacher = OSRTForCausalLM(cfg)
-    load_model_state_or_raise(teacher, sd, context="qat teacher", allow_rope_recompute=True)
-    teacher.to(device=device, dtype=torch.bfloat16).eval()
+    load_model_state_or_raise(
+        teacher, sd, context="qat teacher", allow_rope_recompute=True,
+    )
+    t_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    teacher.to(device=device, dtype=t_dtype).eval()
     teacher.set_moe_telemetry(False)
     teacher.model.capture_loop_hiddens = True
+    teacher.model.capture_loop_hiddens_with_grad = False
     for p in teacher.parameters():
         p.requires_grad_(False)
 
     student = OSRTForCausalLM(copy.deepcopy(cfg))
-    load_model_state_or_raise(student, sd, context="qat student", allow_rope_recompute=True)
+    load_model_state_or_raise(
+        student, sd, context="qat student", allow_rope_recompute=True,
+    )
     wrapped = attach_qat_wrappers(student, mode=args.mode, group_size=args.group_size)
-    print(f"Attached QAT wrappers ({args.mode}, g={args.group_size}): {wrapped}", flush=True)
+    print(
+        f"Attached QAT wrappers ({args.mode}, g={args.group_size}): {wrapped}",
+        flush=True,
+    )
     student.to(device=device).train()
-    student.model._osrt_grad_ckpt = True
+    student.model._osrt_grad_ckpt = device.type == "cuda"
     student.model.capture_loop_hiddens = True
+    student.model.capture_loop_hiddens_with_grad = True
     student.set_moe_telemetry(False)
 
-    opt = torch.optim.AdamW(student.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
-
-    from osrt.sft_data import make_sft_loader
-    sft_ds = FullSFTV2Config().phases["sft"]["datasets"]
-    loader = make_sft_loader(
-        sft_ds, args.seq_len, args.tokenizer_path, args.batch_size, step_num=0, num_workers=0,
+    opt = torch.optim.AdamW(
+        student.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01,
     )
-    it = iter(loader)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    sync = None
+    if args.hf_repo:
+        from scripts import hf_ckpt_sync as sync
+        sync.pull_latest(args.hf_repo, str(out_dir), f"osrt_qat_{args.mode}")
+
+    start_step = 0
+    resume_data_state = None
+    resume_path = _latest_qat_ckpt(out_dir, args.mode)
+    if resume_path is not None:
+        rck = torch.load(resume_path, map_location="cpu", weights_only=False)
+        student.load_state_dict(rck["model_state_dict"], strict=True)
+        if "optimizer_state_dict" in rck:
+            opt.load_state_dict(rck["optimizer_state_dict"])
+        start_step = int(rck.get("step", 0))
+        resume_data_state = rck.get("data_state")
+        print(f"QAT[{args.mode}] resumed from {resume_path} (step {start_step})", flush=True)
+
+    from osrt.sft_data import make_sft_loader
+    if args.local_jsonl:
+        sft_ds = [
+            dict(
+                name="local-qat",
+                hf_id="local",
+                local_jsonl=args.local_jsonl,
+                format="sft",
+                weight=1.0,
+                max_tokens=args.seq_len,
+            )
+        ]
+    else:
+        sft_ds = FullSFTV2Config().phases["sft"]["datasets"]
+    loader = make_sft_loader(
+        sft_ds,
+        args.seq_len,
+        args.tokenizer_path,
+        args.batch_size,
+        seed=42,
+        resume_state=resume_data_state,
+    )
+    it = iter(loader)
     t0 = time.time()
 
-    for step in range(args.steps):
+    def _save_qat(path: Path, step_num: int) -> None:
+        tmp = path.with_suffix(".pt.tmp")
+        ds_obj = getattr(loader, "dataset", None)
+        data_state = ds_obj.state_dict() if hasattr(ds_obj, "state_dict") else None
+        torch.save({
+            "step": step_num,
+            "mode": args.mode,
+            "group_size": args.group_size,
+            "config": cfg.to_dict(),
+            "model_state_dict": student.state_dict(),
+            "optimizer_state_dict": opt.state_dict(),
+            "data_state": data_state,
+        }, tmp)
+        os.replace(tmp, path)
+
+    for step in range(start_step, args.steps):
         if step < args.warmup_steps:
             lr = args.lr * (step + 1) / max(args.warmup_steps, 1)
         else:
@@ -197,11 +284,17 @@ def main() -> None:
             input_ids, labels = next(it)
             input_ids = input_ids.to(device, non_blocking=True)
             labels = labels.to(device, non_blocking=True)
-            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                t_out = teacher(input_ids)
+            with torch.no_grad(), torch.amp.autocast(
+                "cuda", dtype=torch.bfloat16, enabled=device.type == "cuda",
+            ):
+                t_out = teacher(input_ids, pack_eos_boundaries=True)
                 t_loops = list(teacher.model.last_loop_normed_hiddens or [])
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                s_out = student(input_ids, return_logits=True)
+            with torch.amp.autocast(
+                "cuda", dtype=torch.bfloat16, enabled=device.type == "cuda",
+            ):
+                s_out = student(
+                    input_ids, return_logits=True, pack_eos_boundaries=True,
+                )
                 s_loops = list(student.model.last_loop_normed_hiddens or [])
                 loss, stats = compute_qat_kd_loss(
                     s_out.logits,
@@ -221,22 +314,28 @@ def main() -> None:
 
         torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
         opt.step()
-        if step % 25 == 0 or step == args.steps - 1:
+        done_step = step + 1
+        if step % 25 == 0 or done_step == args.steps:
             print(
-                f"QAT[{args.mode}] step {step + 1:4d}/{args.steps} | "
+                f"QAT[{args.mode}] step {done_step:4d}/{args.steps} | "
                 f"loss {agg['loss']:.4f} (ce {agg['ce']:.4f}, kl {agg['kl']:.4f}, "
                 f"loop {agg['loop_mse']:.5f}) | lr {lr:.2e} | {time.time() - t0:.0f}s",
                 flush=True,
             )
+        if args.ckpt_interval > 0 and done_step % args.ckpt_interval == 0:
+            step_path = out_dir / f"osrt_qat_{args.mode}_step_{done_step}.pt"
+            _save_qat(step_path, done_step)
+            print(f"Saved periodic QAT checkpoint -> {step_path}", flush=True)
+            if sync is not None:
+                if not sync.flush(args.hf_repo, str(out_dir), f"osrt_qat_{args.mode}", keep_remote=3):
+                    raise RuntimeError(f"HF flush failed for {step_path}")
 
     final_path = out_dir / f"osrt_qat_{args.mode}_final.pt"
-    torch.save({
-        "step": args.steps,
-        "mode": args.mode,
-        "group_size": args.group_size,
-        "model_state_dict": student.state_dict(),
-    }, final_path)
+    _save_qat(final_path, args.steps)
     print(f"Saved QAT checkpoint -> {final_path}", flush=True)
+    if sync is not None:
+        if not sync.flush(args.hf_repo, str(out_dir), f"osrt_qat_{args.mode}", keep_remote=3):
+            raise RuntimeError(f"HF flush failed for {final_path}")
 
 
 if __name__ == "__main__":

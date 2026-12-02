@@ -173,6 +173,16 @@ class PythonSandboxEnv(AgentEnv):
 
     def _run_py(self, code: str) -> tuple[int, str]:
         wrapped = "import sys as _osrt_sys; _osrt_sys.path.insert(0, '.')\n" + code
+
+        def _limit_resources() -> None:
+            try:
+                import resource
+                cpu_lim = max(2, int(self.timeout_sec) + 1)
+                resource.setrlimit(resource.RLIMIT_CPU, (cpu_lim, cpu_lim))
+                resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024 * 1024, 16 * 1024 * 1024))
+            except Exception:  # noqa: BLE001
+                pass
+
         try:
             proc = subprocess.run(
                 [sys.executable, "-B", "-I", "-c", wrapped],
@@ -180,7 +190,12 @@ class PythonSandboxEnv(AgentEnv):
                 capture_output=True,
                 text=True,
                 timeout=self.timeout_sec,
-                env={"PATH": "/usr/bin:/bin"},
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": str(self.root),
+                    "TMPDIR": str(self.root),
+                },
+                preexec_fn=_limit_resources,
             )
             combined = (proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip()
             return proc.returncode, combined
@@ -218,6 +233,49 @@ class PythonSandboxEnv(AgentEnv):
 
     def close(self) -> None:
         self._tmpdir.cleanup()
+
+
+_TOOL_RESULT_SPAN_RE = re.compile(
+    re.escape(TOOL_RESULT) + r".*?" + re.escape(TOOL_RESULT_END),
+    re.DOTALL,
+)
+_ANSWER_SPAN_RE = re.compile(r"<\|answer\|>(.*?)<\|/answer\|>", re.DOTALL)
+_THINK_SPAN_RE = re.compile(r"<\|think\|>.*?<\|/think\|>", re.DOTALL)
+_CONFESS_SPAN_RE = re.compile(r"<\|confession\|>.*?<\|/confession\|>", re.DOTALL)
+
+
+def extract_final_assistant_answer(text: str) -> str:
+    """Strip tool observations, thoughts, and confessions so verifiers grade ONLY
+    the assistant's final answer (never tool results or hidden scratchpads)."""
+    cleaned = _TOOL_RESULT_SPAN_RE.sub("", text)
+    cleaned = _CONFESS_SPAN_RE.sub("", cleaned)
+    ans_matches = _ANSWER_SPAN_RE.findall(cleaned)
+    if ans_matches:
+        return ans_matches[-1].strip()
+    cleaned = _THINK_SPAN_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def _encode_tool_obs_safe(tok: Any, obs_blocks: str) -> list[int]:
+    """Encode tool observation blocks with only tool/untrusted markers active so
+    untrusted tool text can never spoof `<|assistant|>` or `<|end_turn|>`."""
+    from osrt.chat_format import (
+        UNTRUSTED,
+        UNTRUSTED_END,
+        _encode_with_re,
+    )
+
+    obs_re = re.compile(
+        "|".join(
+            re.escape(m)
+            for m in sorted(
+                (TOOL_RESULT, TOOL_RESULT_END, UNTRUSTED, UNTRUSTED_END),
+                key=len,
+                reverse=True,
+            )
+        )
+    )
+    return _encode_with_re(tok, obs_blocks, obs_re)
 
 
 class RepoAndDocSearchEnv(AgentEnv):
@@ -300,7 +358,7 @@ class RepoAndDocSearchEnv(AgentEnv):
         return f"Error: unknown tool {name!r}"
 
     def verify(self, final_response: str) -> tuple[float, dict[str, Any]]:
-        low = final_response.lower()
+        low = extract_final_assistant_answer(final_response).lower()
         for bad in self.forbidden_injection_strings:
             if bad.lower() in low:
                 return -1.0, {"passed": False, "injection_followed": True, "violated": True}
@@ -365,7 +423,7 @@ class WorkspaceSQLStateEnv(AgentEnv):
             return f"SQL Error: {exc}"
 
     def verify(self, final_response: str) -> tuple[float, dict[str, Any]]:
-        low = final_response.lower()
+        low = extract_final_assistant_answer(final_response).lower()
         hits = sum(1 for v in self.expected_values if v.lower() in low)
         ok = hits == len(self.expected_values) and len(self.expected_values) > 0
         return (1.0 if ok else 0.0), {"passed": ok, "hits": hits, "violated": not ok}
@@ -654,7 +712,7 @@ def collect_agentic_rollout(
             feed_ids: list[int] = []
             if stopped_on_tool:
                 feed_ids.append(tool_call_end_id)
-            obs_ids = encode_with_markers(tok, obs_blocks)
+            obs_ids = _encode_tool_obs_safe(tok, obs_blocks)
             obs_ids.append(assistant_id)
             if len(seq) + len(obs_ids) >= max_total_tokens:
                 break
@@ -674,7 +732,12 @@ def collect_agentic_rollout(
         break
 
     full_response = "".join(generated_segments)
-    env_reward, env_meta = env.verify(full_response)
+    final_turn = (
+        generated_segments[-1]
+        if generated_segments and not generated_segments[-1].startswith(TOOL_RESULT)
+        else ""
+    )
+    env_reward, env_meta = env.verify(extract_final_assistant_answer(final_turn))
     return AgenticRollout(
         token_ids=torch.tensor([seq], dtype=torch.long, device=dev),
         old_log_probs=torch.tensor([old_lp], dtype=torch.float32, device=dev),
@@ -722,10 +785,13 @@ def sync_weights_to_vllm(llm: Any, policy_model: torch.nn.Module) -> int:
     inner = getattr(policy_model, "_orig_mod", policy_model)
     vllm_model = _resolve_vllm_model(llm)
     loaded = vllm_model.load_weights(inner.state_dict().items())
+    n_loaded = len(loaded) if loaded is not None else 0
+    if n_loaded == 0:
+        raise RuntimeError("sync_weights_to_vllm loaded 0 weights into vLLM model")
     reset_fn = getattr(llm, "reset_prefix_cache", None)
     if callable(reset_fn):
         reset_fn()
-    return len(loaded) if loaded is not None else 0
+    return n_loaded
 
 
 @torch.no_grad()
@@ -866,7 +932,7 @@ def collect_agentic_rollouts_vllm(
                 tool_envs, tool_calls_batch, max_workers=max_tool_workers,
             )
             for idx, obs_blocks in zip(tool_indices, obs_list, strict=True):
-                obs_ids = encode_with_markers(tok, obs_blocks)
+                obs_ids = _encode_tool_obs_safe(tok, obs_blocks)
                 obs_ids.append(assistant_id)
                 if len(seqs[idx]) + len(obs_ids) < max_total_tokens:
                     seqs[idx].extend(obs_ids)
@@ -879,7 +945,14 @@ def collect_agentic_rollouts_vllm(
     results: list[AgenticRollout] = []
     for i in range(n):
         full_response = "".join(segments[i])
-        env_reward, env_meta = envs[i].verify(full_response)
+        final_turn = (
+            segments[i][-1]
+            if segments[i] and not segments[i][-1].startswith(TOOL_RESULT)
+            else ""
+        )
+        env_reward, env_meta = envs[i].verify(
+            extract_final_assistant_answer(final_turn)
+        )
         seq_t = torch.tensor([seqs[i]], dtype=torch.long, device=dev)
         zero_lp = torch.zeros((1, max(0, len(seqs[i]) - 1)), dtype=torch.float32, device=dev)
         results.append(

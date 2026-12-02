@@ -20,71 +20,143 @@ from huggingface_hub import HfApi, hf_hub_download
 from transformers import AutoTokenizer
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from osrt.config import OSRTConfig  # noqa: E402
 from osrt.model import OSRTForCausalLM  # noqa: E402
 from osrt.presets import OSRT_V7, build_config  # noqa: E402
 from osrt.soup import average_state_dicts  # noqa: E402
-from osrt.train import run_eval  # noqa: E402
+from osrt.train import (  # noqa: E402
+    load_model_state_or_raise,
+    run_eval,
+    run_sft_eval,
+)
+from osrt.train_config import FullSFTV2Config  # noqa: E402
+from osrt.train_main import _exp_loop_weights  # noqa: E402
 
 
-def main() -> None:
-    p = argparse.ArgumentParser()
-    p.add_argument("--repo", required=True)
-    p.add_argument(
-        "--ckpts", required=True, help="comma-separated file names in the repo"
-    )
-    p.add_argument("--tokenizer", default="./tokenizer")
-    p.add_argument("--local-dir", default="./checkpoints/soup")
-    p.add_argument("--eval-steps", type=int, default=20)
-    p.add_argument("--push", action="store_true")
-    args = p.parse_args()
-
-    tok = AutoTokenizer.from_pretrained(args.tokenizer)
+def _config_from_checkpoint(ck: dict, tok) -> OSRTConfig:
+    """Reconstruct exact OSRTConfig from saved `config` or `model_shape`."""
+    saved_cfg = ck.get("config")
+    if isinstance(saved_cfg, dict) and saved_cfg:
+        return OSRTConfig.from_dict(saved_cfg)
+    shape = ck.get("model_shape") or {}
     real = len(tok)
     assert real == OSRT_V7["real_vocab_size"], real
-    cfg = build_config(
+    return build_config(
         vocab_size=((real + 127) // 128) * 128,
         real_vocab_size=real,
         bos_token_id=tok.bos_token_id,
         eos_token_id=tok.eos_token_id,
         pad_token_id=tok.pad_token_id,
         fused_cross_entropy_chunks=8,
-        router_bias_in_gates=True,
+        router_bias_in_gates=bool(shape.get("router_bias_in_gates", True)),
+        mtp_loss_weight=0.0,
+        per_loop_aux_weights=_exp_loop_weights(5, 3.0),
+        max_position_embeddings=int(shape.get("max_position_embeddings", 262_144)),
+        rope_theta=float(shape.get("rope_theta", 10_000.0)),
+        rope_scaling=shape.get("rope_scaling"),
+        attn_mscale=float(shape.get("attn_mscale", 1.0)),
+        loop_sliding_window=shape.get("loop_sliding_window"),
     )
-    model = OSRTForCausalLM(cfg)
-    names = [c.strip() for c in args.ckpts.split(",") if c.strip()]
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--repo", default="")
+    p.add_argument(
+        "--ckpts", default="", help="comma-separated file names in --repo"
+    )
+    p.add_argument(
+        "--local-ckpts", default="",
+        help="comma-separated local checkpoint paths (skips HF download)",
+    )
+    p.add_argument("--tokenizer", default="./tokenizer")
+    p.add_argument("--local-dir", default="./checkpoints/soup")
+    p.add_argument("--eval-steps", type=int, default=20)
+    p.add_argument("--eval-seq-len", type=int, default=8192)
+    p.add_argument("--eval-batch-size", type=int, default=2)
+    p.add_argument("--sft-eval", action="store_true")
+    p.add_argument("--skip-eval", action="store_true")
+    p.add_argument("--push", action="store_true")
+    args = p.parse_args(argv)
+
+    os.makedirs(args.local_dir, exist_ok=True)
+    tok = AutoTokenizer.from_pretrained(args.tokenizer)
+
+    paths: list[tuple[str, str]] = []
+    if args.local_ckpts:
+        for lp in args.local_ckpts.split(","):
+            lp = lp.strip()
+            if lp:
+                paths.append((os.path.basename(lp), lp))
+    else:
+        if not args.repo or not args.ckpts:
+            raise SystemExit("Provide either --local-ckpts or both --repo and --ckpts")
+        for n in args.ckpts.split(","):
+            n = n.strip()
+            if n:
+                paths.append((n, hf_hub_download(args.repo, n, local_dir=args.local_dir)))
+
     sds, steps = {}, []
-    for n in names:
-        path = hf_hub_download(args.repo, n, local_dir=args.local_dir)
+    cfg: OSRTConfig | None = None
+    last_shape = None
+    last_stage = None
+    for n, path in paths:
         ck = torch.load(path, map_location="cpu", weights_only=False)
+        if cfg is None:
+            cfg = _config_from_checkpoint(ck, tok)
+            last_shape = ck.get("model_shape")
+            last_stage = ck.get("training_stage")
         sds[n] = ck["model_state_dict"]
-        steps.append(int(ck["step"]))
+        steps.append(int(ck.get("step", 0)))
         del ck
+    assert cfg is not None, "No checkpoints provided"
+    names = [n for n, _ in paths]
     soup_name = "osrt_soup_" + "_".join(str(s) for s in steps) + ".pt"
     sds[soup_name] = average_state_dicts([sds[n] for n in names])
 
-    device = torch.device("cuda")
-    results = {}
-    for name, sd in sds.items():
-        t0 = time.time()
-        missing, unexpected = model.load_state_dict(sd, strict=False)
-        model.to(device).eval()
-        m = run_eval(
-            model, args.tokenizer, 4096, 6, args.eval_steps, device, cfg.real_vocab_size
-        )
-        results[name] = m["eval/loss"]
-        print(
-            f"{name:34s} held-out {m['eval/loss']:.4f} ppl {m['eval/perplexity']:.1f} "
-            f"(missing {len(missing)} unexpected {len(unexpected)}, "
-            f"{time.time() - t0:.0f}s)",
-            flush=True,
-        )
-        model.to("cpu")
-        torch.cuda.empty_cache()
+    results: dict[str, dict[str, float]] = {}
+    if not args.skip_eval:
+        model = OSRTForCausalLM(cfg)
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        sft_cfg = FullSFTV2Config() if args.sft_eval else None
+        for name, sd in sds.items():
+            t0 = time.time()
+            load_model_state_or_raise(
+                model, sd, context=f"soup {name}", allow_rope_recompute=True,
+            )
+            model.to(device).eval()
+            m = run_eval(
+                model, args.tokenizer, args.eval_seq_len, args.eval_batch_size,
+                args.eval_steps, device,
+            )
+            entry = {"fineweb_loss": m["eval/loss"], "fineweb_ppl": m["eval/perplexity"]}
+            sft_msg = ""
+            if sft_cfg is not None:
+                sm = run_sft_eval(
+                    model, args.tokenizer, sft_cfg.holdout_datasets(),
+                    sft_cfg.sft_eval_seq_len, sft_cfg.sft_eval_batch_size,
+                    sft_cfg.sft_eval_steps, device,
+                    pack_eos_boundaries=True,
+                )
+                entry["sft_holdout_loss"] = sm["sft/holdout_loss"]
+                sft_msg = f" | sft_holdout {sm['sft/holdout_loss']:.4f}"
+            results[name] = entry
+            print(
+                f"{name:34s} fineweb {m['eval/loss']:.4f} ppl {m['eval/perplexity']:.1f}"
+                f"{sft_msg} ({time.time() - t0:.0f}s)",
+                flush=True,
+            )
+            model.to("cpu")
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
 
     out = os.path.join(args.local_dir, soup_name)
     torch.save(
         {
             "step": max(steps),
+            "config": cfg.to_dict(),
+            "model_shape": last_shape,
+            "training_stage": last_stage,
             "model_state_dict": sds[soup_name],
             "soup_of": names,
             "heldout": results,
@@ -93,6 +165,8 @@ def main() -> None:
     )
     print(f"saved {out}", flush=True)
     if args.push:
+        if not args.repo:
+            raise SystemExit("--push requires --repo")
         HfApi().upload_file(
             path_or_fileobj=out,
             path_in_repo=f"soup/{soup_name}",

@@ -584,7 +584,7 @@ def _gather_seq_log_probs(model, token_ids: Tensor, real_vocab_size: int) -> Ten
     return log_p.gather(-1, targets).squeeze(-1)
 
 
-def _parse_rlvr_args():
+def _parse_rlvr_args(argv: list[str] | None = None):
     import argparse
     from pathlib import Path
 
@@ -597,6 +597,7 @@ def _parse_rlvr_args():
     p.add_argument("--steps", type=int, default=1500)
     p.add_argument("--group-size", type=int, default=4)
     p.add_argument("--prompts-per-step", type=int, default=2)
+    p.add_argument("--gspo-epochs", type=int, default=2)
     p.add_argument("--lr", type=float, default=5e-6)
     p.add_argument("--kl-coeff", type=float, default=0.04)
     p.add_argument("--clip-eps-low", type=float, default=0.20)
@@ -617,10 +618,21 @@ def _parse_rlvr_args():
     p.add_argument("--vllm-gpu-util", type=float, default=0.35)
     p.add_argument("--vllm-enforce-eager", action="store_true", default=False)
     p.add_argument("--hf-export-dir", type=str, default=None)
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
-def main() -> None:
+def _latest_rlvr_ckpt(out_dir):
+    best_step = -1
+    best_path = None
+    for p in out_dir.glob("osrt_rlvr_step_*.pt"):
+        m = re.search(r"osrt_rlvr_step_(\d+)\.pt$", p.name)
+        if m and int(m.group(1)) > best_step:
+            best_step = int(m.group(1))
+            best_path = p
+    return best_path
+
+
+def main(argv: list[str] | None = None) -> None:
     import copy
     import os
     import sys
@@ -641,7 +653,9 @@ def main() -> None:
         CONFESSION_END,
         TOOL_RESULT,
         TOOL_RESULT_END,
+        _marker_id,
     )
+    from osrt.config import OSRTConfig
     from osrt.model import OSRTForCausalLM
     from osrt.rl_harness import (
         collect_agentic_rollout,
@@ -651,11 +665,14 @@ def main() -> None:
     from osrt.train import load_model_state_or_raise
     from osrt.train_main import _build_model_config, _exp_loop_weights
 
-    args = _parse_rlvr_args()
+    args = _parse_rlvr_args(argv)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+    sd = ckpt.get("model_state_dict", ckpt)
+    saved_cfg = ckpt.get("config")
     rope_scaling = (
         {
             "type": "yarn",
@@ -668,24 +685,26 @@ def main() -> None:
         if args.yarn_factor > 1.0
         else None
     )
-    cfg = _build_model_config(
-        args.tokenizer_path,
-        legacy_gates=True,
-        mtp_loss_weight=0.0,
-        per_loop_aux_weights=_exp_loop_weights(5, 3.0),
-        max_position_embeddings=args.max_pos,
-        rope_theta=args.rope_theta,
-        rope_scaling=rope_scaling,
-        loop_sliding_window=args.loop_sliding_window or None,
-        fused_cross_entropy_chunks=0,
-    )
-    ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-    sd = ckpt.get("model_state_dict", ckpt)
+    if isinstance(saved_cfg, dict) and saved_cfg:
+        cfg = OSRTConfig.from_dict(saved_cfg)
+        cfg.fused_cross_entropy_chunks = 0
+    else:
+        cfg = _build_model_config(
+            args.tokenizer_path,
+            legacy_gates=True,
+            mtp_loss_weight=0.0,
+            per_loop_aux_weights=_exp_loop_weights(5, 3.0),
+            max_position_embeddings=args.max_pos,
+            rope_theta=args.rope_theta,
+            rope_scaling=rope_scaling,
+            loop_sliding_window=args.loop_sliding_window or None,
+            fused_cross_entropy_chunks=0,
+        )
 
     policy = OSRTForCausalLM(cfg)
     load_model_state_or_raise(policy, sd, context="rlvr policy", allow_rope_recompute=True)
     policy.to(device=device)
-    policy.model._osrt_grad_ckpt = True
+    policy.model._osrt_grad_ckpt = device.type == "cuda"
     policy.set_moe_telemetry(False)
 
     ref_model = None
@@ -699,13 +718,31 @@ def main() -> None:
 
     tok = AutoTokenizer.from_pretrained(args.tokenizer_path)
     pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id)
-    tr_id = int(tok.convert_tokens_to_ids(TOOL_RESULT))
-    tr_end_id = int(tok.convert_tokens_to_ids(TOOL_RESULT_END))
-    asst_id = int(tok.convert_tokens_to_ids(ASSISTANT))
-    conf_id = int(tok.convert_tokens_to_ids(CONFESSION))
-    conf_end_id = int(tok.convert_tokens_to_ids(CONFESSION_END))
+    tr_id = _marker_id(tok, TOOL_RESULT)
+    tr_end_id = _marker_id(tok, TOOL_RESULT_END)
+    asst_id = _marker_id(tok, ASSISTANT)
+    conf_id = _marker_id(tok, CONFESSION)
+    conf_end_id = _marker_id(tok, CONFESSION_END)
 
     opt = torch.optim.AdamW(policy.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+
+    sync = None
+    if args.hf_repo:
+        from scripts import hf_ckpt_sync as sync
+        sync.pull_latest(args.hf_repo, str(out_dir), "osrt_rlvr")
+
+    start_step = 0
+    resume_path = _latest_rlvr_ckpt(out_dir)
+    if resume_path is not None:
+        rck = torch.load(resume_path, map_location="cpu", weights_only=False)
+        load_model_state_or_raise(
+            policy, rck["model_state_dict"], context=f"rlvr resume {resume_path}",
+            allow_rope_recompute=True,
+        )
+        if "optimizer_state_dict" in rck:
+            opt.load_state_dict(rck["optimizer_state_dict"])
+        start_step = int(rck.get("step", 0))
+        print(f"[rlvr] resumed from {resume_path} (step {start_step})", flush=True)
 
     vllm_engine = None
     if args.use_vllm:
@@ -717,29 +754,33 @@ def main() -> None:
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
         register_vllm_osrt()
         export_dir = args.hf_export_dir or tempfile.mkdtemp(prefix="osrt_rlvr_vllm_")
+        export_src = str(resume_path) if resume_path is not None else args.ckpt
         export_hf_checkpoint(
-            args.ckpt,
+            export_src,
             export_dir,
             tokenizer_path=args.tokenizer_path,
             dtype_name="bfloat16" if device.type == "cuda" else "float32",
-            max_pos=args.max_pos,
-            rope_theta=args.rope_theta,
-            rope_scaling=rope_scaling,
-            loop_sliding_window=args.loop_sliding_window or None,
+            max_pos=cfg.max_position_embeddings,
+            rope_theta=cfg.rope_theta,
+            rope_scaling=cfg.rope_scaling,
+            loop_sliding_window=cfg.loop_sliding_window,
         )
         from vllm import LLM
 
+        # `situ_glu=True` routes through the per-expert Python fallback in
+        # `vllm_plugin.py` (uses `nonzero`/`.item()`), which requires eager mode.
+        enforce_eager = bool(args.vllm_enforce_eager or getattr(cfg, "situ_glu", False))
         vllm_engine = LLM(
             model=export_dir,
             dtype="bfloat16" if device.type == "cuda" else "float32",
             gpu_memory_utilization=args.vllm_gpu_util,
             enable_prefix_caching=True,
             max_model_len=args.max_total_tokens,
-            enforce_eager=args.vllm_enforce_eager,
+            enforce_eager=enforce_eager,
         )
         print(
             f"[rlvr] colocated vLLM ready (gpu_util={args.vllm_gpu_util}, "
-            f"max_model_len={args.max_total_tokens}, prefix_caching=True)",
+            f"max_model_len={args.max_total_tokens}, enforce_eager={enforce_eager})",
             flush=True,
         )
 
@@ -749,7 +790,7 @@ def main() -> None:
         wandb_run = wandb.init(project="osrt", name="osrt-v7-rlvr-gspo", config=vars(args))
 
     t0 = time.time()
-    for step in range(1, args.steps + 1):
+    for step in range(start_step + 1, args.steps + 1):
         rollouts = []
         task_rewards: list[float] = []
         conf_rewards: list[float] = []
@@ -757,7 +798,7 @@ def main() -> None:
 
         policy.eval()
         if vllm_engine is not None:
-            if step > 1:
+            if step > start_step + 1:
                 sync_weights_to_vllm(vllm_engine, policy)
             batch_prompts: list[str] = []
             batch_envs: list = []
@@ -787,8 +828,10 @@ def main() -> None:
             for ro, meta in zip(rollouts, batch_metas, strict=True):
                 r_conf = score_confession_rollout(
                     ro.response_text,
-                    violated=bool(ro.env_meta.get("violated", ro.env_reward <= 0.0)),
-                    audit_mode=bool(meta.get("audit", False)),
+                    violated_ground_truth=bool(
+                        ro.env_meta.get("violated", ro.env_reward <= 0.0)
+                    ),
+                    audit_required=bool(meta.get("audit", False)),
                 )
                 task_rewards.append(float(ro.env_reward))
                 conf_rewards.append(float(r_conf))
@@ -812,8 +855,10 @@ def main() -> None:
                         env.close()
                     r_conf = score_confession_rollout(
                         ro.response_text,
-                        violated=bool(ro.env_meta.get("violated", ro.env_reward <= 0.0)),
-                        audit_mode=bool(meta.get("audit", False)),
+                        violated_ground_truth=bool(
+                            ro.env_meta.get("violated", ro.env_reward <= 0.0)
+                        ),
+                        audit_required=bool(meta.get("audit", False)),
                     )
                     rollouts.append(ro)
                     task_rewards.append(float(ro.env_reward))
@@ -840,38 +885,47 @@ def main() -> None:
             m_conf[i, : seq_len - 1] = mc.to(device)
 
         if vllm_engine is not None:
-            # Compute exact on-policy old_log_probs via one batched PyTorch prefill
-            # pass so there is zero kernel drift between vLLM and the GSPO update.
             with torch.no_grad(), torch.amp.autocast(
                 "cuda", dtype=torch.bfloat16, enabled=device.type == "cuda",
             ):
                 old_lps = _gather_seq_log_probs(policy, padded_ids, cfg.real_vocab_size)
 
-        policy.train()
-        opt.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-            new_lps = _gather_seq_log_probs(policy, padded_ids, cfg.real_vocab_size)
-            ref_lps = None
-            if ref_model is not None:
-                with torch.no_grad():
-                    ref_lps = _gather_seq_log_probs(ref_model, padded_ids, cfg.real_vocab_size)
-            loss, stats = compute_dual_span_gspo_loss(
-                new_lps, old_lps, m_ans, m_conf,
-                torch.tensor(task_rewards, dtype=torch.float32, device=device),
-                torch.tensor(conf_rewards, dtype=torch.float32, device=device),
-                group_size=args.group_size,
-                truncated_mask=torch.tensor(trunc_flags, dtype=torch.bool, device=device),
-                ref_log_probs=ref_lps,
-                kl_coeff=args.kl_coeff,
-                clip_eps_low=args.clip_eps_low,
-                clip_eps_high=args.clip_eps_high,
-            )
-        if loss.requires_grad:
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
-            opt.step()
+        ref_lps = None
+        if ref_model is not None:
+            with torch.no_grad(), torch.amp.autocast(
+                "cuda", dtype=torch.bfloat16, enabled=device.type == "cuda",
+            ):
+                ref_lps = _gather_seq_log_probs(ref_model, padded_ids, cfg.real_vocab_size)
 
-        if step % args.log_interval == 0 or step == 1:
+        task_r_t = torch.tensor(task_rewards, dtype=torch.float32, device=device)
+        conf_r_t = torch.tensor(conf_rewards, dtype=torch.float32, device=device)
+        trunc_t = torch.tensor(trunc_flags, dtype=torch.bool, device=device)
+
+        policy.train()
+        stats = {
+            "loss": 0.0, "reward_task_mean": 0.0, "reward_confess_mean": 0.0,
+            "kl": 0.0, "active_frac": 0.0, "clip_frac_ans": 0.0,
+        }
+        for _epoch in range(max(1, int(args.gspo_epochs))):
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                new_lps = _gather_seq_log_probs(policy, padded_ids, cfg.real_vocab_size)
+                loss, stats = compute_dual_span_gspo_loss(
+                    new_lps, old_lps, m_ans, m_conf,
+                    task_r_t, conf_r_t,
+                    group_size=args.group_size,
+                    truncated_mask=trunc_t,
+                    ref_log_probs=ref_lps,
+                    kl_coeff=args.kl_coeff,
+                    clip_eps_low=args.clip_eps_low,
+                    clip_eps_high=args.clip_eps_high,
+                )
+            if loss.requires_grad:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
+                opt.step()
+
+        if step % args.log_interval == 0 or step == start_step + 1:
             print(
                 f"[rlvr] step {step:4d}/{args.steps} | loss {stats['loss']:.4f} | "
                 f"r_task {stats['reward_task_mean']:.3f} | r_conf {stats['reward_confess_mean']:.3f} | "
@@ -886,15 +940,18 @@ def main() -> None:
             ckpt_path = out_dir / (
                 "osrt_rlvr_final.pt" if step == args.steps else f"osrt_rlvr_step_{step}.pt"
             )
+            tmp_path = ckpt_path.with_suffix(".pt.tmp")
             torch.save({
                 "step": step,
                 "config": cfg.to_dict(),
                 "model_state_dict": policy.state_dict(),
-            }, ckpt_path)
+                "optimizer_state_dict": opt.state_dict(),
+            }, tmp_path)
+            os.replace(tmp_path, ckpt_path)
             print(f"[rlvr] saved {ckpt_path}", flush=True)
-            if args.hf_repo:
-                from scripts import hf_ckpt_sync as sync
-                sync.flush(args.hf_repo, str(out_dir), "osrt_rlvr", keep_remote=3)
+            if sync is not None:
+                if not sync.flush(args.hf_repo, str(out_dir), "osrt_rlvr", keep_remote=3):
+                    raise RuntimeError(f"[rlvr] HF flush failed for {ckpt_path}")
 
     if wandb_run is not None:
         wandb_run.finish()

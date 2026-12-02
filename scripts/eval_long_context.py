@@ -220,6 +220,14 @@ def _parse_args() -> argparse.Namespace:
     )
     p.add_argument("--lengths", type=str, default="4096,16384,32768")
     p.add_argument("--depths", type=str, default="0.1,0.5,0.9")
+    p.add_argument(
+        "--n-per-task", type=int, default=1,
+        help="Trials per task per length (e.g. 25 -> 100 samples/length).",
+    )
+    p.add_argument(
+        "--chat-format", action="store_true", default=False,
+        help="Wrap RULER prompts in OSRT chat markers and enforce turn stops.",
+    )
     p.add_argument("--max-pos", type=int, default=32_768)
     p.add_argument("--rope-theta", type=float, default=500_000.0)
     p.add_argument("--rope-scaling-json", type=str, default=None)
@@ -235,27 +243,49 @@ def _parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def _serving_stop_ids(tok) -> list[int]:
+    from osrt.chat_format import END_TURN, SYSTEM, TOOL_RESULT, USER
+
+    ids: set[int] = set()
+    if tok.eos_token_id is not None:
+        ids.add(int(tok.eos_token_id))
+    for marker in (END_TURN, USER, SYSTEM, TOOL_RESULT):
+        tid = tok.convert_tokens_to_ids(marker)
+        if tid is not None and tid != tok.unk_token_id:
+            ids.add(int(tid))
+    return sorted(ids)
+
+
 @torch.no_grad()
 def main() -> None:
+    from osrt.chat_format import encode_chat_messages
+    from osrt.config import OSRTConfig
+
     args = _parse_args()
     device = torch.device(
         "cuda" if torch.cuda.is_available()
         else ("mps" if torch.backends.mps.is_available() else "cpu")
     )
-    rope_scaling = json.loads(args.rope_scaling_json) if args.rope_scaling_json else None
-    cfg = _build_model_config(
-        args.tokenizer_path,
-        legacy_gates=args.legacy_gates,
-        mtp_loss_weight=0.0,
-        per_loop_aux_weights=_exp_loop_weights(5, 3.0),
-        max_position_embeddings=args.max_pos,
-        rope_theta=args.rope_theta,
-        rope_scaling=rope_scaling,
-        attn_mscale=args.attn_mscale,
-        loop_sliding_window=args.loop_sliding_window,
-    )
-    model = OSRTForCausalLM(cfg)
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+    saved_cfg = ckpt.get("config")
+    if isinstance(saved_cfg, dict) and saved_cfg and args.rope_scaling_json is None:
+        cfg = OSRTConfig.from_dict(saved_cfg)
+    else:
+        rope_scaling = (
+            json.loads(args.rope_scaling_json) if args.rope_scaling_json else None
+        )
+        cfg = _build_model_config(
+            args.tokenizer_path,
+            legacy_gates=args.legacy_gates,
+            mtp_loss_weight=0.0,
+            per_loop_aux_weights=_exp_loop_weights(5, 3.0),
+            max_position_embeddings=args.max_pos,
+            rope_theta=args.rope_theta,
+            rope_scaling=rope_scaling,
+            attn_mscale=args.attn_mscale,
+            loop_sliding_window=args.loop_sliding_window,
+        )
+    model = OSRTForCausalLM(cfg)
     sd = ckpt.get("model_state_dict", ckpt)
     load_model_state_or_raise(
         model, sd, context=f"eval_long_context {args.ckpt}",
@@ -266,27 +296,49 @@ def main() -> None:
     model.set_moe_telemetry(False)
 
     tok = AutoTokenizer.from_pretrained(args.tokenizer_path)
+    stop_ids = _serving_stop_ids(tok)
     lengths = [int(x.strip()) for x in args.lengths.split(",") if x.strip()]
     depths = [float(x.strip()) for x in args.depths.split(",") if x.strip()]
+    n_per = max(1, int(args.n_per_task))
 
-    summary: dict[str, Any] = {"ckpt": args.ckpt, "lengths": {}}
+    summary: dict[str, Any] = {"ckpt": args.ckpt, "n_per_task": n_per, "lengths": {}}
     for length in lengths:
         samples: list[RulerSample] = []
-        for di, d in enumerate(depths):
+        if n_per == 1:
+            s_depths = depths
+        else:
+            s_depths = [
+                0.05 + 0.90 * (i / max(n_per - 1, 1)) for i in range(n_per)
+            ]
+        for di, d in enumerate(s_depths):
             samples.append(make_single_niah(tok, length, d, args.seed + length + di))
-        samples.append(make_multi_niah(tok, length, args.seed + length + 101))
-        samples.append(make_variable_tracking(tok, length, args.seed + length + 202))
-        samples.append(make_common_words(tok, length, args.seed + length + 303))
+        for ti in range(n_per):
+            samples.append(
+                make_multi_niah(tok, length, args.seed + length + 1000 + ti)
+            )
+            samples.append(
+                make_variable_tracking(tok, length, args.seed + length + 2000 + ti)
+            )
+            samples.append(
+                make_common_words(tok, length, args.seed + length + 3000 + ti)
+            )
 
         by_task: dict[str, list[float]] = {}
         t0 = time.time()
         for s in samples:
-            ids = tok.encode(s.prompt, add_special_tokens=False)
+            if args.chat_format:
+                ids = encode_chat_messages(
+                    tok, [{"role": "user", "content": s.prompt}],
+                    add_generation_prompt=True,
+                )
+            else:
+                ids = tok.encode(s.prompt, add_special_tokens=False)
             inp = torch.tensor([ids], dtype=torch.long, device=device)
             out = model.generate(
                 inp,
                 max_new_tokens=args.max_new_tokens,
                 temperature=0.0,
+                stop_token_ids=stop_ids if args.chat_format else None,
                 cache_impl="static_latent",
                 kv_quant=args.kv_quant,
                 last_loop_kv=args.last_loop_kv,
@@ -299,11 +351,12 @@ def main() -> None:
         dt = round(time.time() - t0, 1)
         summary["lengths"][str(length)] = {
             "overall": overall,
+            "n_samples": len(samples),
             "tasks": task_means,
             "sec": dt,
         }
         print(
-            f"RULER@{length:<6d} overall={overall:.3f} ({dt}s) | "
+            f"RULER@{length:<6d} (n={len(samples)}) overall={overall:.3f} ({dt}s) | "
             + " ".join(f"{k}={v:.3f}" for k, v in task_means.items()),
             flush=True,
         )
@@ -313,9 +366,12 @@ def main() -> None:
             "Write a comprehensive, detailed technical specification for a "
             "distributed event-sourced storage engine covering architecture, "
             "storage layout, replication, failure recovery, and operational "
-            "runbooks without placeholders or omissions.\n\n"
+            "runbooks without placeholders or omissions."
         )
-        ids = tok.encode(prompt, add_special_tokens=False)
+        ids = encode_chat_messages(
+            tok, [{"role": "user", "content": prompt}],
+            add_generation_prompt=True,
+        )
         inp = torch.tensor([ids], dtype=torch.long, device=device)
         t0 = time.time()
         out = model.generate(
@@ -323,19 +379,36 @@ def main() -> None:
             max_new_tokens=args.longwriter_tokens,
             temperature=0.3,
             top_p=0.95,
+            stop_token_ids=stop_ids,
             cache_impl="static_latent",
             kv_quant=args.kv_quant,
             last_loop_kv=args.last_loop_kv,
         )
         gen_ids = out[0, inp.shape[1]:]
+        stopped_cleanly = bool(
+            gen_ids.numel() > 0 and int(gen_ids[-1].item()) in stop_ids
+        )
+        # Strip trailing stop token before grading the first assistant turn
+        if stopped_cleanly:
+            gen_ids = gen_ids[:-1]
         gen_text = tok.decode(gen_ids, skip_special_tokens=True)
         lw = ngram_repetition_metrics(gen_text, n=5)
+        required_sections = (
+            "architecture", "storage", "replication", "recovery", "runbook",
+        )
+        low_text = gen_text.lower()
+        lw["section_coverage"] = sum(
+            1 for sec in required_sections if sec in low_text
+        ) / len(required_sections)
+        lw["stopped_cleanly"] = 1.0 if stopped_cleanly else 0.0
         lw["generated_tokens"] = float(gen_ids.numel())
         lw["sec"] = round(time.time() - t0, 1)
         summary["longwriter"] = lw
         print(
             f"LONGWRITER tokens={int(lw['generated_tokens'])} "
             f"words={int(lw['word_count'])} "
+            f"sections={lw['section_coverage']:.2f} "
+            f"stopped={stopped_cleanly} "
             f"distinct_5gram={lw['distinct_ngram_ratio']:.3f} "
             f"max_repeat={int(lw['max_ngram_repeat'])} ({lw['sec']}s)",
             flush=True,

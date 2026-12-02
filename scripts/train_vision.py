@@ -50,10 +50,11 @@ def _cosine_lr(
 
 def _row_to_vision_messages(row: dict) -> tuple[list[dict], list] | None:
     """Normalise common HF vision-caption/VQA rows into (messages, images)."""
-    img = row.get("image") or row.get("images")
+    img = row.get("image") or row.get("images") or row.get("image_sources")
     if img is None:
         return None
     images = img if isinstance(img, list) else [img]
+    images = [im for im in images if im is not None]
     if not images:
         return None
 
@@ -120,7 +121,7 @@ def _row_to_vision_messages(row: dict) -> tuple[list[dict], list] | None:
 
 
 class StreamingVisionDataset(IterableDataset):
-    """Streaming HF multimodal (+ optional text/tool replay) iterable dataset."""
+    """Streaming HF multimodal (+ SFTStream text/tool replay) iterable dataset."""
 
     def __init__(
         self,
@@ -130,12 +131,14 @@ class StreamingVisionDataset(IterableDataset):
         n_vis_tokens: int,
         seq_len: int,
         *,
+        tokenizer_path: str = "./tokenizer",
         text_replay_specs: list[dict] | None = None,
         text_replay_prob: float = 0.0,
         seed: int = 42,
     ) -> None:
         self.mm_specs = mm_specs
         self.tok = tok
+        self.tokenizer_path = tokenizer_path
         self.image_processor = image_processor
         self.n_vis_tokens = n_vis_tokens
         self.seq_len = seq_len
@@ -148,7 +151,7 @@ class StreamingVisionDataset(IterableDataset):
 
         from datasets import load_dataset
 
-        from osrt.sft_data import _as_messages
+        from osrt.sft_data import SFTStream
 
         rng = random.Random(self.seed)
         mm_iters = [
@@ -160,38 +163,31 @@ class StreamingVisionDataset(IterableDataset):
         ]
         mm_weights = [float(s.get("weight", 1.0)) for s in self.mm_specs]
 
-        txt_iters = [
-            iter(load_dataset(
-                s["hf_id"], s.get("hf_config"),
-                split=s.get("split", "train"), streaming=True,
+        # Route Stage-2 text replay through SFTStream so JSONL sources, holdout
+        # `skip`, filters, `max_epochs`, and role-safe chat encoding are all
+        # preserved identically to FullSFTV2 (zero holdout contamination).
+        txt_iter = (
+            iter(SFTStream(
+                self.text_replay_specs,
+                self.seq_len,
+                self.tokenizer_path,
+                seed=self.seed + 17,
             ))
-            for s in self.text_replay_specs
-        ]
-        txt_weights = [float(s.get("weight", 1.0)) for s in self.text_replay_specs]
+            if self.text_replay_specs and self.text_replay_prob > 0.0
+            else None
+        )
 
         while True:
-            use_text = bool(txt_iters) and rng.random() < self.text_replay_prob
+            use_text = (txt_iter is not None) and (
+                not mm_iters or rng.random() < self.text_replay_prob
+            )
             if use_text:
-                idx = rng.choices(range(len(txt_iters)), weights=txt_weights, k=1)[0]
-                try:
-                    row = next(txt_iters[idx])
-                except StopIteration:
-                    spec = self.text_replay_specs[idx]
-                    txt_iters[idx] = iter(load_dataset(
-                        spec["hf_id"], spec.get("hf_config"),
-                        split=spec.get("split", "train"), streaming=True,
-                    ))
-                    continue
-                parsed = _as_messages(row)
-                if not parsed:
-                    continue
-                msgs, tools = parsed
-                ex = build_vision_sft_example(
-                    msgs, None, self.tok, None, self.n_vis_tokens,
-                    tools=tools, max_seq_len=self.seq_len,
-                )
-                if ex is not None:
-                    yield ex
+                input_ids, labels = next(txt_iter)
+                yield {
+                    "input_ids": input_ids,
+                    "labels": labels,
+                    "pixel_values": None,
+                }
             else:
                 idx = rng.choices(range(len(mm_iters)), weights=mm_weights, k=1)[0]
                 try:
@@ -215,7 +211,49 @@ class StreamingVisionDataset(IterableDataset):
                     yield ex
 
 
-def parse_args() -> argparse.Namespace:
+def _resolve_lm_config(lm_ckpt: dict, tokenizer_path: str) -> OSRTConfig:
+    """Reconstruct exact LM config from saved `config` or `model_shape`."""
+    saved = lm_ckpt.get("config")
+    if isinstance(saved, dict) and saved:
+        return OSRTConfig.from_dict(saved)
+    from osrt.train_main import _build_model_config, _exp_loop_weights
+
+    shape = lm_ckpt.get("model_shape") or {}
+    return _build_model_config(
+        tokenizer_path,
+        legacy_gates=bool(shape.get("router_bias_in_gates", True)),
+        mtp_loss_weight=0.0,
+        per_loop_aux_weights=_exp_loop_weights(5, 3.0),
+        max_position_embeddings=int(shape.get("max_position_embeddings", 262_144)),
+        rope_theta=float(shape.get("rope_theta", 10_000.0)),
+        rope_scaling=shape.get("rope_scaling") or {
+            "type": "yarn",
+            "factor": 32.0,
+            "original_max_position_embeddings": 8192,
+            "beta_fast": 32.0,
+            "beta_slow": 1.0,
+            "mscale": 1.0,
+        },
+        attn_mscale=float(shape.get("attn_mscale", 1.0)),
+        loop_sliding_window=shape.get("loop_sliding_window", 8192),
+    )
+
+
+def _latest_vision_ckpt(ckpt_dir: str) -> str | None:
+    import glob
+    import re
+
+    best_step = -1
+    best_path: str | None = None
+    for path in glob.glob(os.path.join(ckpt_dir, "osrt_vision_step_*.pt")):
+        m = re.search(r"osrt_vision_step_(\d+)\.pt$", path)
+        if m and int(m.group(1)) > best_step:
+            best_step = int(m.group(1))
+            best_path = path
+    return best_path
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="OSRT-Ostinato Vision Bolt-On Trainer")
     p.add_argument("--stage", choices=("align", "sft"), required=True)
     p.add_argument(
@@ -233,15 +271,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--total-steps", type=int, default=None)
     p.add_argument("--batch-size", type=int, default=None)
     p.add_argument("--grad-accum-steps", type=int, default=None)
+    p.add_argument("--seq-len", type=int, default=None)
+    p.add_argument("--ckpt-interval", type=int, default=None)
     p.add_argument("--no-wandb", action="store_true")
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
-def main() -> None:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
     os.makedirs(args.ckpt_dir, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    amp_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
 
     cfg = VisionAlignConfig() if args.stage == "align" else VisionSFTConfig()
     if args.vision_model:
@@ -252,13 +292,17 @@ def main() -> None:
         cfg.batch_size = args.batch_size
     if args.grad_accum_steps:
         cfg.grad_accum_steps = args.grad_accum_steps
+    if args.seq_len:
+        cfg.seq_len = args.seq_len
+    if args.ckpt_interval:
+        cfg.ckpt_interval = args.ckpt_interval
 
     tok = AutoTokenizer.from_pretrained(args.tokenizer_path)
     image_token_id = int(tok.convert_tokens_to_ids(IMAGE))
     image_processor = AutoImageProcessor.from_pretrained(cfg.vision_model_name)
 
     lm_ckpt = torch.load(args.init_lm_ckpt, map_location="cpu", weights_only=False)
-    lm_cfg = OSRTConfig(**lm_ckpt["config"]) if "config" in lm_ckpt else OSRTConfig()
+    lm_cfg = _resolve_lm_config(lm_ckpt, args.tokenizer_path)
     lm = OSRTForCausalLM(lm_cfg)
     load_model_state_or_raise(
         lm, lm_ckpt["model_state_dict"],
@@ -274,14 +318,24 @@ def main() -> None:
         unfreeze_last_n_vision_blocks=cfg.unfreeze_last_n_vision_blocks,
     )
     model = OSRTVisionForCausalLM.from_pretrained_vision(
-        lm, v_cfg, image_token_id, torch_dtype=dtype,
+        lm, v_cfg, image_token_id, torch_dtype=amp_dtype,
     )
     if args.init_projector_ckpt:
         model.load_vision_checkpoint(
             args.init_projector_ckpt, map_location="cpu", load_lm=False,
         )
     model.apply_freeze_policy(freeze_lm=cfg.freeze_lm)
-    model.to(device=device, dtype=dtype)
+    # Keep trainable parameters in fp32 master precision (bf16 autocast in forward)
+    # so small LRs like `lm_lr=1e-5` do not round to zero; cast only frozen subtrees
+    # to bf16 on CUDA to save VRAM.
+    model.vision_encoder.to(device=device, dtype=amp_dtype)
+    model.projector.to(device=device, dtype=torch.float32)
+    if cfg.freeze_lm:
+        model.language_model.to(device=device, dtype=amp_dtype)
+    else:
+        model.language_model.to(device=device, dtype=torch.float32)
+        model.language_model.model._osrt_grad_ckpt = device.type == "cuda"
+    model.language_model.set_moe_telemetry(False)
 
     v_enc_cfg = getattr(model.vision_encoder, "config", None)
     img_sz = int(getattr(v_enc_cfg, "image_size", 384))
@@ -319,15 +373,33 @@ def main() -> None:
             },
         ]
         mm_specs = cfg.multimodal_datasets
-        text_specs = [
-            d for d in FullSFTV2Config().phases["sft"]["datasets"]
-            if not d.get("jsonl_files") and not d.get("local_jsonl")
-        ]
+        text_specs = FullSFTV2Config().phases["sft"]["datasets"]
         text_prob = cfg.text_replay_weight
 
     optimizer = torch.optim.AdamW(param_groups, weight_decay=cfg.weight_decay)
+
+    sync = None
+    if args.hf_repo:
+        from scripts import hf_ckpt_sync as sync
+        sync.pull_latest(args.hf_repo, args.ckpt_dir, "osrt_vision")
+
+    start_step = 0
+    resume_path = _latest_vision_ckpt(args.ckpt_dir)
+    if resume_path is not None:
+        rck = model.load_vision_checkpoint(
+            resume_path, map_location="cpu", load_lm=(args.stage == "sft"),
+        )
+        if "optimizer_state_dict" in rck:
+            optimizer.load_state_dict(rck["optimizer_state_dict"])
+        start_step = int(rck.get("step", 0))
+        print(
+            f"[vision-{args.stage}] resumed from {resume_path} (step {start_step})",
+            flush=True,
+        )
+
     ds = StreamingVisionDataset(
         mm_specs, tok, image_processor, n_vis, cfg.seq_len,
+        tokenizer_path=args.tokenizer_path,
         text_replay_specs=text_specs, text_replay_prob=text_prob,
     )
     loader = DataLoader(
@@ -345,7 +417,7 @@ def main() -> None:
 
     model.train()
     t0 = time.time()
-    for step in range(1, cfg.total_steps + 1):
+    for step in range(start_step + 1, cfg.total_steps + 1):
         for g in optimizer.param_groups:
             g["lr"] = _cosine_lr(
                 step - 1, cfg.total_steps, cfg.warmup_steps,
@@ -360,15 +432,18 @@ def main() -> None:
             attention_mask = batch["attention_mask"].to(device)
             pv = batch["pixel_values"]
             pixel_values = (
-                pv.to(device, dtype=dtype) if pv is not None else None
+                pv.to(device, dtype=amp_dtype) if pv is not None else None
             )
-            out = model(
-                input_ids=input_ids,
-                pixel_values=pixel_values,
-                labels=labels,
-                attention_mask=attention_mask,
-            )
-            loss = out.loss / cfg.grad_accum_steps
+            with torch.amp.autocast(
+                "cuda", dtype=torch.bfloat16, enabled=device.type == "cuda",
+            ):
+                out = model(
+                    input_ids=input_ids,
+                    pixel_values=pixel_values,
+                    labels=labels,
+                    attention_mask=attention_mask,
+                )
+                loss = out.loss / cfg.grad_accum_steps
             loss.backward()
             step_loss += float(loss.item())
         torch.nn.utils.clip_grad_norm_(
@@ -376,7 +451,7 @@ def main() -> None:
         )
         optimizer.step()
 
-        if step % cfg.log_interval == 0 or step == 1:
+        if step % cfg.log_interval == 0 or step == start_step + 1:
             elapsed = time.time() - t0
             cur_lr = optimizer.param_groups[0]["lr"]
             print(
@@ -393,15 +468,25 @@ def main() -> None:
 
         if step % cfg.ckpt_interval == 0 or step == cfg.total_steps:
             ckpt_path = os.path.join(args.ckpt_dir, f"osrt_vision_step_{step}.pt")
+            tmp_path = f"{ckpt_path}.tmp"
             model.save_vision_checkpoint(
-                ckpt_path,
+                tmp_path,
                 include_lm=(args.stage == "sft"),
                 step=step,
+                extra={
+                    "config": lm_cfg.to_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                },
             )
+            os.replace(tmp_path, ckpt_path)
             print(f"[vision-{args.stage}] saved {ckpt_path}", flush=True)
-            if args.hf_repo:
-                from scripts import hf_ckpt_sync as sync
-                sync.flush(args.hf_repo, args.ckpt_dir, "osrt_vision", keep_remote=3)
+            if sync is not None:
+                if not sync.flush(
+                    args.hf_repo, args.ckpt_dir, "osrt_vision", keep_remote=3,
+                ):
+                    raise RuntimeError(
+                        f"[vision-{args.stage}] HF flush failed for {ckpt_path}"
+                    )
 
 
 if __name__ == "__main__":

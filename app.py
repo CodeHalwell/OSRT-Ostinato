@@ -917,7 +917,11 @@ def run_rlvr(
         "--lr", str(lr),
     ]
     if use_vllm:
-        cmd.extend(["--use-vllm", "--vllm-gpu-util", str(vllm_gpu_util)])
+        cmd.extend([
+            "--use-vllm",
+            "--vllm-gpu-util", str(vllm_gpu_util),
+            "--vllm-enforce-eager",
+        ])
     if hf_repo:
         cmd.extend(["--hf-repo", hf_repo])
     env = {**os.environ, "PYTHONPATH": "/root/src:/root"}

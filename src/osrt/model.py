@@ -3106,6 +3106,9 @@ class OSRTModel(OSRTPreTrainedModel):
         # loops 0..N-2 instead of letting loop N-1 absorb everything.
         intermediate_hiddens: list[Tensor] = []
         capture_obs = bool(getattr(self, "capture_loop_hiddens", False))
+        capture_obs_grad = bool(
+            getattr(self, "capture_loop_hiddens_with_grad", False)
+        )
         capture_aux = capture_obs or (
             (
                 getattr(self.config, "aux_loop_loss_weight", 0.0) > 0.0
@@ -3248,11 +3251,11 @@ class OSRTModel(OSRTPreTrainedModel):
             if loop < n_loops_to_run - 1:
                 x = self.norm_loop(x)
                 if capture_obs:
-                    loop_normed_hiddens.append(x.detach())
+                    loop_normed_hiddens.append(x if capture_obs_grad else x.detach())
 
         x = self.norm_out(x)
         if capture_obs:
-            loop_normed_hiddens.append(x.detach())
+            loop_normed_hiddens.append(x if capture_obs_grad else x.detach())
         # Expose intermediate hiddens to the CausalLM wrapper (and observability
         # probes when `self.capture_loop_hiddens = True`).
         self.last_intermediate_hiddens = (
