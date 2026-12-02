@@ -52,6 +52,12 @@ from torch import Tensor
 # value per byte); see pack_int4 / unpack_int4 for the optional 2-per-byte
 # packing used when on-disk size actually matters.
 INT4_QMAX = 7
+NVFP4_MAX = 6.0
+NVFP4_E4M3_MAX = 448.0
+# IEEE / NVIDIA Blackwell FP4 E2M1 non-negative magnitude codebook (indices 0..7).
+_NVFP4_MAG_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+# Exact round-to-nearest-even midpoint boundaries between consecutive E2M1 levels.
+_NVFP4_THRESHOLDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
 
 # ── Random rotation (Hadamard-style, seeded & invertible) ───────────────────
@@ -297,6 +303,73 @@ def fake_quant_ternary(w: Tensor, group_size: int = 64) -> Tensor:
     return w + (wq - w).detach()
 
 
+def _e2m1_encode_nibbles(x: Tensor) -> Tensor:
+    """Quantise float32 tensor in `[-6, 6]` to 4-bit FP4 E2M1 nibbles (`0..15`).
+
+    Bit 3 is sign (`1` for negative); bits 0..2 index `_NVFP4_MAG_VALUES`
+    with round-to-nearest-even at midpoints (`0.25->0`, `0.75->1`, `1.25->1`,
+    `1.75->2`, `2.5->2`, `3.5->4`, `5.0->4`).
+    """
+    neg = x < 0
+    ax = x.abs().clamp_max(NVFP4_MAX)
+    # Round-to-nearest-even: odd-index levels (0.5, 1.5, 3.0) take strict `>`
+    # on their lower tie and `>=` on their upper tie so exact ties round to even.
+    idx = torch.zeros_like(ax, dtype=torch.uint8)
+    idx = idx + (ax > 0.25).to(torch.uint8)    # 0.0 <-> 0.5 (tie -> 0.0, idx 0 even)
+    idx = idx + (ax >= 0.75).to(torch.uint8)   # 0.5 <-> 1.0 (tie -> 1.0, idx 2 even)
+    idx = idx + (ax > 1.25).to(torch.uint8)    # 1.0 <-> 1.5 (tie -> 1.0, idx 2 even)
+    idx = idx + (ax >= 1.75).to(torch.uint8)   # 1.5 <-> 2.0 (tie -> 2.0, idx 4 even)
+    idx = idx + (ax > 2.5).to(torch.uint8)     # 2.0 <-> 3.0 (tie -> 2.0, idx 4 even)
+    idx = idx + (ax >= 3.5).to(torch.uint8)    # 3.0 <-> 4.0 (tie -> 4.0, idx 6 even)
+    idx = idx + (ax > 5.0).to(torch.uint8)     # 4.0 <-> 6.0 (tie -> 4.0, idx 6 even)
+    return idx | (neg.to(torch.uint8) << 3)
+
+
+def _e2m1_decode_nibbles(nibbles: Tensor) -> Tensor:
+    """Decode `uint8` E2M1 nibbles (`0..15`) to float32 values in `[-6, 6]`."""
+    lut = torch.tensor(
+        _NVFP4_MAG_VALUES, device=nibbles.device, dtype=torch.float32,
+    )
+    mag = lut[(nibbles & 0x07).long()]
+    sign = torch.where((nibbles & 0x08) != 0, -1.0, 1.0)
+    return mag * sign
+
+
+def pack_u4_nibbles(nibbles: Tensor) -> Tensor:
+    """Pack unsigned 4-bit nibbles (`0..15`, even last dim) into `uint8`."""
+    if nibbles.shape[-1] % 2 != 0:
+        raise ValueError(
+            f"pack_u4_nibbles needs an even last dim, got {nibbles.shape[-1]}"
+        )
+    n = nibbles.to(torch.uint8) & 0x0F
+    return (n[..., 0::2] | (n[..., 1::2] << 4)).to(torch.uint8)
+
+
+def unpack_u4_nibbles(packed: Tensor, last_dim: int) -> Tensor:
+    """Inverse of `pack_u4_nibbles`. Returns `uint8` nibbles in `0..15`."""
+    low = packed & 0x0F
+    high = (packed >> 4) & 0x0F
+    out = torch.stack([low, high], dim=-1).reshape(*packed.shape[:-1], -1)
+    return out[..., :last_dim]
+
+
+def fake_quant_nvfp4(w: Tensor, group_size: int = 16) -> Tensor:
+    """Blackwell NVFP4 fake quantisation (`E2M1` + 16-elem `E4M3` micro-block
+    scales + fp32 tensor scale) with Straight-Through Estimator."""
+    wf = w.float()
+    g, orig_in = _group_pad(wf, group_size)
+    global_amax = wf.abs().amax().clamp_min(1e-12)
+    s_global = global_amax / (NVFP4_MAX * NVFP4_E4M3_MAX)
+    block_amax = g.abs().amax(dim=-1, keepdim=True)
+    s_block_raw = (block_amax / NVFP4_MAX) / s_global
+    s_block_fp8 = s_block_raw.clamp(0.0, NVFP4_E4M3_MAX).to(torch.float8_e4m3fn)
+    eff_scale = (s_block_fp8.float() * s_global).clamp_min(1e-12)
+    nibbles = _e2m1_encode_nibbles(g / eff_scale)
+    gq = _e2m1_decode_nibbles(nibbles) * eff_scale
+    wq = gq.reshape(w.shape[0], -1)[:, :orig_in].to(w.dtype)
+    return w + (wq - w).detach()
+
+
 def pack_ternary_2bit(codes: Tensor) -> Tensor:
     """Pack ternary `int8` codes in `{-1, 0, +1}` into `uint8` (4 values/byte)."""
     last = codes.shape[-1]
@@ -363,6 +436,28 @@ def quantize_weight_tensor(
             "shape": (out_f, in_f),
             "group_size": group_size,
         }
+    if scheme == "nvfp4_g16":
+        gs = 16
+        g, _ = _group_pad(wf, gs)
+        global_amax = wf.abs().amax().clamp_min(1e-12)
+        s_global = global_amax / (NVFP4_MAX * NVFP4_E4M3_MAX)
+        block_amax = g.abs().amax(dim=-1, keepdim=True)
+        s_block_fp8 = (
+            ((block_amax / NVFP4_MAX) / s_global)
+            .clamp(0.0, NVFP4_E4M3_MAX)
+            .to(torch.float8_e4m3fn)
+        )
+        eff_scale = (s_block_fp8.float() * s_global).clamp_min(1e-12)
+        nibbles = _e2m1_encode_nibbles(g / eff_scale)
+        packed = pack_u4_nibbles(nibbles.reshape(out_f, -1))
+        return {
+            "scheme": scheme,
+            "data": packed,
+            "scale": s_block_fp8.squeeze(-1),
+            "tensor_scale": s_global.reshape(1).to(torch.float32),
+            "shape": (out_f, in_f),
+            "group_size": gs,
+        }
     raise ValueError(f"Unknown quantisation scheme: {scheme!r}")
 
 
@@ -375,6 +470,12 @@ def dequantize_weight_tensor(entry: dict[str, Any]) -> Tensor:
         return entry["data"].float() * scale.unsqueeze(-1)
     gs = int(entry["group_size"])
     padded_in = ((in_f + gs - 1) // gs) * gs
+    if scheme == "nvfp4_g16":
+        nibbles = unpack_u4_nibbles(entry["data"], padded_in)
+        vals = _e2m1_decode_nibbles(nibbles)
+        t_scale = entry["tensor_scale"].float().reshape(1, 1, 1)
+        g = vals.view(out_f, -1, gs) * (scale.unsqueeze(-1) * t_scale)
+        return g.reshape(out_f, padded_in)[:, :in_f]
     if scheme == "int4_g64":
         codes = unpack_int4(entry["data"], padded_in).float()
     elif scheme == "ternary_g64":
@@ -414,6 +515,8 @@ class QATLinear(nn.Module):
             return fake_quant_group_sym(self.weight, bits=4, group_size=self.group_size)
         if self.scheme == "ternary_g64":
             return fake_quant_ternary(self.weight, group_size=self.group_size)
+        if self.scheme == "nvfp4_g16":
+            return fake_quant_nvfp4(self.weight, group_size=16)
         return self.weight
 
     def forward(self, x: Tensor) -> Tensor:
@@ -426,9 +529,11 @@ def qat_scheme_for_module(name: str, mode: str) -> str | None:
     Routers (`*.moe.router`) and norms ALWAYS stay unquantised (`None`).
       - `mode="q4"`: routed experts -> `int4_g64`; attention + shared expert -> `int8_ch`.
       - `mode="q2"`: routed experts -> `ternary_g64`; attention + shared expert -> `int4_g64`.
+      - `mode="nvfp4"`: routed experts + attention + shared expert -> `nvfp4_g16`
+        (Blackwell E2M1 + 16-elem E4M3 micro-block scales + fp32 tensor scale).
     """
-    if mode not in ("q4", "q2"):
-        raise ValueError(f"mode must be 'q4' or 'q2', got {mode!r}")
+    if mode not in ("q4", "q2", "nvfp4"):
+        raise ValueError(f"mode must be 'q4', 'q2', or 'nvfp4', got {mode!r}")
     if name.endswith(".router") or "mtp_heads" in name:
         return None
     is_routed_expert = ".moe.experts." in name
@@ -436,6 +541,10 @@ def qat_scheme_for_module(name: str, mode: str) -> str | None:
         k in name
         for k in (".q_proj", ".kv_down", ".v_from_k", ".out_proj", ".shared_expert.")
     )
+    if mode == "nvfp4":
+        if is_routed_expert or is_sensitive:
+            return "nvfp4_g16"
+        return None
     if mode == "q4":
         if is_routed_expert:
             return "int4_g64"

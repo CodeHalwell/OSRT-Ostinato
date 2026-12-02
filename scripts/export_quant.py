@@ -77,15 +77,19 @@ def export_quantised_state_dict(
         scale_t = entry["scale"]
         packed_tensors[f"{key}.__qdata"] = data_t
         packed_tensors[f"{key}.__qscale"] = scale_t
+        nbytes = (
+            data_t.numel() * data_t.element_size()
+            + scale_t.numel() * scale_t.element_size()
+        )
+        if "tensor_scale" in entry:
+            tscale_t = entry["tensor_scale"]
+            packed_tensors[f"{key}.__qtensor_scale"] = tscale_t
+            nbytes += tscale_t.numel() * tscale_t.element_size()
         layer_meta[key] = {
             "scheme": scheme,
             "shape": list(entry["shape"]),
             "group_size": int(entry["group_size"]),
         }
-        nbytes = (
-            data_t.numel() * data_t.element_size()
-            + scale_t.numel() * scale_t.element_size()
-        )
         bytes_by_scheme[scheme] = bytes_by_scheme.get(scheme, 0) + nbytes
 
         recon = dequantize_weight_tensor(entry)
@@ -125,9 +129,12 @@ def dequantise_exported_state_dict(
             "data": packed_tensors[f"{key}.__qdata"],
             "scale": packed_tensors[f"{key}.__qscale"],
         }
+        ts_key = f"{key}.__qtensor_scale"
+        if ts_key in packed_tensors:
+            entry["tensor_scale"] = packed_tensors[ts_key]
         out[key] = dequantize_weight_tensor(entry)
     for key, val in packed_tensors.items():
-        if key.endswith((".__qdata", ".__qscale")):
+        if key.endswith((".__qdata", ".__qscale", ".__qtensor_scale")):
             continue
         out[key] = val
     return out
@@ -136,7 +143,7 @@ def dequantise_exported_state_dict(
 def main() -> None:
     p = argparse.ArgumentParser(description="Export packed Q4/Q2 OSRT weights.")
     p.add_argument("--ckpt", type=str, required=True)
-    p.add_argument("--mode", type=str, default="q4", choices=("q4", "q2"))
+    p.add_argument("--mode", type=str, default="q4", choices=("q4", "q2", "nvfp4"))
     p.add_argument("--group-size", type=int, default=64)
     p.add_argument("--out-dir", type=str, required=True)
     args = p.parse_args()

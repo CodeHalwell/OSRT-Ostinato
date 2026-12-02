@@ -106,7 +106,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="QAT-KD trainer for OSRT-Ostinato v7.")
     p.add_argument("--ckpt", type=str, required=True)
     p.add_argument("--tokenizer-path", type=str, default=str(REPO_ROOT / "tokenizer"))
-    p.add_argument("--mode", type=str, default="q4", choices=("q4", "q2"))
+    p.add_argument("--mode", type=str, default="q4", choices=("q4", "q2", "nvfp4"))
     p.add_argument("--group-size", type=int, default=64)
     p.add_argument("--steps", type=int, default=1000)
     p.add_argument("--warmup-steps", type=int, default=50)

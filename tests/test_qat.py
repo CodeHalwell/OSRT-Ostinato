@@ -137,3 +137,51 @@ def test_export_quant_q4_and_q2_shrinks_footprint_and_roundtrips() -> None:
     rebuilt = dequantise_exported_state_dict(packed_q4, man_q4)
     assert "model.blocks.0.moe.experts.0.w_gate.weight" in rebuilt
     assert rebuilt["model.blocks.0.moe.experts.0.w_gate.weight"].shape == (64, 64)
+
+
+def test_nvfp4_ste_quantise_export_and_safetensors_roundtrip(tmp_path) -> None:
+    from osrt.quant import fake_quant_nvfp4
+
+    torch.manual_seed(7)
+    w = torch.randn(32, 128, requires_grad=True)
+    y = fake_quant_nvfp4(w, group_size=16).sum()
+    y.backward()
+    assert w.grad is not None and torch.allclose(w.grad, torch.ones_like(w))
+
+    # NVFP4 (E2M1 + 16-elem E4M3 micro-scales) should beat or match int4_g64 error
+    e_fp4 = quantize_weight_tensor(w.detach(), scheme="nvfp4_g16", group_size=16)
+    assert e_fp4["data"].dtype == torch.uint8
+    assert e_fp4["scale"].dtype == torch.float8_e4m3fn
+    assert e_fp4["tensor_scale"].dtype == torch.float32
+    recon = dequantize_weight_tensor(e_fp4)
+    rel_fp4 = ((w.detach() - recon).norm() / w.detach().norm()).item()
+    assert rel_fp4 < 0.14, rel_fp4
+
+    # Full model QAT attachment + export + safetensors roundtrip
+    cfg = _tiny_cfg()
+    model = OSRTForCausalLM(cfg)
+    counts = attach_qat_wrappers(model, mode="nvfp4")
+    assert counts["nvfp4_g16"] == 2 * (4 * 3 + 4 + 3)
+    for blk in model.model.blocks:
+        assert not isinstance(blk.moe.router, QATLinear)
+
+    sd = model.state_dict()
+    packed, man = export_quantised_state_dict(sd, mode="nvfp4")
+    assert "nvfp4_g16" in man["mb_by_scheme"]
+    rebuilt = dequantise_exported_state_dict(packed, man)
+    assert torch.allclose(
+        rebuilt["model.blocks.0.q_proj.weight"],
+        dequantize_weight_tensor(
+            quantize_weight_tensor(sd["model.blocks.0.q_proj.weight"], scheme="nvfp4_g16")
+        ),
+    )
+
+    from safetensors.torch import load_file, save_file
+    sf_path = tmp_path / "nvfp4.safetensors"
+    save_file(packed, str(sf_path))
+    reloaded = load_file(str(sf_path))
+    rebuilt_sf = dequantise_exported_state_dict(reloaded, man)
+    assert torch.equal(
+        rebuilt_sf["model.blocks.0.moe.experts.0.w_gate.weight"],
+        rebuilt["model.blocks.0.moe.experts.0.w_gate.weight"],
+    )
