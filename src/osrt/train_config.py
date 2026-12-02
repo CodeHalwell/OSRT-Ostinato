@@ -1301,9 +1301,9 @@ class FullSFTV2Config(FullSFTConfig):
             "batch_size": 3,
             "grad_accum_steps": 11,
             "datasets": [
-                # 1. System-Conditioned General, Multi-Turn IF & Length Control (0.15)
+                # 1. System-Conditioned General, Multi-Turn IF & Length Control (0.13)
                 dict(name="dolci-instruct", hf_id="allenai/Dolci-Instruct-SFT",
-                     format="sft", weight=0.06, max_tokens=8192, skip=500),
+                     format="sft", weight=0.04, max_tokens=8192, skip=500),
                 dict(name="nemotron-if-chat-v4-len",
                      hf_id="nvidia/Nemotron-SFT-Instruction-Following-Chat-v4",
                      jsonl_files="data/instruction_following_for_response_length_control.jsonl",
@@ -1318,20 +1318,15 @@ class FullSFTV2Config(FullSFTConfig):
                      format="sft", weight=0.03, max_tokens=8192, skip=500),
                 # 2. Long-Context & Co-Resident Long-Output Generation (0.13)
                 dict(name="longwriter-6k", hf_id="zai-org/LongWriter-6k",
-                     format="sft", weight=0.04, max_tokens=8192,
+                     format="sft", weight=0.05, max_tokens=8192,
                      no_split_pack=True, skip=200),
                 dict(name="longcite-45k", hf_id="zai-org/LongCite-45k",
-                     format="sft", weight=0.03, max_tokens=8192,
+                     format="sft", weight=0.04, max_tokens=8192,
                      no_split_pack=True, skip=200),
                 dict(name="nemotron-long-transduction",
                      hf_id="nvidia/Nemotron-SFT-Long-Context-Transduction-v1",
-                     format="sft", weight=0.03, max_tokens=8192,
+                     format="sft", weight=0.04, max_tokens=8192,
                      no_split_pack=True, skip=200),
-                dict(name="nemotron-long-pg19",
-                     hf_id="nvidia/Nemotron-SFT-Long-Context-Translation-PG19-v1",
-                     jsonl_files="data/train.jsonl",
-                     format="sft", weight=0.03, max_tokens=8192,
-                     no_split_pack=True, skip=100),
                 # 3. Multi-Turn Agentic, SWE Harness, Tool Use & Restraint (0.18)
                 dict(name="when2call-sft", hf_id="nvidia/When2Call",
                      hf_config="train_sft",
@@ -1364,6 +1359,11 @@ class FullSFTV2Config(FullSFTConfig):
                      hf_id="nvidia/Nemotron-Terminal-Corpus",
                      hf_config="skill_based_easy",
                      format="sft", weight=0.02, max_tokens=8192, skip=200),
+                dict(name="local-agent-traces",
+                     hf_id="HallD/osrt-local-agent-traces-v1",
+                     jsonl_files="local_agent_traces.jsonl",
+                     format="sft", weight=0.02, max_tokens=8192,
+                     no_split_pack=True, skip=2),
                 # 4. Concise Code & SQL (0.13)
                 dict(name="opencodeinstruct", hf_id="nvidia/OpenCodeInstruct",
                      format="sft", weight=0.07, max_tokens=4096, skip=500,
@@ -1648,6 +1648,7 @@ class FullSFTLongConfig(FullSFTV2Config):
                             "nemotron-long-pg19",
                             "nemotron-agentic-v4-knowledge",
                             "open-swe-traces",
+                            "local-agent-traces",
                         }
                         else d.get("max_tokens", 8192)
                     ),
