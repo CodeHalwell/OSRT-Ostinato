@@ -323,3 +323,45 @@ def test_eval_long_context_builders_and_scorers() -> None:
     assert rep["distinct_ngram_ratio"] < 0.2
     clean = ngram_repetition_metrics(" ".join(f"w{i}" for i in range(40)), n=5)
     assert clean["distinct_ngram_ratio"] == 1.0
+
+
+def test_sw_block_mask_analytical_matches_create_block_mask_and_scales_to_256k() -> None:
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    from osrt.model import _get_sw_block_mask
+
+    for seq_len, window in ((1000, 300), (2048, 512)):
+        ref = create_block_mask(
+            lambda b, h, q, k, _w=window: (q >= k) & ((q - k) < _w),
+            B=None, H=None, Q_LEN=seq_len, KV_LEN=seq_len, device="cpu",
+        )
+        got = _get_sw_block_mask(seq_len, seq_len, window, torch.device("cpu"))
+        assert torch.equal(got.kv_num_blocks, ref.kv_num_blocks)
+        assert torch.equal(got.full_kv_num_blocks, ref.full_kv_num_blocks)
+        assert torch.equal(got.q_num_blocks, ref.q_num_blocks)
+        assert torch.equal(got.full_q_num_blocks, ref.full_q_num_blocks)
+        for r in range(ref.kv_num_blocks.shape[-1]):
+            c_p = int(ref.kv_num_blocks[0, 0, r])
+            assert torch.equal(got.kv_indices[0, 0, r, :c_p], ref.kv_indices[0, 0, r, :c_p])
+            c_f = int(ref.full_kv_num_blocks[0, 0, r])
+            assert torch.equal(
+                got.full_kv_indices[0, 0, r, :c_f], ref.full_kv_indices[0, 0, r, :c_f],
+            )
+
+    # 256K block mask builds in ~64 MB (never materialising a 512 GiB S x S grid)
+    bm_256k = _get_sw_block_mask(262_144, 262_144, 8192, torch.device("cpu"))
+    nbytes = sum(
+        t.numel() * t.element_size()
+        for t in (
+            bm_256k.kv_num_blocks,
+            bm_256k.kv_indices,
+            bm_256k.full_kv_num_blocks,
+            bm_256k.full_kv_indices,
+            bm_256k.q_num_blocks,
+            bm_256k.q_indices,
+            bm_256k.full_q_num_blocks,
+            bm_256k.full_q_indices,
+        )
+        if t is not None
+    )
+    assert nbytes < 100 * 1024 * 1024

@@ -1609,8 +1609,13 @@ _COMPILED_FLEX_ATTN = None
 def _get_sw_block_mask(
     seq_len: int, total_len: int, window: int, device: torch.device,
 ):
-    """Build and cache a FlexAttention BlockMask outside Dynamo tracing."""
-    from torch.nn.attention.flex_attention import create_block_mask
+    """Build and cache a FlexAttention BlockMask outside Dynamo tracing.
+
+    Uses an exact O((S/128)^2) analytical `BlockMask.from_kv_blocks` builder
+    when `seq_len == total_len` (~64 MB at S=262,144 instead of 512 GiB from
+    eager `create_block_mask` materialising an S x S grid).
+    """
+    from torch.nn.attention.flex_attention import BlockMask, create_block_mask
 
     key = (seq_len, total_len, window, str(device))
     bmask = _SW_BLOCK_MASK_CACHE.get(key)
@@ -1618,10 +1623,56 @@ def _get_sw_block_mask(
         def _sw_mask(b, h, q_idx, kv_idx, _w=window):
             return (q_idx >= kv_idx) & ((q_idx - kv_idx) < _w)
 
-        bmask = create_block_mask(
-            _sw_mask, B=None, H=None, Q_LEN=seq_len, KV_LEN=total_len,
-            device=device,
-        )
+        if seq_len == total_len:
+            block_size = 128
+            nb = (seq_len + block_size - 1) // block_size
+            idx = torch.arange(nb, device=device, dtype=torch.int64)
+            q_lo = (idx * block_size).unsqueeze(1)
+            q_hi = (q_lo + block_size - 1).clamp_max(seq_len - 1)
+            k_lo = (idx * block_size).unsqueeze(0)
+            k_hi = (k_lo + block_size - 1).clamp_max(seq_len - 1)
+
+            any_valid = (q_hi >= k_lo) & ((q_lo - k_hi) < window)
+            q_full_in = (q_lo + block_size) <= seq_len
+            k_full_in = (k_lo + block_size) <= seq_len
+            all_valid = (
+                (q_lo >= k_hi)
+                & ((q_hi - k_lo) < window)
+                & q_full_in
+                & k_full_in
+            )
+            partial = any_valid & ~all_valid
+            col = torch.arange(nb, device=device, dtype=torch.int32).unsqueeze(0)
+
+            def _pack(mask_2d: Tensor) -> tuple[Tensor, Tensor]:
+                counts = mask_2d.sum(dim=-1, dtype=torch.int32)
+                order = torch.argsort(
+                    mask_2d.to(torch.int8), dim=-1, descending=True, stable=True,
+                ).to(torch.int32)
+                indices = torch.where(
+                    col < counts.unsqueeze(1), order, torch.zeros_like(order),
+                )
+                return counts.view(1, 1, nb), indices.view(1, 1, nb, nb)
+
+            kv_num, kv_idx = _pack(partial)
+            full_num, full_idx = _pack(all_valid)
+            bmask = BlockMask.from_kv_blocks(
+                kv_num_blocks=kv_num,
+                kv_indices=kv_idx,
+                full_kv_num_blocks=full_num,
+                full_kv_indices=full_idx,
+                BLOCK_SIZE=block_size,
+                mask_mod=_sw_mask,
+                seq_lengths=(seq_len, seq_len),
+                compute_q_blocks=True,
+            )
+        else:
+            bmask = create_block_mask(
+                _sw_mask, B=None, H=None, Q_LEN=seq_len, KV_LEN=total_len,
+                device=device, _compile=True,
+            )
+        if len(_SW_BLOCK_MASK_CACHE) >= 4:
+            _SW_BLOCK_MASK_CACHE.clear()
         _SW_BLOCK_MASK_CACHE[key] = bmask
     log_key = (seq_len, window)
     if log_key not in _SW_LOGGED:
