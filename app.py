@@ -808,31 +808,116 @@ rlvr_image = (
     volumes={"/vol": vol},
     secrets=[modal.Secret.from_name("hf-secret")],
 )
+def run_soup(
+    hf_repo: str,
+    ckpts: str,
+    sft_eval: bool = True,
+    push: bool = True,
+    eval_steps: int = 20,
+) -> dict:
+    """Average checkpoints from an HF repo, score constituents + soup on
+    FineWeb (+ optional 64K SFT holdout), push soup/<name>.pt, and return
+    results + best checkpoint filename."""
+    import os
+    import subprocess
+    import sys
+
+    import torch
+
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    local_dir = "/tmp/soup_work"
+    os.makedirs(local_dir, exist_ok=True)
+    cmd = [
+        sys.executable,
+        "/root/scripts/soup.py",
+        "--repo", hf_repo,
+        "--ckpts", ckpts,
+        "--tokenizer", "/root/tokenizer",
+        "--local-dir", local_dir,
+        "--eval-steps", str(eval_steps),
+    ]
+    if sft_eval:
+        cmd.append("--sft-eval")
+    if push:
+        cmd.append("--push")
+    env = {**os.environ, "PYTHONPATH": "/root/src:/root"}
+    subprocess.run(cmd, env=env, check=True)
+
+    soup_files = sorted(
+        f for f in os.listdir(local_dir) if f.startswith("osrt_soup_") and f.endswith(".pt")
+    )
+    if not soup_files:
+        raise RuntimeError(f"soup.py did not produce osrt_soup_*.pt in {local_dir}")
+    soup_name = soup_files[-1]
+    ck = torch.load(
+        os.path.join(local_dir, soup_name), map_location="cpu", weights_only=False,
+    )
+    heldout = ck.get("heldout") or {}
+    metric_key = "sft_holdout_loss" if sft_eval else "fineweb_loss"
+    ranked = sorted(
+        ((name, vals) for name, vals in heldout.items() if metric_key in vals),
+        key=lambda kv: kv[1][metric_key],
+    )
+    winner = ranked[0][0] if ranked else soup_name
+    winner_repo_path = f"soup/{winner}" if winner == soup_name else winner
+    return {
+        "hf_repo": hf_repo,
+        "soup_file": f"soup/{soup_name}",
+        "winner": winner,
+        "winner_repo_path": winner_repo_path,
+        "metric": metric_key,
+        "heldout": heldout,
+    }
+
+
+@app.function(
+    gpu=TRUNK_GPU,
+    timeout=4 * 3600,
+    volumes={"/vol": vol},
+    secrets=[modal.Secret.from_name("hf-secret")],
+)
 def run_eval_long_ctx(
     init_hf_repo: str,
     init_hf_file: str,
-    lengths: str = "4096,32768,131072",
-    max_pos: int = 131_072,
-    yarn_factor: float = 16.0,
-    loop_sliding_window: int = 8192,
+    lengths: str = "4096,32768,65536,131072,262144",
+    max_pos: int = 0,
+    yarn_factor: float = 0.0,
+    loop_sliding_window: int = 0,
     kv_quant: str = "",
-    longwriter_tokens: int = 0,
+    longwriter_tokens: int = 4096,
+    n_per_task: int = 25,
+    chat_format: bool = True,
+    run_weaknesses: bool = False,
+    upload_hf_repo: str = "",
 ) -> dict:
-    """Run synthetic RULER + LongWriter eval directly on Modal B200."""
+    """Run RULER + LongWriter (and optional weakness suite) directly on Modal B200."""
     import json
     import os
     import subprocess
     import sys
 
-    from huggingface_hub import hf_hub_download
+    from huggingface_hub import HfApi, hf_hub_download
 
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     ckpt_path = hf_hub_download(
         init_hf_repo, init_hf_file, local_dir="/root/eval_ckpt",
     )
     out_json = "/tmp/eval_long_ctx.json"
-    rope_scaling = (
-        {
+    cmd = [
+        sys.executable,
+        "/root/scripts/eval_long_context.py",
+        "--ckpt", ckpt_path,
+        "--tokenizer-path", "/root/tokenizer",
+        "--lengths", lengths,
+        "--n-per-task", str(n_per_task),
+        "--out-json", out_json,
+    ]
+    if chat_format:
+        cmd.append("--chat-format")
+    if max_pos > 0:
+        cmd.extend(["--max-pos", str(max_pos)])
+    if yarn_factor > 1.0:
+        rope_scaling = {
             "type": "yarn",
             "factor": yarn_factor,
             "original_max_position_embeddings": 8192,
@@ -840,21 +925,6 @@ def run_eval_long_ctx(
             "beta_slow": 1.0,
             "mscale": 1.0,
         }
-        if yarn_factor > 1.0
-        else None
-    )
-    cmd = [
-        sys.executable,
-        "/root/scripts/eval_long_context.py",
-        "--ckpt", ckpt_path,
-        "--tokenizer-path", "/root/tokenizer",
-        "--lengths", lengths,
-        "--max-pos", str(max_pos),
-        "--rope-theta", "10000",
-        "--attn-mscale", "1.0",
-        "--out-json", out_json,
-    ]
-    if rope_scaling is not None:
         cmd.extend(["--rope-scaling-json", json.dumps(rope_scaling)])
     if loop_sliding_window > 0:
         cmd.extend(["--loop-sliding-window", str(loop_sliding_window)])
@@ -866,7 +936,51 @@ def run_eval_long_ctx(
     env = {**os.environ, "PYTHONPATH": "/root/src:/root"}
     subprocess.run(cmd, env=env, check=True)
     with open(out_json, encoding="utf-8") as fh:
-        return json.load(fh)
+        result = json.load(fh)
+
+    stem = os.path.splitext(os.path.basename(init_hf_file))[0]
+    target_repo = upload_hf_repo or init_hf_repo
+    api = HfApi()
+    if target_repo:
+        api.upload_file(
+            path_or_fileobj=out_json,
+            path_in_repo=f"evals/long_ctx_{stem}.json",
+            repo_id=target_repo,
+            repo_type="model",
+            commit_message=f"Add long-context eval for {init_hf_file}",
+        )
+
+    if run_weaknesses:
+        weak_json = "/tmp/eval_weaknesses.json"
+        subprocess.run(
+            [
+                sys.executable,
+                "/root/scripts/eval_weaknesses.py",
+                "--ckpt", ckpt_path,
+                "--tokenizer", "/root/tokenizer",
+                "--device", "cuda",
+                "--out", weak_json,
+            ],
+            env=env,
+            check=True,
+        )
+        with open(weak_json, encoding="utf-8") as fh:
+            weak_res = json.load(fh)
+        result["weaknesses"] = {
+            "pass_rate": weak_res.get("pass_rate"),
+            "passed": weak_res.get("passed"),
+            "total": weak_res.get("total"),
+            "categories": weak_res.get("categories"),
+        }
+        if target_repo:
+            api.upload_file(
+                path_or_fileobj=weak_json,
+                path_in_repo=f"evals/weaknesses_{stem}.json",
+                repo_id=target_repo,
+                repo_type="model",
+                commit_message=f"Add weakness eval for {init_hf_file}",
+            )
+    return result
 
 
 @app.function(
@@ -1035,6 +1149,7 @@ def run_qat(
                 "--group-size", str(group_size),
                 "--steps", str(steps),
                 "--out-dir", out_dir,
+                "--hf-repo", target_repo,
             ],
             env=env,
             check=True,
@@ -1090,10 +1205,14 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          stage_config: str = "", init_hf_repo: str = "", init_hf_file: str = "",
          stage_steps: int = 0, stage_stop_step: int = 0,
          stage_require_resume: bool = False,
-         eval_long_ctx: bool = False, eval_lengths: str = "4096,32768,131072",
-         eval_max_pos: int = 131_072, eval_yarn_factor: float = 16.0,
-         eval_window: int = 8192, eval_kv_quant: str = "",
-         eval_longwriter: int = 0,
+         soup_run: bool = False, soup_ckpts: str = "",
+         soup_sft_eval: bool = True, soup_push: bool = True,
+         eval_long_ctx: bool = False,
+         eval_lengths: str = "4096,32768,65536,131072,262144",
+         eval_max_pos: int = 0, eval_yarn_factor: float = 0.0,
+         eval_window: int = 0, eval_kv_quant: str = "",
+         eval_longwriter: int = 4096, eval_n_per_task: int = 25,
+         eval_chat_format: bool = True, eval_weaknesses: bool = False,
          rlvr_run: bool = False, rlvr_steps: int = 1500,
          rlvr_group_size: int = 8, rlvr_prompts: int = 4,
          rlvr_use_vllm: bool = True, rlvr_vllm_gpu_util: float = 0.35,
@@ -1105,10 +1224,17 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
     --eval-long-ctx, --rlvr-run, --vision-stage align|sft, --qat-mode q4|q2,
     --midtrain-v5-run, --trunk-run (the run), --sanity (30-step gate), or one
     ladder --arm (a, b, c, dense, hra, g4)."""
+    if soup_run:
+        res = run_soup.remote(
+            hf_repo, soup_ckpts, soup_sft_eval, soup_push,
+        )
+        print(res)
+        return
     if eval_long_ctx:
         res = run_eval_long_ctx.remote(
             init_hf_repo, init_hf_file, eval_lengths, eval_max_pos,
             eval_yarn_factor, eval_window, eval_kv_quant, eval_longwriter,
+            eval_n_per_task, eval_chat_format, eval_weaknesses, hf_repo,
         )
         print(res)
         return

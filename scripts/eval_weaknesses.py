@@ -43,9 +43,11 @@ from osrt.chat_format import (
     encode_with_markers,
     render_chat,
 )
+from osrt.config import OSRTConfig
 from osrt.model import OSRTForCausalLM
 from osrt.presets import build_config
 from osrt.tokenizer_contract import validate_tokenizer_contract
+from osrt.train import load_model_state_or_raise
 
 DEFAULT_HF_REPO = "HallD/OSRT-Ostinato-full-sft-40k"
 DEFAULT_CKPT_DIR = Path("./checkpoints/full_sft_40k")
@@ -80,7 +82,15 @@ def _ensure_checkpoint(ckpt_path: str | None, hf_repo: str) -> Path:
         hf_hub_download(repo_id=hf_repo, filename=FULL_FILENAME, local_dir=str(DEFAULT_CKPT_DIR))
     ck = torch.load(full, map_location="cpu", weights_only=False)
     sd = {k: (v.to(torch.bfloat16) if v.is_floating_point() else v) for k, v in ck["model_state_dict"].items()}
-    torch.save({"step": ck.get("step", 2000), "model_shape": ck.get("model_shape"), "model_state_dict": sd}, slim)
+    torch.save(
+        {
+            "step": ck.get("step", 2000),
+            "config": ck.get("config"),
+            "model_shape": ck.get("model_shape"),
+            "model_state_dict": sd,
+        },
+        slim,
+    )
     del ck, sd
     return slim
 
@@ -976,17 +986,32 @@ def run_suite(
 
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     step = ck.get("step", 2000)
-    legacy_gates = bool((ck.get("model_shape") or {}).get("router_bias_in_gates", True))
-    cfg = build_config(
-        vocab_size=padded,
-        real_vocab_size=real,
-        bos_token_id=tok.bos_token_id,
-        eos_token_id=tok.eos_token_id,
-        pad_token_id=tok.pad_token_id,
-        router_bias_in_gates=legacy_gates,
-    )
+    saved_cfg = ck.get("config")
+    if isinstance(saved_cfg, dict) and saved_cfg:
+        cfg = OSRTConfig.from_dict(saved_cfg)
+    else:
+        shape = ck.get("model_shape") or {}
+        legacy_gates = bool(shape.get("router_bias_in_gates", True))
+        cfg = build_config(
+            vocab_size=padded,
+            real_vocab_size=real,
+            bos_token_id=tok.bos_token_id,
+            eos_token_id=tok.eos_token_id,
+            pad_token_id=tok.pad_token_id,
+            router_bias_in_gates=legacy_gates,
+            max_position_embeddings=int(shape.get("max_position_embeddings", 8192)),
+            rope_theta=float(shape.get("rope_theta", 10_000.0)),
+            rope_scaling=shape.get("rope_scaling"),
+            attn_mscale=float(shape.get("attn_mscale", 1.0)),
+            loop_sliding_window=shape.get("loop_sliding_window"),
+        )
     model = OSRTForCausalLM(cfg)
-    model.load_state_dict(ck.get("model_state_dict", ck), strict=False)
+    load_model_state_or_raise(
+        model,
+        ck.get("model_state_dict", ck),
+        context=f"weakness eval {ckpt_path}",
+        allow_rope_recompute=True,
+    )
     del ck
     model = model.to(device, dtype=dtype).eval()
     model.optimize_for_inference(compile_model=(device.type == "cuda"), reduce_overhead=False)
