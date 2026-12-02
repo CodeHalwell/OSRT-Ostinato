@@ -68,6 +68,28 @@ def test_format_sft_accepts_every_layout_and_normalises_assistant_only():
     assert om == f"{USER}p{ASSISTANT}s{END_TURN}"
     assert format_sft({"text": "plain"}) == ""
     assert format_sft({"messages": [{"role": "tool", "content": "x"}]}) == ""
+    # String-serialised OpenAI tool_calls arguments (Nemotron-Agentic-v4, Open-SWE-Traces)
+    # must be deserialised to JSON objects rather than double-escaped strings.
+    tc_out = format_sft({
+        "messages": [
+            {"role": "user", "content": "Check weather"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": '{"location": "London"}',
+                        },
+                    }
+                ],
+            },
+        ]
+    })
+    assert '"arguments": {"location": "London"}' in tc_out
+    assert '\\"location\\"' not in tc_out
 
 
 def test_deferred_no_split_pack_avoids_mid_window_eos_waste(tmp_path):

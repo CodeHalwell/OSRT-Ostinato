@@ -162,7 +162,29 @@ def _as_messages(example: dict) -> tuple[list[dict], list[dict] | str | None] | 
                     role, content = _normalise_hermes_xml(role, content)
                 entry: dict = {"role": role, "content": content}
                 if "tool_calls" in m and m["tool_calls"] is not None:
-                    entry["tool_calls"] = m["tool_calls"]
+                    raw_tcs = _parse_json_maybe(m["tool_calls"])
+                    if isinstance(raw_tcs, list):
+                        norm_tcs = []
+                        for tc in raw_tcs:
+                            if not isinstance(tc, dict):
+                                norm_tcs.append(tc)
+                                continue
+                            tc_copy = dict(tc)
+                            if isinstance(tc_copy.get("function"), dict):
+                                fn_copy = dict(tc_copy["function"])
+                                if isinstance(fn_copy.get("arguments"), str):
+                                    fn_copy["arguments"] = _parse_json_maybe(
+                                        fn_copy["arguments"],
+                                    )
+                                tc_copy["function"] = fn_copy
+                            elif isinstance(tc_copy.get("arguments"), str):
+                                tc_copy["arguments"] = _parse_json_maybe(
+                                    tc_copy["arguments"],
+                                )
+                            norm_tcs.append(tc_copy)
+                        entry["tool_calls"] = norm_tcs
+                    else:
+                        entry["tool_calls"] = raw_tcs
                 msgs.append(entry)
             return msgs, top_tools
 
