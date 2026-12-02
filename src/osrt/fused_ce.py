@@ -28,6 +28,7 @@ from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
 
+@torch.compiler.disable
 def fused_linear_cross_entropy(
     hidden: Tensor,
     weight: Tensor,
