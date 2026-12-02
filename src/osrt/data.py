@@ -37,7 +37,13 @@ from torch import Tensor
 from torch.utils.data import DataLoader, IterableDataset
 from transformers import AutoTokenizer
 
-from osrt.chat_format import encode_with_markers, render_chat
+from osrt.chat_format import encode_chat_messages, encode_with_markers, render_chat
+
+# Message-level SFT parsers (populated by `osrt.sft_data`) so `process_row`
+# encodes structured chat messages via `encode_chat_messages` (preventing
+# literal `<|assistant|>` / `<|end_of_text|>` inside tool/user bodies from
+# turning on assistant supervision or splitting packed documents).
+FORMAT_MSG_SFT: dict = {}
 
 # ── Custom text extractors (the `format=` key) ─────────────────────────
 # Used only when a dataset config sets `format=<key>`. Default (no format
@@ -638,19 +644,43 @@ def process_row(
                              TypeError(f"row is {type(example).__name__}, not dict"))
         if not row_passes(ds_cfg, example, rng):
             return RowResult(None, "filter", path, "")
-        if fn is not None:
-            text = fn(example, state)
+        msg_fn = FORMAT_MSG_SFT.get(fmt) if fmt else None
+        if msg_fn is not None:
+            parsed = msg_fn(example, state)
+            if not parsed:
+                return RowResult(None, "empty", path, "")
+            msgs, tools = parsed
+            max_think = ds_cfg.get("max_think_tokens")
+            if max_think:
+                for m in msgs:
+                    role = str(m.get("role", "")).strip().lower()
+                    content = m.get("content")
+                    if (
+                        role in ("assistant", "gpt", "model")
+                        and isinstance(content, str)
+                        and "<|think|>" in content
+                    ):
+                        for tm in _THINK_SPAN_RE.finditer(content):
+                            if len(encode_with_markers(tok, tm.group(1))) > max_think:
+                                return RowResult(None, "max_think_tokens", path, "")
+            tokens = encode_chat_messages(tok, msgs, tools=tools)
+            if not tokens:
+                return RowResult(None, "empty", path, "")
+            text = ""
         else:
-            text, branch = _extract_text(example)
-            path = f"extract:{branch}"
-        if not isinstance(text, str) or not text.strip():
-            return RowResult(None, "empty", path, "")
-        max_think = ds_cfg.get("max_think_tokens")
-        if max_think and "<|think|>" in text:
-            for tm in _THINK_SPAN_RE.finditer(text):
-                if len(encode_with_markers(tok, tm.group(1))) > max_think:
-                    return RowResult(None, "max_think_tokens", path, text)
-        tokens = encode_with_markers(tok, text)
+            if fn is not None:
+                text = fn(example, state)
+            else:
+                text, branch = _extract_text(example)
+                path = f"extract:{branch}"
+            if not isinstance(text, str) or not text.strip():
+                return RowResult(None, "empty", path, "")
+            max_think = ds_cfg.get("max_think_tokens")
+            if max_think and "<|think|>" in text:
+                for tm in _THINK_SPAN_RE.finditer(text):
+                    if len(encode_with_markers(tok, tm.group(1))) > max_think:
+                        return RowResult(None, "max_think_tokens", path, text)
+            tokens = encode_with_markers(tok, text)
         min_tok = ds_cfg.get("min_tokens")
         if min_tok and len(tokens) < min_tok:
             return RowResult(None, "min_tokens", path, text)
@@ -847,8 +877,15 @@ class TokenStream(IterableDataset):
             "rows_ok": list(live["rows_ok"]),
             "skipped": copy.deepcopy(live["skipped"]),
             "buffer": list(live["buffer"]),
+            "pending_long": [
+                [int(p_idx), list(p_toks)]
+                for p_idx, p_toks in live.get("pending_long", [])
+            ],
             "rng": [rng_state[0], list(rng_state[1]), rng_state[2]],
-            "dead": [st["name"] for st in live["streams"] if st["dead"]],
+            "dead": [
+                st["name"] for st in live["streams"]
+                if st["dead"] and not st.get("retired")
+            ],
             "mix_counts": copy.deepcopy(live["mix_counts"]),
         }
 
@@ -863,6 +900,11 @@ class TokenStream(IterableDataset):
             return
         n = len(names)
         live["buffer"][:] = [int(t) for t in resume.get("buffer", [])]
+        live["pending_long"][:] = [
+            (int(p_idx), [int(t) for t in p_toks])
+            for p_idx, p_toks in (resume.get("pending_long") or [])
+            if 0 <= int(p_idx) < n
+        ]
         live["tokens_seen"][:] = list(resume.get("tokens_seen") or [0] * n)
         live["rows_ok"][:] = list(resume.get("rows_ok") or [0] * n)
         live["skipped"][:] = copy.deepcopy(
@@ -873,29 +915,32 @@ class TokenStream(IterableDataset):
         if rs:
             live["rng"].setstate((rs[0], tuple(rs[1]), rs[2]))
         dead = set(resume.get("dead") or [])
-        restored, fresh = [], []
+        restored, fresh, retired_names = [], [], []
         for st, saved in zip(live["streams"], resume.get("streams") or []):
             st["cycles"] = int(saved.get("cycles", 0))
             st["shuffle_seed"] = int(saved.get("shuffle_seed", st["shuffle_seed"]))
-            if saved.get("ds_state") is not None:
+            max_ep = self.dataset_configs[st["idx"]].get("max_epochs")
+            if max_ep is not None and st["cycles"] >= int(max_ep):
+                st["retired"] = True
+                st["dead"] = True
+                retired_names.append(st["name"])
+            elif saved.get("ds_state") is not None:
                 st["pending_ds_state"] = saved["ds_state"]
                 restored.append(st["name"])
             else:
                 fresh.append(st["name"])
-        # A source the previous process declared dead is NOT restored as
-        # dead: a new process is a fresh chance (the outage or credentials may
-        # have been fixed — that is the advertised "fix the data, then
-        # re-run" recovery). It is reconnected like any other source below,
-        # and declared dead again there if it still fails. Persisting the
-        # all-dead set of a data-dead rescue would otherwise make every
-        # re-run fail on the spot without a single connection attempt.
         print(
             "[DataWorker] resumed data position — restored: "
             + (", ".join(restored) or "none")
             + (f"; no saved position: {', '.join(fresh)}" if fresh else "")
+            + (
+                f"; retired (max_epochs): {', '.join(retired_names)}"
+                if retired_names else ""
+            )
             + (f"; previously dead, retrying in this process: "
                f"{', '.join(sorted(dead))}" if dead else "")
-            + f"; buffer={len(live['buffer'])} tokens",
+            + f"; buffer={len(live['buffer'])} tokens; "
+            + f"pending_long={len(live['pending_long'])}",
             flush=True,
         )
 
@@ -922,6 +967,7 @@ class TokenStream(IterableDataset):
                 "shuffle_seed": seed,  # seed of the current epoch's shuffle
                 "pending_ds_state": None,
                 "dead": False,
+                "retired": False,
                 "fail_streak": 0,      # consecutive _robust_next give-ups
                 "reject_streak": 0,    # consecutive rejected rows
                 "reject_hist": {},     # reasons behind the current streak
@@ -936,6 +982,7 @@ class TokenStream(IterableDataset):
             "rows_ok": [0] * n,
             "skipped": [{} for _ in range(n)],
             "buffer": [],
+            "pending_long": [],
             "rng": rng,
             "mix_counts": {},
         }
@@ -1105,6 +1152,16 @@ class TokenStream(IterableDataset):
                 st["shuffle_seed"] += 1
                 st["shuffled"] = None
                 c = st["cycles"]
+                max_ep = self.dataset_configs[st["idx"]].get("max_epochs")
+                if max_ep is not None and c >= int(max_ep):
+                    st["retired"] = True
+                    st["dead"] = True
+                    print(
+                        f"[DataWorker] {st['name']}: reached max_epochs={max_ep} — "
+                        f"retiring cleanly. {_source_report(st['idx'])}",
+                        flush=True,
+                    )
+                    return
                 if c in _CYCLE_LOG_POINTS or c % 100 == 0:
                     print(
                         f"[DataWorker] {st['name']}: epoch {c} complete — "
@@ -1174,6 +1231,8 @@ class TokenStream(IterableDataset):
                 try:
                     return next(st["gen"])
                 except StopIteration:
+                    if st.get("retired"):
+                        return None
                     # _cycling_iter makes this unreachable unless the
                     # generator died on an earlier error; rebuild it.
                     _reconnect_stream(i, keep_position=False)
@@ -1247,7 +1306,7 @@ class TokenStream(IterableDataset):
         # Deferred `no_split_pack` long docs waiting for a buffer boundary so
         # we fill the current window with short docs instead of padding 20-40K
         # EOS tokens mid-window. At most one pending doc per source.
-        pending_long: list[tuple[int, list[int]]] = []
+        pending_long: list[tuple[int, list[int]]] = live["pending_long"]
 
         def _has_filler_stream() -> bool:
             return any(
@@ -1311,6 +1370,8 @@ class TokenStream(IterableDataset):
 
             example = _robust_next(idx)
             if example is None:
+                if st.get("retired"):
+                    continue
                 st["fail_streak"] += 1
                 if st["fail_streak"] >= self.max_stream_failures:
                     _mark_dead(

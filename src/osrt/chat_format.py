@@ -302,6 +302,106 @@ _MARKER_RE = re.compile(
     "|".join(re.escape(m) for m in sorted(_ENCODABLE_MARKERS, key=len, reverse=True))
 )
 
+# Role-scoped content marker whitelists for `encode_chat_messages`:
+# structural turn/EOS markers (`<|system|>`, `<|user|>`, `<|assistant|>`,
+# `<|end_turn|>`, `<|tool_result|>`, `<|/tool_result|>`, `<|end_of_text|>`,
+# `<|begin_of_text|>`) are NEVER parsed from raw message bodies — only emitted
+# by role framing or the stream packer. This prevents literal markers inside
+# code/tool outputs from turning on assistant loss or splitting packed docs.
+_USER_CONTENT_MARKERS: tuple[str, ...] = (
+    IMAGE, "<|audio|>", UNTRUSTED, UNTRUSTED_END,
+)
+_ASSISTANT_CONTENT_MARKERS: tuple[str, ...] = (
+    "<|think|>", "<|/think|>", "<|answer|>", "<|/answer|>",
+    TOOL_CALL, TOOL_CALL_END, PLAN, PLAN_END, CONFESSION, CONFESSION_END,
+)
+_USER_CONTENT_RE = re.compile(
+    "|".join(re.escape(m) for m in sorted(_USER_CONTENT_MARKERS, key=len, reverse=True))
+)
+_ASSISTANT_CONTENT_RE = re.compile(
+    "|".join(
+        re.escape(m) for m in sorted(_ASSISTANT_CONTENT_MARKERS, key=len, reverse=True)
+    )
+)
+
+
+def _encode_with_re(tok, text: str, pattern: re.Pattern[str]) -> list[int]:
+    if "<|" not in text:
+        return _encode_plain(tok, text)
+    ids: list[int] = []
+    pos = 0
+    for m in pattern.finditer(text):
+        if m.start() > pos:
+            ids.extend(_encode_plain(tok, text[pos:m.start()]))
+        ids.append(_marker_id(tok, m.group(0)))
+        pos = m.end()
+    if pos < len(text):
+        ids.extend(_encode_plain(tok, text[pos:]))
+    return ids
+
+
+def encode_chat_messages(
+    tok,
+    messages: list[dict],
+    *,
+    tools: list[dict] | str | None = None,
+    add_generation_prompt: bool = False,
+) -> list[int]:
+    """Encode normalised chat `messages` directly to token IDs with role-safe
+    framing so literal turn/EOS strings inside message content stay plain text.
+
+    Returns [] for invalid rows (matching `render_chat(...) == ""`).
+    """
+    turns = _normalise(messages)
+    if turns is None:
+        return []
+    system: str | None = None
+    if turns and turns[0][0] == "system":
+        system = turns[0][1]
+        turns = turns[1:]
+    if any(role == "system" for role, _ in turns):
+        return []
+    if tools is not None:
+        if isinstance(tools, str) and tools.strip():
+            tblock = f"Available tools:\n{tools.strip()}"
+            system = f"{system}\n{tblock}" if system is not None else tblock
+        elif isinstance(tools, (list, tuple)) and len(tools) > 0:
+            tblock = (
+                f"Available tools:\n{json.dumps(list(tools), ensure_ascii=False)}"
+            )
+            system = f"{system}\n{tblock}" if system is not None else tblock
+    if not add_generation_prompt and turns and turns[-1][0] in ("user", "tool"):
+        turns = turns[:-1]
+    if not add_generation_prompt:
+        has_pair = any(
+            turns[i][0] == "user" and turns[i + 1][0] == "assistant"
+            for i in range(len(turns) - 1)
+        )
+        if not has_pair:
+            return []
+    elif not turns:
+        return []
+
+    ids: list[int] = []
+    if system is not None:
+        ids.append(_marker_id(tok, SYSTEM))
+        ids.extend(_encode_with_re(tok, system, _USER_CONTENT_RE))
+    for role, content in turns:
+        if role == "user":
+            ids.append(_marker_id(tok, USER))
+            ids.extend(_encode_with_re(tok, content, _USER_CONTENT_RE))
+        elif role == "tool":
+            ids.append(_marker_id(tok, TOOL_RESULT))
+            ids.extend(_encode_with_re(tok, content, _USER_CONTENT_RE))
+            ids.append(_marker_id(tok, TOOL_RESULT_END))
+        else:
+            ids.append(_marker_id(tok, ASSISTANT))
+            ids.extend(_encode_with_re(tok, content, _ASSISTANT_CONTENT_RE))
+            ids.append(_marker_id(tok, END_TURN))
+    if add_generation_prompt:
+        ids.append(_marker_id(tok, ASSISTANT))
+    return ids
+
 
 def _marker_id(tok, marker: str) -> int:
     tid = tok.convert_tokens_to_ids(marker)

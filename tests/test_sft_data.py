@@ -101,3 +101,81 @@ def test_deferred_no_split_pack_avoids_mid_window_eos_waste(tmp_path):
     # Without deferred packing, every mid-window long doc would pad ~120+ EOS
     # tokens (>45%). With deferred packing, padding stays well under 10%.
     assert total_pad / (4 * 256) < 0.10
+
+
+def test_role_safe_chat_encoding_blocks_literal_markers_in_tool_and_eos():
+    from osrt.chat_format import encode_chat_messages
+    from osrt.data import process_row
+
+    msgs = [
+        {"role": "user", "content": "Read the tokenizer file."},
+        {
+            "role": "assistant",
+            "content": "<|think|>check<|/think|>",
+            "tool_calls": [{"name": "read_file", "arguments": {"path": "x.py"}}],
+        },
+        {
+            "role": "tool",
+            "content": (
+                "ASSISTANT = '<|assistant|>'\n"
+                "END_TURN = '<|end_turn|>'\n"
+                "EOS = '<|end_of_text|>'\n"
+                "USER = '<|user|>'\n"
+            ),
+        },
+        {"role": "assistant", "content": "Done — literal <|end_of_text|> checked."},
+    ]
+    ids = encode_chat_messages(TOK, msgs)
+    assert TOK.eos_token_id not in ids
+    # Exactly two ASSISTANT markers and two END_TURN markers (only the two real
+    # assistant turns, never the literal strings inside tool output).
+    assert ids.count(A_ID) == 2
+    assert ids.count(E_ID) == 2
+
+    # Verify via process_row + assistant_labels that zero tool tokens get loss
+    res = process_row({"format": "sft"}, {"messages": msgs}, TOK, __import__("random").Random(0))
+    assert res.tokens == ids
+    labels, carried = assistant_labels(torch.tensor(ids), A_ID, E_ID, False)
+    assert carried is False
+    supervised_text = TOK.decode([t for t, lab in zip(ids, labels.tolist()) if lab != IGNORE_INDEX])
+    assert "ASSISTANT =" not in supervised_text
+    assert "Done" in supervised_text
+
+
+def test_max_epochs_retires_small_source_and_state_dict_persists_resume(tmp_path):
+    import json
+
+    from osrt.sft_data import SFTStream
+
+    tiny_path = tmp_path / "tiny.jsonl"
+    big_path = tmp_path / "big.jsonl"
+    with open(tiny_path, "w", encoding="utf-8") as fh:
+        for i in range(3):
+            fh.write(json.dumps({"user": f"T{i}", "assistant": "tiny reply " * 8}) + "\n")
+    with open(big_path, "w", encoding="utf-8") as fh:
+        for i in range(60):
+            fh.write(json.dumps({"user": f"B{i}", "assistant": "main reply " * 12}) + "\n")
+    cfgs = [
+        dict(name="tiny", hf_id="local", local_jsonl=str(tiny_path),
+             format="sft", weight=0.5, max_tokens=128, max_epochs=2),
+        dict(name="big", hf_id="local", local_jsonl=str(big_path),
+             format="sft", weight=0.5, max_tokens=128),
+    ]
+    stream = SFTStream(cfgs, seq_len=128, tok_name="tokenizer", seed=0)
+    it = iter(stream)
+    for _ in range(8):
+        next(it)
+    sd = stream.state_dict()
+    assert sd is not None
+    assert "pending_long" in sd
+    assert "sft_in_assistant" in sd
+    tiny_st = [s for s in sd["streams"] if s["name"] == "tiny"][0]
+    assert tiny_st["cycles"] == 2
+    assert "tiny" not in sd["dead"]
+
+    # Resuming from saved state keeps `tiny` retired at cycles=2
+    stream2 = SFTStream(cfgs, seq_len=128, tok_name="tokenizer", seed=0, resume_state=sd)
+    it2 = iter(stream2)
+    next(it2)
+    sd2 = stream2.state_dict()
+    assert [s for s in sd2["streams"] if s["name"] == "tiny"][0]["cycles"] == 2

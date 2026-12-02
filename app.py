@@ -328,7 +328,10 @@ def trunk(hf_repo: str = "", total_steps: int | None = None,
     finally:
         vol.commit()
         if sync is not None:
-            sync.flush(hf_repo, ckpt_dir, "osrt")
+            if not sync.flush(hf_repo, ckpt_dir, "osrt"):
+                raise RuntimeError(
+                    f"[trunk] HF checkpoint flush to {hf_repo} failed!"
+                )
     print(f"[trunk] run_training -> {status}", flush=True)
     result = {"stage": "trunk", "steps": train_cfg.total_steps, "status": status,
               "wandb_run_id": run_id}
@@ -520,7 +523,10 @@ def midtrain(hf_repo: str = MIDTRAIN_HF_REPO, total_steps: int | None = None,
     finally:
         vol.commit()
         if sync is not None:
-            sync.flush(hf_repo, ckpt_dir, "osrt")
+            if not sync.flush(hf_repo, ckpt_dir, "osrt"):
+                raise RuntimeError(
+                    f"[midtrain] HF checkpoint flush to {hf_repo} failed!"
+                )
     print(f"[midtrain] run_training -> {status}", flush=True)
     result = {"stage": "midtrain", "steps": train_cfg.total_steps, "status": status,
               "wandb_run_id": run_id}
@@ -629,7 +635,10 @@ def midtrain_v5(
     finally:
         vol.commit()
         if sync is not None:
-            sync.flush(hf_repo, ckpt_dir, "osrt")
+            if not sync.flush(hf_repo, ckpt_dir, "osrt"):
+                raise RuntimeError(
+                    f"[midtrain_v5] HF checkpoint flush to {hf_repo} failed!"
+                )
     print(f"[midtrain_v5] run_training -> {status}", flush=True)
     result = {
         "stage": "midtrain_v5",
@@ -664,6 +673,7 @@ def run_stage(
     micro_batch_scale: float = 1.0,
     wandb_run_id: str = "",
     stop_step: int | None = None,
+    require_resume: bool = False,
 ) -> dict:
     """Generic Modal B200 stage launcher for Track LC (`long_ctx_32k/128k/256k`)
     and Track A (`full_sft_v2`, `full_sft_long`)."""
@@ -722,11 +732,18 @@ def run_stage(
         HfApi().create_repo(hf_repo, private=True, exist_ok=True)
         from scripts import hf_ckpt_sync as sync
         sync.pull_latest(hf_repo, ckpt_dir, "osrt")
-    if not glob.glob(f"{ckpt_dir}/osrt_*step_*.pt") and init_hf_repo and init_hf_file:
-        print(f"[{config_name}] pulling init {init_hf_file} from {init_hf_repo}", flush=True)
-        train_cfg.init_weights_path = hf_hub_download(
-            init_hf_repo, init_hf_file, local_dir=f"/root/base_{config_name}",
-        )
+    if not glob.glob(f"{ckpt_dir}/osrt_*step_*.pt"):
+        if require_resume:
+            raise RuntimeError(
+                f"[{config_name}] require_resume=True but no checkpoint found "
+                f"in {ckpt_dir} after pulling from {hf_repo!r}; refusing to "
+                f"restart at step 0"
+            )
+        if init_hf_repo and init_hf_file:
+            print(f"[{config_name}] pulling init {init_hf_file} from {init_hf_repo}", flush=True)
+            train_cfg.init_weights_path = hf_hub_download(
+                init_hf_repo, init_hf_file, local_dir=f"/root/base_{config_name}",
+            )
     run_id = persisted_wandb_run_id(ckpt_dir, wandb_run_id or None)
     vol.commit()
     train_cfg.wandb_run_id = run_id
@@ -749,7 +766,10 @@ def run_stage(
     finally:
         vol.commit()
         if sync is not None:
-            sync.flush(hf_repo, ckpt_dir, "osrt")
+            if not sync.flush(hf_repo, ckpt_dir, "osrt"):
+                raise RuntimeError(
+                    f"[{config_name}] HF checkpoint flush to {hf_repo} failed!"
+                )
     print(f"[{config_name}] run_training -> {status}", flush=True)
     result = {
         "stage": config_name,
@@ -1065,6 +1085,7 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          midtrain_v5_run: bool = False,
          stage_config: str = "", init_hf_repo: str = "", init_hf_file: str = "",
          stage_steps: int = 0, stage_stop_step: int = 0,
+         stage_require_resume: bool = False,
          eval_long_ctx: bool = False, eval_lengths: str = "4096,32768,131072",
          eval_max_pos: int = 131_072, eval_yarn_factor: float = 16.0,
          eval_window: int = 8192, eval_kv_quant: str = "",
@@ -1132,6 +1153,7 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
             micro_batch_scale,
             wandb_run_id,
             stage_stop_step or None,
+            stage_require_resume,
         )
         print(
             f"spawned {stage_config}: {call.object_id} — mirrors to {target_repo} "

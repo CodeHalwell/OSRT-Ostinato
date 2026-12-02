@@ -192,13 +192,14 @@ _STRICT_TRAIN_RECIPE_KEYS = (
     "muon_update_rms",
     "router_gumbel_tau_init", "router_gumbel_tau_final",
     "router_gumbel_anneal_steps",
+    "pack_doc_boundaries",
 )
 
 # Dataset-entry fields that define WHAT is trained on. Order-insensitive keys
 # only; a re-ordered but identical list is the same plan.
 _PHASE_DATASET_KEYS = (
     "name", "hf_id", "hf_config", "split", "weight", "format", "filter",
-    "subsample", "max_tokens", "skip",
+    "subsample", "max_tokens", "skip", "no_split_pack", "max_epochs",
 )
 
 
@@ -433,6 +434,7 @@ def save_checkpoint(
     torch.save(
         {
             "step": step,
+            "config": model_config.to_dict() if model_config else None,
             "model_state_dict": inner.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "training_stage": stage,
@@ -1715,8 +1717,14 @@ def run_training(
             ):
                 sft_m0 = run_sft_eval(
                     model, tokenizer_name, train_cfg.holdout_datasets(),
-                    getattr(train_cfg, "eval_seq_len", 4096),
-                    getattr(train_cfg, "eval_batch_size", 6),
+                    getattr(
+                        train_cfg, "sft_eval_seq_len",
+                        getattr(train_cfg, "eval_seq_len", 4096),
+                    ),
+                    getattr(
+                        train_cfg, "sft_eval_batch_size",
+                        getattr(train_cfg, "eval_batch_size", 6),
+                    ),
                     getattr(train_cfg, "sft_eval_steps", 16),
                     device,
                     pack_eos_boundaries=bool(
@@ -2322,8 +2330,14 @@ def run_training(
                 ):
                     eval_metrics.update(run_sft_eval(
                         model, tokenizer_name, train_cfg.holdout_datasets(),
-                        getattr(train_cfg, "eval_seq_len", current_seq_len),
-                        getattr(train_cfg, "eval_batch_size", current_batch_size),
+                        getattr(
+                            train_cfg, "sft_eval_seq_len",
+                            getattr(train_cfg, "eval_seq_len", current_seq_len),
+                        ),
+                        getattr(
+                            train_cfg, "sft_eval_batch_size",
+                            getattr(train_cfg, "eval_batch_size", current_batch_size),
+                        ),
                         getattr(train_cfg, "sft_eval_steps", 16),
                         device,
                         pack_eos_boundaries=bool(

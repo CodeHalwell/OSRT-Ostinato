@@ -230,12 +230,13 @@ def _as_messages(example: dict) -> tuple[list[dict], list[dict] | str | None] | 
     return None
 
 
-def format_sft(example: dict, state: dict | None = None) -> str:
-    """`format="sft"`: chat row -> canonical chat text with assistant turns
-    indentation-normalised. "" skips the row (the stream's convention)."""
+def parse_sft(
+    example: dict, state: dict | None = None,
+) -> tuple[list[dict], list[dict] | str | None] | None:
+    """`format="sft"`: chat row -> normalised `(messages, tools)`."""
     parsed = _as_messages(example)
     if not parsed:
-        return ""
+        return None
     msgs, tools = parsed
     for m in msgs:
         role = m.get("role")
@@ -243,20 +244,32 @@ def format_sft(example: dict, state: dict | None = None) -> str:
             "assistant", "gpt", "model")
         if is_assistant and isinstance(m.get("content"), str):
             m["content"] = normalise_python_indent(m["content"])
+    return msgs, tools
+
+
+def format_sft(example: dict, state: dict | None = None) -> str:
+    """`format="sft"`: chat row -> canonical chat text with assistant turns
+    indentation-normalised. "" skips the row (the stream's convention)."""
+    parsed = parse_sft(example, state)
+    if not parsed:
+        return ""
+    msgs, tools = parsed
     return render_chat(msgs, tools=tools)
 
 
-def format_sft_opencodereasoning2(example: dict, state: dict | None = None) -> str:
+def parse_sft_opencodereasoning2(
+    example: dict, state: dict | None = None,
+) -> tuple[list[dict], None] | None:
     """`nvidia/OpenCodeReasoning-2`: verified R1 trace + clean solution."""
     if str(example.get("judgement", "")).strip().lower() != "right":
-        return ""
+        return None
     q = example.get("question")
     r1 = example.get("r1_generation")
     sol = example.get("solution")
     if not (isinstance(q, str) and len(q.strip()) >= 16 and q.strip() != "-"):
-        return ""
+        return None
     if not (isinstance(sol, str) and sol.strip()):
-        return ""
+        return None
     sol_norm = normalise_python_indent(sol.strip())
     lang = "cpp" if str(example.get("split", "")).lower() == "cpp" else "python"
     ans = f"```{lang}\n{sol_norm}\n```"
@@ -267,21 +280,28 @@ def format_sft_opencodereasoning2(example: dict, state: dict | None = None) -> s
         body = f"{r1_clean}<|answer|>{ans}<|/answer|>"
     else:
         body = ans
-    return render_chat([
+    return [
         {"role": "user", "content": q.strip()},
         {"role": "assistant", "content": body},
-    ])
+    ], None
 
 
-def format_sft_countdown_backtrack(example: dict, state: dict | None = None) -> str:
+def format_sft_opencodereasoning2(example: dict, state: dict | None = None) -> str:
+    parsed = parse_sft_opencodereasoning2(example, state)
+    return render_chat(parsed[0]) if parsed else ""
+
+
+def parse_sft_countdown_backtrack(
+    example: dict, state: dict | None = None,
+) -> tuple[list[dict], None] | None:
     """`yangxw/countdown-backtracking`: verified search + backtracking trace."""
     if str(example.get("is_find", "")).strip().lower() != "true":
-        return ""
+        return None
     nums = example.get("nums")
     target = example.get("target")
     path = example.get("search_path")
     if nums is None or target is None or not (isinstance(path, str) and path.strip()):
-        return ""
+        return None
     lines = [ln.strip() for ln in path.strip().splitlines() if ln.strip()]
     eq_lines = [ln for ln in lines if "=" in ln]
     final_ans = eq_lines[-1] if eq_lines else lines[-1]
@@ -290,29 +310,43 @@ def format_sft_countdown_backtrack(example: dict, state: dict | None = None) -> 
         f"{target}. Show your reasoning and backtrack immediately if a branch fails."
     )
     body = f"<|think|>{path.strip()}<|/think|><|answer|>{final_ans}<|/answer|>"
-    return render_chat([
+    return [
         {"role": "user", "content": prompt},
         {"role": "assistant", "content": body},
-    ])
+    ], None
 
 
-def format_sft_legal_rag_grounded(example: dict, state: dict | None = None) -> str:
+def format_sft_countdown_backtrack(example: dict, state: dict | None = None) -> str:
+    parsed = parse_sft_countdown_backtrack(example, state)
+    return render_chat(parsed[0]) if parsed else ""
+
+
+def parse_sft_legal_rag_grounded(
+    example: dict, state: dict | None = None,
+) -> tuple[list[dict], None] | None:
     """`reglab/legal_rag_hallucinations`: keep ONLY verified Correct+Grounded rows."""
     if str(example.get("Correctness", "")).strip() != "Correct":
-        return ""
+        return None
     if str(example.get("Groundedness", "")).strip() not in ("Grounded", "Correct"):
-        return ""
+        return None
     q = example.get("Question")
     r = example.get("Response")
     if not (isinstance(q, str) and q.strip() and isinstance(r, str) and r.strip()):
-        return ""
-    return render_chat([
+        return None
+    return [
         {"role": "user", "content": q.strip()},
         {"role": "assistant", "content": r.strip()},
-    ])
+    ], None
 
 
-def format_sft_qa_abstention(example: dict, state: dict | None = None) -> str:
+def format_sft_legal_rag_grounded(example: dict, state: dict | None = None) -> str:
+    parsed = parse_sft_legal_rag_grounded(example, state)
+    return render_chat(parsed[0]) if parsed else ""
+
+
+def parse_sft_qa_abstention(
+    example: dict, state: dict | None = None,
+) -> tuple[list[dict], list[dict] | str | None] | None:
     """`Nemotron-RL-QA-Abstention-v1`: grounded answers + explicit abstentions."""
     msgs = example.get("messages")
     ans = example.get("answer")
@@ -320,16 +354,21 @@ def format_sft_qa_abstention(example: dict, state: dict | None = None) -> str:
         full_msgs = [dict(m) for m in msgs if isinstance(m, dict)]
         if full_msgs and full_msgs[-1].get("role") != "assistant":
             full_msgs.append({"role": "assistant", "content": ans.strip()})
-        rendered = format_sft({"messages": full_msgs})
-        if rendered:
-            return rendered
+        parsed = parse_sft({"messages": full_msgs})
+        if parsed:
+            return parsed
     q = example.get("question")
     if isinstance(q, str) and q.strip() and isinstance(ans, str) and ans.strip():
-        return render_chat([
+        return [
             {"role": "user", "content": q.strip()},
             {"role": "assistant", "content": ans.strip()},
-        ])
-    return ""
+        ], None
+    return None
+
+
+def format_sft_qa_abstention(example: dict, state: dict | None = None) -> str:
+    parsed = parse_sft_qa_abstention(example, state)
+    return render_chat(parsed[0], tools=parsed[1]) if parsed else ""
 
 
 FORMAT_FN_PRETRAIN["sft"] = format_sft
@@ -337,6 +376,14 @@ FORMAT_FN_PRETRAIN["sft_opencodereasoning2"] = format_sft_opencodereasoning2
 FORMAT_FN_PRETRAIN["sft_countdown_backtrack"] = format_sft_countdown_backtrack
 FORMAT_FN_PRETRAIN["sft_legal_rag_grounded"] = format_sft_legal_rag_grounded
 FORMAT_FN_PRETRAIN["sft_qa_abstention"] = format_sft_qa_abstention
+
+from osrt.data import FORMAT_MSG_SFT  # noqa: E402
+
+FORMAT_MSG_SFT["sft"] = parse_sft
+FORMAT_MSG_SFT["sft_opencodereasoning2"] = parse_sft_opencodereasoning2
+FORMAT_MSG_SFT["sft_countdown_backtrack"] = parse_sft_countdown_backtrack
+FORMAT_MSG_SFT["sft_legal_rag_grounded"] = parse_sft_legal_rag_grounded
+FORMAT_MSG_SFT["sft_qa_abstention"] = parse_sft_qa_abstention
 
 
 def assistant_labels(
@@ -357,15 +404,33 @@ def assistant_labels(
 
 
 class SFTStream(TokenStream):
-    """`TokenStream` windows with assistant-only labels."""
+    """`TokenStream` windows with assistant-only labels and resume-safe span state."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._in_assistant = False
+
+    def state_dict(self) -> dict | None:
+        sd = super().state_dict()
+        if sd is not None:
+            sd["sft_in_assistant"] = bool(self._in_assistant)
+        return sd
 
     def __iter__(self):  # noqa: ANN204
         tok = _load_tokenizer(self.tok_name)
         a_id = int(tok.convert_tokens_to_ids(ASSISTANT))
         e_id = int(tok.convert_tokens_to_ids(END_TURN))
         in_assistant = False
+        if (
+            isinstance(self.resume_state, dict)
+            and self.resume_state.get("sources")
+            == [d.get("name", d["hf_id"]) for d in self.dataset_configs]
+        ):
+            in_assistant = bool(self.resume_state.get("sft_in_assistant", False))
+        self._in_assistant = in_assistant
         for input_ids, _ in super().__iter__():
             labels, in_assistant = assistant_labels(input_ids, a_id, e_id, in_assistant)
+            self._in_assistant = in_assistant
             yield input_ids, labels
 
 
