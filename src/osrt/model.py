@@ -1745,6 +1745,163 @@ def _sliding_window_sdpa(
     )
 
 
+def compute_packed_doc_ids_and_positions(
+    input_ids: Tensor, eos_token_id: int,
+) -> tuple[Tensor, Tensor]:
+    """Derive monotonic per-token document IDs and 0-based per-document positions
+    from EOS-delimited packed sequences `(B, S)`.
+
+    An EOS token stays in the document it terminates so that document attends
+    cleanly up to EOS; the immediately following token begins a new document at
+    position 0 (consecutive pad EOS tokens each form isolated 1-token docs).
+    """
+    _, S = input_ids.shape
+    is_new_doc = F.pad(
+        input_ids[:, :-1] == eos_token_id, (1, 0), value=False,
+    )
+    doc_ids = is_new_doc.cumsum(dim=-1)
+    idx = torch.arange(S, device=input_ids.device, dtype=torch.long).unsqueeze(0)
+    doc_start = torch.where(
+        is_new_doc, idx, torch.zeros_like(idx),
+    ).cummax(dim=-1).values
+    position_ids = idx - doc_start
+    return doc_ids, position_ids
+
+
+_DOC_BMASK_LOGGED: set[tuple[int, int, int | None]] = set()
+
+
+@torch.compiler.disable
+def _build_doc_block_mask(
+    doc_ids: Tensor, window: int | None = None,
+):
+    """Build an exact O(B * (S/128)^2) FlexAttention BlockMask for packed docs.
+
+    Exploits monotonic non-decreasing `doc_ids` `(B, S)` so block `(i, j)`
+    overlap is `d_min[i] <= d_max[j]` and full-block inclusion is
+    `d_max[i] == d_min[j]` (zero dense S x S allocation; ~4 MB at B=2, S=64K).
+    """
+    from torch.nn.attention.flex_attention import BlockMask
+
+    B, S = doc_ids.shape
+    block_size = 128
+    nb = (S + block_size - 1) // block_size
+    idx = torch.arange(nb, device=doc_ids.device, dtype=torch.int64)
+    lo = idx * block_size
+    hi = (lo + block_size - 1).clamp_max(S - 1)
+    q_lo = lo.view(1, nb, 1)
+    q_hi = hi.view(1, nb, 1)
+    k_lo = lo.view(1, 1, nb)
+    k_hi = hi.view(1, 1, nb)
+    d_min = doc_ids[:, lo]  # (B, nb)
+    d_max = doc_ids[:, hi]  # (B, nb)
+
+    any_valid = (q_hi >= k_lo) & (d_min.unsqueeze(2) <= d_max.unsqueeze(1))
+    q_full_in = (q_lo + block_size) <= S
+    k_full_in = (k_lo + block_size) <= S
+    all_valid = (
+        (q_lo >= k_hi)
+        & (d_max.unsqueeze(2) == d_min.unsqueeze(1))
+        & q_full_in
+        & k_full_in
+    )
+    if window is not None:
+        any_valid = any_valid & ((q_lo - k_hi) < window)
+        all_valid = all_valid & ((q_hi - k_lo) < window)
+
+    partial = any_valid & ~all_valid
+    col = torch.arange(nb, device=doc_ids.device, dtype=torch.int32).view(1, 1, nb)
+
+    def _pack(mask_3d: Tensor) -> tuple[Tensor, Tensor]:
+        counts = mask_3d.sum(dim=-1, dtype=torch.int32)
+        order = torch.argsort(
+            mask_3d.to(torch.int8), dim=-1, descending=True, stable=True,
+        ).to(torch.int32)
+        indices = torch.where(
+            col < counts.unsqueeze(-1), order, torch.zeros_like(order),
+        )
+        return counts.unsqueeze(1), indices.unsqueeze(1)
+
+    kv_num, kv_idx = _pack(partial)
+    full_num, full_idx = _pack(all_valid)
+
+    if window is None:
+        def _doc_mask(b, h, q_idx, kv_idx, _d=doc_ids):
+            return (q_idx >= kv_idx) & (_d[b, q_idx] == _d[b, kv_idx])
+    else:
+        def _doc_mask(b, h, q_idx, kv_idx, _d=doc_ids, _w=window):
+            return (
+                (q_idx >= kv_idx)
+                & ((q_idx - kv_idx) < _w)
+                & (_d[b, q_idx] == _d[b, kv_idx])
+            )
+
+    bmask = BlockMask.from_kv_blocks(
+        kv_num_blocks=kv_num,
+        kv_indices=kv_idx,
+        full_kv_num_blocks=full_num,
+        full_kv_indices=full_idx,
+        BLOCK_SIZE=block_size,
+        mask_mod=_doc_mask,
+        seq_lengths=(S, S),
+        compute_q_blocks=True,
+    )
+    log_key = (B, S, window)
+    if log_key not in _DOC_BMASK_LOGGED:
+        _DOC_BMASK_LOGGED.add(log_key)
+        print(
+            f"[packed_doc] FlexAttention BlockMask active "
+            f"(B={B}, S={S}, window={window})",
+            flush=True,
+        )
+    return bmask
+
+
+def _doc_packed_sdpa(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    doc_ids: Tensor,
+    window: int | None,
+    gqa: bool,
+    doc_bmask=None,
+) -> Tensor:
+    """Causal document-boundary SDPA (optional sliding window) via FlexAttention."""
+    global _COMPILED_FLEX_ATTN
+    B, _, S, _ = q.shape
+    if q.is_cuda and doc_bmask is not None:
+        try:
+            from torch.nn.attention.flex_attention import flex_attention
+
+            if torch.compiler.is_compiling():
+                return flex_attention(
+                    q, k, v, block_mask=doc_bmask, enable_gqa=gqa,
+                )
+            if _COMPILED_FLEX_ATTN is None:
+                _COMPILED_FLEX_ATTN = torch.compile(flex_attention)
+            return _COMPILED_FLEX_ATTN(q, k, v, block_mask=doc_bmask, enable_gqa=gqa)
+        except Exception as exc:  # noqa: BLE001
+            if S > 16_384:
+                raise RuntimeError(
+                    f"FlexAttention packed-doc failed at S={S}, window={window} "
+                    f"(refusing to allocate dense O(S^2) mask): "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
+
+    neg = torch.finfo(q.dtype).min
+    qpos = torch.arange(S, device=q.device).view(1, S, 1)
+    kpos = torch.arange(S, device=q.device).view(1, 1, S)
+    masked = (kpos > qpos) | (doc_ids.unsqueeze(2) != doc_ids.unsqueeze(1))
+    if window is not None:
+        masked = masked | ((qpos - kpos) >= window)
+    attn_mask = torch.zeros(
+        B, 1, S, S, device=q.device, dtype=q.dtype,
+    ).masked_fill(masked.unsqueeze(1), neg)
+    return F.scaled_dot_product_attention(
+        q, k, v, attn_mask=attn_mask, enable_gqa=gqa,
+    )
+
+
 class StaticLatentCache:
     """Single-buffer static `c_kv` decode cache (50% KV VRAM + post-attn v_from_k).
 
@@ -2047,6 +2204,9 @@ class RecursiveBlock(nn.Module):
         use_cache: bool,
         key_padding_mask: Tensor | None = None,
         loop_idx: int = 0,
+        doc_ids: Tensor | None = None,
+        doc_bmask_full=None,
+        doc_bmask_sw=None,
     ) -> tuple[Tensor, Tensor | None]:
         """Attention sub-block contribution (pre-residual): GQA + MLA latent.
 
@@ -2117,6 +2277,18 @@ class RecursiveBlock(nn.Module):
             attn_out = self._attention_with_sink(
                 q, k, v, S, total_len, past_len,
                 key_padding_mask=key_padding_mask,
+            )
+        elif doc_ids is not None and S > 1:
+            eff_window = (
+                window if (window is not None and total_len > window) else None
+            )
+            active_bmask = (
+                doc_bmask_sw
+                if (eff_window is not None and doc_bmask_sw is not None)
+                else doc_bmask_full
+            )
+            attn_out = _doc_packed_sdpa(
+                q, k, v, doc_ids, eff_window, gqa, doc_bmask=active_bmask,
             )
         elif window is not None and total_len > window:
             attn_out = _sliding_window_sdpa(
@@ -2556,6 +2728,9 @@ class RecursiveBlock(nn.Module):
         use_cache: bool = False,
         token_ids: Tensor | None = None,
         key_padding_mask: Tensor | None = None,
+        doc_ids: Tensor | None = None,
+        doc_bmask_full=None,
+        doc_bmask_sw=None,
     ) -> tuple[Tensor, Tensor | None]:
         """Run attention then MoE. `x` is (B, S, D).
 
@@ -2566,6 +2741,9 @@ class RecursiveBlock(nn.Module):
             rope_cos, rope_sin, past_key_value, use_cache,
             key_padding_mask=key_padding_mask,
             loop_idx=loop_idx,
+            doc_ids=doc_ids,
+            doc_bmask_full=doc_bmask_full,
+            doc_bmask_sw=doc_bmask_sw,
         )
         x = x + f_attn
         x = x + self._moe(x, loop_idx, token_ids=token_ids)
@@ -2765,6 +2943,8 @@ class OSRTModel(OSRTPreTrainedModel):
         num_loops: int | None = None,
         attention_mask: Tensor | None = None,
         inputs_embeds: Tensor | None = None,
+        position_ids: Tensor | None = None,
+        doc_ids: Tensor | None = None,
         **kwargs,
     ) -> tuple[
         Tensor, list[Tensor], Tensor, Tensor, Tensor,
@@ -2887,6 +3067,30 @@ class OSRTModel(OSRTPreTrainedModel):
         # the whole span, while Q is rotated only at its new positions. The
         # block slices each internally from past_len.
         cos, sin = self._get_rope(required_seq_len, x.device)
+        if position_ids is not None:
+            if past_key_values is not None or use_cache:
+                raise ValueError(
+                    "Custom position_ids is only supported for uncached "
+                    "prefill/training."
+                )
+            cos = cos[0, :, 0, :][position_ids].unsqueeze(2)
+            sin = sin[0, :, 0, :][position_ids].unsqueeze(2)
+
+        doc_bmask_full = None
+        doc_bmask_sw = None
+        if doc_ids is not None:
+            if past_key_values is not None or use_cache or attention_mask is not None:
+                raise ValueError(
+                    "doc_ids packed attention is only supported for uncached "
+                    "training/eval without attention_mask."
+                )
+            if x.is_cuda and S > 1:
+                doc_bmask_full = _build_doc_block_mask(doc_ids, window=None)
+                loop_sw = getattr(self.config, "loop_sliding_window", None)
+                if loop_sw is not None and S > int(loop_sw):
+                    doc_bmask_sw = _build_doc_block_mask(
+                        doc_ids, window=int(loop_sw),
+                    )
 
         loop_rms: list[Tensor] = []
         total_balance_loss = torch.tensor(0.0, device=x.device)
@@ -2975,15 +3179,16 @@ class OSRTModel(OSRTPreTrainedModel):
                         _x, _a, _b, _cos, _sin,
                         _block=block, _scale=self.adapter_scale, _loop=loop,
                         _tok=input_ids, _mask=attention_mask,
+                        _doc=doc_ids, _bm_full=doc_bmask_full,
+                        _bm_sw=doc_bmask_sw,
                     ):
-                        # token_ids and the key-padding mask are captured
-                        # (closure defaults), not checkpoint inputs — neither
-                        # carries a gradient. The mask used to be dropped here,
-                        # so a padded batch trained unmasked whenever
-                        # checkpointing was on (verified 2026-09-29).
+                        # token_ids, key_padding_mask, and packed doc masks are
+                        # captured as closure defaults — none carry a gradient.
                         return _block(
                             _x, _a, _b, _scale, _cos, _sin, _loop,
                             token_ids=_tok, key_padding_mask=_mask,
+                            doc_ids=_doc, doc_bmask_full=_bm_full,
+                            doc_bmask_sw=_bm_sw,
                         )[0]
 
                     def _context_fn(_block=block):
@@ -3005,6 +3210,9 @@ class OSRTModel(OSRTPreTrainedModel):
                         use_cache=use_cache,
                         token_ids=input_ids,
                         key_padding_mask=attention_mask,
+                        doc_ids=doc_ids,
+                        doc_bmask_full=doc_bmask_full,
+                        doc_bmask_sw=doc_bmask_sw,
                     )
                     if presents is not None:
                         presents.append(present_kv)
@@ -3258,6 +3466,9 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
         num_loops: int | None = None,
         attention_mask: Tensor | None = None,
         inputs_embeds: Tensor | None = None,
+        position_ids: Tensor | None = None,
+        doc_ids: Tensor | None = None,
+        pack_eos_boundaries: bool = False,
         **kwargs,
     ) -> CausalLMOutputWithPast:
         """Causal-LM forward.
@@ -3270,7 +3481,23 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
         It is threaded straight into OSRTModel.forward, which validates it and
         keys the KV-cache layer count (num_blocks * K) off it — see the note
         there about keeping K consistent across a cached decode.
+
+        When `pack_eos_boundaries=True` (packed SFT at long `seq_len`), EOS
+        delimiters split each packed window into independent documents with
+        block-sparse FlexAttention isolation and 0-based per-document RoPE
+        positions, and cross-boundary labels after EOS are masked to -100.
         """
+        if (
+            pack_eos_boundaries
+            and input_ids is not None
+            and past_key_values is None
+            and not use_cache
+            and doc_ids is None
+            and position_ids is None
+        ):
+            doc_ids, position_ids = compute_packed_doc_ids_and_positions(
+                input_ids, self.config.eos_token_id,
+            )
         (
             hidden, loop_rms,
             balance_loss, z_loss, seq_balance_loss,
@@ -3282,6 +3509,8 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
             num_loops=num_loops,
             attention_mask=attention_mask,
             inputs_embeds=inputs_embeds,
+            position_ids=position_ids,
+            doc_ids=doc_ids,
         )
 
         # Fused chunked linear-CE (memory). 0 = off (bit-identical to the
@@ -3319,6 +3548,9 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
         loss = None
         if labels is not None:
             shift_labels = labels[..., 1:].contiguous()
+            if pack_eos_boundaries and input_ids is not None:
+                eos_boundary = input_ids[..., :-1] == self.config.eos_token_id
+                shift_labels = shift_labels.masked_fill(eos_boundary, -100)
             if fuse_main:
                 task_loss = fused_linear_cross_entropy(
                     hidden[:, :-1, :].reshape(-1, hidden.shape[-1]),

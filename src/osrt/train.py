@@ -715,6 +715,7 @@ def run_sft_eval(
     batch_size: int,
     eval_steps: int,
     device: torch.device,
+    pack_eos_boundaries: bool = False,
 ) -> dict[str, float]:
     """Held-out SFT assistant-only CE loss over cached packed windows."""
     from osrt.sft_data import IGNORE_INDEX, make_sft_loader
@@ -756,7 +757,12 @@ def run_sft_eval(
             input_ids = input_ids.to(device, non_blocking=True)
             labels = labels.to(device, non_blocking=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                outputs = model(input_ids, labels=labels)
+                if pack_eos_boundaries:
+                    outputs = model(
+                        input_ids, labels=labels, pack_eos_boundaries=True,
+                    )
+                else:
+                    outputs = model(input_ids, labels=labels)
             n_tokens = int((labels != IGNORE_INDEX).sum().item())
             if n_tokens:
                 total_loss += outputs.loss.item() * n_tokens
@@ -1713,6 +1719,9 @@ def run_training(
                     getattr(train_cfg, "eval_batch_size", 6),
                     getattr(train_cfg, "sft_eval_steps", 16),
                     device,
+                    pack_eos_boundaries=bool(
+                        getattr(train_cfg, "pack_doc_boundaries", False)
+                    ),
                 )
                 m0.update(sft_m0)
                 print(
@@ -2003,7 +2012,12 @@ def run_training(
                 print("Running first forward pass (torch.compile tracing)...")
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                outputs = model(input_ids, labels=labels)
+                if getattr(train_cfg, "pack_doc_boundaries", False):
+                    outputs = model(
+                        input_ids, labels=labels, pack_eos_boundaries=True,
+                    )
+                else:
+                    outputs = model(input_ids, labels=labels)
                 loss = outputs.loss / grad_accum
 
             loss.backward()
@@ -2312,6 +2326,9 @@ def run_training(
                         getattr(train_cfg, "eval_batch_size", current_batch_size),
                         getattr(train_cfg, "sft_eval_steps", 16),
                         device,
+                        pack_eos_boundaries=bool(
+                            getattr(train_cfg, "pack_doc_boundaries", False)
+                        ),
                     ))
             except DataSourceDead as e:
                 # An outage of the (single-source) held-out stream is not a

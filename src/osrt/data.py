@@ -1244,8 +1244,26 @@ class TokenStream(IterableDataset):
         # code streams with longer examples would dominate. Starts
         # weight-random during the bootstrap phase (no tokens seen yet).
         # Dead streams drop out and the remaining weights renormalise.
+        # Deferred `no_split_pack` long docs waiting for a buffer boundary so
+        # we fill the current window with short docs instead of padding 20-40K
+        # EOS tokens mid-window. At most one pending doc per source.
+        pending_long: list[tuple[int, list[int]]] = []
+
+        def _has_filler_stream() -> bool:
+            return any(
+                not streams[j]["dead"]
+                and not self.dataset_configs[j].get("no_split_pack")
+                for j in range(n)
+            )
+
         def _pick_stream() -> int:
-            live_idx = [j for j in range(n) if not streams[j]["dead"]]
+            pending_idxs = {p_idx for p_idx, _ in pending_long}
+            live_idx = [
+                j for j in range(n)
+                if not streams[j]["dead"] and j not in pending_idxs
+            ]
+            if not live_idx:
+                live_idx = [j for j in range(n) if not streams[j]["dead"]]
             if not live_idx:
                 raise DataSourceDead(self.dead_sources)
             live_w = sum(weights[j] for j in live_idx)
@@ -1262,6 +1280,30 @@ class TokenStream(IterableDataset):
             return rng.choice(candidates)
 
         while True:
+            # Drain any deferred `no_split_pack` doc as soon as it fits or the
+            # window is >= 92% full (or no short filler stream remains alive).
+            if pending_long:
+                p_idx, p_tokens = pending_long[0]
+                fits = len(buffer) + len(p_tokens) + 1 <= self.seq_len
+                near_full = len(buffer) >= int(0.92 * self.seq_len)
+                if fits or near_full or not _has_filler_stream():
+                    pending_long.pop(0)
+                    if (
+                        not fits
+                        and 0 < len(buffer) < self.seq_len
+                        and len(p_tokens) <= self.seq_len
+                    ):
+                        buffer.extend([eos_id] * (self.seq_len - len(buffer)))
+                    buffer.extend(p_tokens)
+                    buffer.append(eos_id)
+                    tokens_seen[p_idx] += len(p_tokens)
+                    while len(buffer) >= self.seq_len + 1:
+                        chunk = buffer[: self.seq_len + 1]
+                        del buffer[: self.seq_len]
+                        input_ids = torch.tensor(chunk[:-1], dtype=torch.long)
+                        yield input_ids, input_ids.clone()
+                    continue
+
             idx = _pick_stream()
             st = streams[idx]
             ds_cfg_i = self.dataset_configs[idx]
@@ -1331,14 +1373,18 @@ class TokenStream(IterableDataset):
 
             tokens = res.tokens
             # Keep prompt + long answer co-resident in one window for long-output
-            # sources (`no_split_pack=True`) by flushing any partial buffer tail
-            # with EOS tokens (masked to IGNORE_INDEX in SFTStream).
+            # sources (`no_split_pack=True`). When filler short-doc streams exist
+            # and the buffer is < 92% full, defer the long doc until the window
+            # fills naturally instead of padding tens of thousands of EOS tokens.
             if (
                 ds_cfg_i.get("no_split_pack")
                 and 0 < len(buffer) < self.seq_len
                 and len(buffer) + len(tokens) + 1 > self.seq_len
                 and len(tokens) <= self.seq_len
             ):
+                if len(buffer) < int(0.92 * self.seq_len) and _has_filler_stream():
+                    pending_long.append((idx, tokens))
+                    continue
                 pad_needed = self.seq_len - len(buffer)
                 buffer.extend([eos_id] * pad_needed)
             buffer.extend(tokens)

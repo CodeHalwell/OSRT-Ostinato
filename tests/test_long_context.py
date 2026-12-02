@@ -365,3 +365,120 @@ def test_sw_block_mask_analytical_matches_create_block_mask_and_scales_to_256k()
         if t is not None
     )
     assert nbytes < 100 * 1024 * 1024
+
+
+def test_doc_block_mask_analytical_matches_create_block_mask() -> None:
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    from osrt.model import _build_doc_block_mask, compute_packed_doc_ids_and_positions
+
+    eos_id = 2
+    for seq_len in (512, 700):
+        ids = torch.full((2, seq_len), 15, dtype=torch.long)
+        ids[0, [50, 127, 128, 300, 301]] = eos_id
+        ids[1, [400]] = eos_id
+        doc_ids, pos_ids = compute_packed_doc_ids_and_positions(ids, eos_id)
+        assert pos_ids[0, 50].item() == 50
+        assert pos_ids[0, 51].item() == 0
+        assert pos_ids[0, 128].item() == 0
+        assert pos_ids[0, 129].item() == 0
+        assert doc_ids[0, 50].item() == 0
+        assert doc_ids[0, 51].item() == 1
+        for window in (None, 256):
+            got = _build_doc_block_mask(doc_ids, window=window)
+            if window is None:
+                def mm(b, h, q, k, _d=doc_ids):
+                    return (q >= k) & (_d[b, q] == _d[b, k])
+            else:
+                def mm(b, h, q, k, _d=doc_ids, _w=window):
+                    return (q >= k) & ((q - k) < _w) & (_d[b, q] == _d[b, k])
+            ref = create_block_mask(
+                mm, B=2, H=None, Q_LEN=seq_len, KV_LEN=seq_len, device="cpu",
+            )
+            assert torch.equal(got.kv_num_blocks, ref.kv_num_blocks)
+            assert torch.equal(got.full_kv_num_blocks, ref.full_kv_num_blocks)
+            for b in range(2):
+                for r in range(ref.kv_num_blocks.shape[-1]):
+                    cp = int(ref.kv_num_blocks[b, 0, r])
+                    assert torch.equal(
+                        got.kv_indices[b, 0, r, :cp], ref.kv_indices[b, 0, r, :cp],
+                    )
+                    cf = int(ref.full_kv_num_blocks[b, 0, r])
+                    assert torch.equal(
+                        got.full_kv_indices[b, 0, r, :cf],
+                        ref.full_kv_indices[b, 0, r, :cf],
+                    )
+
+    # 64K B=2 packed block mask stays tiny (<20 MB)
+    ids_64k = torch.full((2, 65_536), 15, dtype=torch.long)
+    ids_64k[0, 4095::4096] = eos_id
+    ids_64k[1, 16_383::16_384] = eos_id
+    doc_64k, _ = compute_packed_doc_ids_and_positions(ids_64k, eos_id)
+    bm_64k = _build_doc_block_mask(doc_64k, window=8192)
+    nbytes = sum(
+        t.numel() * t.element_size()
+        for t in (
+            bm_64k.kv_num_blocks,
+            bm_64k.kv_indices,
+            bm_64k.full_kv_num_blocks,
+            bm_64k.full_kv_indices,
+            bm_64k.q_num_blocks,
+            bm_64k.q_indices,
+            bm_64k.full_q_num_blocks,
+            bm_64k.full_q_indices,
+        )
+        if t is not None
+    )
+    assert nbytes < 20 * 1024 * 1024
+
+
+def test_packed_doc_boundary_isolation_rope_reset_and_grad() -> None:
+    torch.manual_seed(23)
+    cfg = _tiny_cfg(loop_sliding_window=4, max_position_embeddings=64)
+    model = OSRTForCausalLM(cfg).eval()
+    eos_id = cfg.eos_token_id
+
+    doc_a = torch.tensor([[14, 21, 35, 42, 55, 61]])
+    doc_b = torch.tensor([[70, 81, 92, 18, 29, 33, 44]])
+    eos = torch.tensor([[eos_id]])
+    packed = torch.cat([doc_a, eos, doc_b], dim=1)
+
+    with torch.no_grad():
+        logits_a = model(doc_a).logits
+        logits_b = model(doc_b).logits
+        logits_packed = model(packed, pack_eos_boundaries=True).logits
+        logits_unpacked = model(packed, pack_eos_boundaries=False).logits
+
+    assert torch.allclose(
+        logits_packed[:, : doc_a.shape[1]], logits_a, atol=1e-5, rtol=1e-5,
+    )
+    assert torch.allclose(
+        logits_packed[:, doc_a.shape[1] + 1 :], logits_b, atol=1e-5, rtol=1e-5,
+    )
+    # Without doc masking, doc_b differs due to cross-doc attention + shifted RoPE
+    assert not torch.allclose(
+        logits_unpacked[:, doc_a.shape[1] + 1 :], logits_b, atol=1e-3,
+    )
+
+    # Cross-boundary EOS -> doc_b[0] label is masked to -100; grad ckpt works
+    model.train()
+    model.model._osrt_grad_ckpt = True
+    labels_only_boundary = torch.full_like(packed, -100)
+    labels_only_boundary[0, doc_a.shape[1] + 1] = packed[0, doc_a.shape[1] + 1]
+    labels_with_inner = labels_only_boundary.clone()
+    labels_with_inner[0, doc_a.shape[1] + 2] = packed[0, doc_a.shape[1] + 2]
+    out_with_inner = model(packed, labels=labels_with_inner, pack_eos_boundaries=True)
+    assert torch.isfinite(out_with_inner.loss)
+    out_with_inner.loss.backward()
+    assert model.model.embedding.weight.grad is not None
+    assert torch.isfinite(model.model.embedding.weight.grad).all()
+
+    # Unified 64K FullSFTV2Config sanity
+    from osrt.train_config import FullSFTV2Config
+
+    sft_cfg = FullSFTV2Config()
+    sft_cfg.validate()
+    assert sft_cfg.pack_doc_boundaries is True
+    assert sft_cfg.phases["sft"]["seq_len"] == 65_536
+    assert len(sft_cfg.phases["sft"]["datasets"]) == 31
+    assert sft_cfg.total_tokens() == 3_000 * 262_144

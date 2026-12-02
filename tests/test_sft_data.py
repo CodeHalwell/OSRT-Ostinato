@@ -68,3 +68,36 @@ def test_format_sft_accepts_every_layout_and_normalises_assistant_only():
     assert om == f"{USER}p{ASSISTANT}s{END_TURN}"
     assert format_sft({"text": "plain"}) == ""
     assert format_sft({"messages": [{"role": "tool", "content": "x"}]}) == ""
+
+
+def test_deferred_no_split_pack_avoids_mid_window_eos_waste(tmp_path):
+    import json
+
+    from osrt.sft_data import SFTStream
+
+    short_path = tmp_path / "short.jsonl"
+    long_path = tmp_path / "long.jsonl"
+    with open(short_path, "w", encoding="utf-8") as fh:
+        for i in range(40):
+            fh.write(json.dumps({"user": f"Q{i}", "assistant": "short answer " * 4}) + "\n")
+    with open(long_path, "w", encoding="utf-8") as fh:
+        for i in range(10):
+            fh.write(
+                json.dumps({"user": f"LongQ{i}", "assistant": "word " * 140}) + "\n"
+            )
+    cfgs = [
+        dict(name="short", hf_id="local", local_jsonl=str(short_path),
+             format="sft", weight=0.6, max_tokens=256),
+        dict(name="long", hf_id="local", local_jsonl=str(long_path),
+             format="sft", weight=0.4, max_tokens=256, no_split_pack=True),
+    ]
+    stream = SFTStream(cfgs, seq_len=256, tok_name="tokenizer", seed=0)
+    it = iter(stream)
+    total_pad = 0
+    for _ in range(4):
+        x, _ = next(it)
+        eos = x == TOK.eos_token_id
+        total_pad += int((eos[:-1] & eos[1:]).sum().item())
+    # Without deferred packing, every mid-window long doc would pad ~120+ EOS
+    # tokens (>45%). With deferred packing, padding stays well under 10%.
+    assert total_pad / (4 * 256) < 0.10

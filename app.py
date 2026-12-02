@@ -663,6 +663,7 @@ def run_stage(
     total_steps: int | None = None,
     micro_batch_scale: float = 1.0,
     wandb_run_id: str = "",
+    stop_step: int | None = None,
 ) -> dict:
     """Generic Modal B200 stage launcher for Track LC (`long_ctx_32k/128k/256k`)
     and Track A (`full_sft_v2`, `full_sft_long`)."""
@@ -743,6 +744,7 @@ def run_stage(
             vol=_Vol(),
             tokenizer_name="/root/tokenizer",
             ckpt_dir=ckpt_dir,
+            stop_step=stop_step,
         )
     finally:
         vol.commit()
@@ -758,7 +760,7 @@ def run_stage(
     if status == "rescued":
         call = run_stage.spawn(
             config_name, hf_repo, init_hf_repo, init_hf_file,
-            total_steps, micro_batch_scale, run_id,
+            total_steps, micro_batch_scale, run_id, stop_step,
         )
         result["next_call_id"] = call.object_id
     return result
@@ -1062,7 +1064,7 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          midtrain_run: bool = False, midtrain_steps: int = 0,
          midtrain_v5_run: bool = False,
          stage_config: str = "", init_hf_repo: str = "", init_hf_file: str = "",
-         stage_steps: int = 0,
+         stage_steps: int = 0, stage_stop_step: int = 0,
          eval_long_ctx: bool = False, eval_lengths: str = "4096,32768,131072",
          eval_max_pos: int = 131_072, eval_yarn_factor: float = 16.0,
          eval_window: int = 8192, eval_kv_quant: str = "",
@@ -1129,6 +1131,7 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
             stage_steps or None,
             micro_batch_scale,
             wandb_run_id,
+            stage_stop_step or None,
         )
         print(
             f"spawned {stage_config}: {call.object_id} — mirrors to {target_repo} "
