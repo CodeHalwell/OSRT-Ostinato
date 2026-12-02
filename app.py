@@ -47,7 +47,7 @@ TRUNK_TIMEOUT_H = 24   # Modal's ceiling; the trunk chains across invocations
 #   * TOKENIZERS_PARALLELISM=false and expandable_segments — a fork deadlock at
 #     "Fetching first batch..." and a fragmentation OOM respectively, both seen
 #     on v6 and both fixed by these.
-image = (
+base_image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("git", "build-essential")
     .env(
@@ -70,6 +70,9 @@ image = (
         "huggingface_hub>=0.35",
         "numpy",
     )
+)
+image = (
+    base_image
     .add_local_dir("src", "/root/src")
     .add_local_dir("tokenizer", "/root/tokenizer")
     .add_local_dir("scripts", "/root/scripts")
@@ -761,9 +764,17 @@ def run_stage(
     return result
 
 
-vision_image = image.pip_install("pillow")
+vision_image = (
+    base_image.pip_install("pillow")
+    .add_local_dir("src", "/root/src")
+    .add_local_dir("tokenizer", "/root/tokenizer")
+    .add_local_dir("scripts", "/root/scripts")
+)
 rlvr_image = (
-    image.pip_install("vllm")
+    base_image.pip_install("vllm")
+    .add_local_dir("src", "/root/src")
+    .add_local_dir("tokenizer", "/root/tokenizer")
+    .add_local_dir("scripts", "/root/scripts")
     if __import__("os").environ.get("OSRT_MODAL_VLLM") == "1"
     else image
 )
