@@ -1274,11 +1274,12 @@ class FullSFTV2Config(FullSFTConfig):
     """Unified 64K packed SFT v2 with FlexAttention document-boundary isolation
     and per-document RoPE position resets (`pack_doc_boundaries=True`).
 
-    Trains directly at `seq_len=65,536` (`2 x 2 x 65,536 = 262,144` tok/step)
-    so short chats pack cleanly with zero cross-dialogue bleed while full-length
-    agentic traces (`Open-SWE-Traces`, `local-agent-traces` 36/36), `LongWriter`,
-    `LongCite-45k`, and `nemotron-long-transduction` run intact up to 64K under
-    the model's `256K` YaRN calibration from step 0.
+    Trains directly at `seq_len=65,536` (`4 x 1 x 65,536 = 262,144` tok/step on
+    B200 192 GB; use `--micro-batch-scale 0.5` on 96 GB cards) so short chats
+    pack cleanly with zero cross-dialogue bleed while full-length agentic traces
+    (`Open-SWE-Traces`, `local-agent-traces` 36/36), `LongWriter`, `LongCite-45k`,
+    and `nemotron-long-transduction` run intact up to 64K under the model's
+    `256K` YaRN calibration from step 0.
     """
 
     _total_steps: int = 3_000
@@ -1301,7 +1302,7 @@ class FullSFTV2Config(FullSFTConfig):
         "mscale": 1.0,
     }
     attn_mscale: float = 1.0
-    fused_cross_entropy_chunks: int = 32
+    fused_cross_entropy_chunks: int = 64
     loop_sliding_window: int | None = 8192
     wandb_run_name: str = "osrt-v7-full-sft-v2-64k"
 
@@ -1309,8 +1310,8 @@ class FullSFTV2Config(FullSFTConfig):
         "sft": {
             "frac": 1.0,
             "seq_len": 65_536,
-            "batch_size": 2,
-            "grad_accum_steps": 2,
+            "batch_size": 4,
+            "grad_accum_steps": 1,
             "datasets": [
                 # 1. System-Conditioned General, Multi-Turn IF & Length Control (0.165)
                 dict(name="dolci-instruct", hf_id="allenai/Dolci-Instruct-SFT",

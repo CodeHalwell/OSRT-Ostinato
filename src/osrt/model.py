@@ -1485,11 +1485,12 @@ def _balance_accumulation(moe: MoELayer, enabled: bool):
 @torch.compiler.disable
 def _checkpoint_block(block_fn, *args, context_fn):
     # Dynamo's higher-order-op tracer raises NotImplementedError on
-    # checkpoint(..., context_fn=...). Wrapping the call in
-    # torch.compiler.disable forces an eager fallback for just the
-    # checkpoint dispatch; the block_fn itself is still compiled when the
-    # outer model is wrapped in torch.compile because the inner call
-    # re-enters the compiled graph.
+    # checkpoint(..., context_fn=...), and torch.utils.checkpoint itself is in
+    # Dynamo's skipfiles (so @torch.compiler.disable(recursive=False) still
+    # leaves the inner block eager). Compiling each RecursiveBlock explicitly
+    # via OSRTModel._compiled_blocks (populated by train.py when compile is
+    # enabled) runs both forward and backward recompute inside Inductor while
+    # keeping state_dict() keys untouched.
     return gradient_checkpoint(
         block_fn, *args, use_reentrant=False, context_fn=context_fn,
     )
@@ -2883,6 +2884,10 @@ class OSRTModel(OSRTPreTrainedModel):
         # OFF at construction and the trainer flips this private gate at
         # runtime (run_training). HF never touches `_osrt_grad_ckpt`.
         self._osrt_grad_ckpt = False
+        # Optional list of torch.compile'd RecursiveBlock callables used ONLY
+        # on the gradient-checkpointed path (plain list, NOT an nn.ModuleList,
+        # so state_dict() / named_parameters() keys remain identical).
+        self._compiled_blocks: list | None = None
 
         # Side-effect storage for per-loop auxiliary LM-head losses.
         # Populated by forward() when aux_loop_loss_weight > 0 and the
@@ -3178,9 +3183,19 @@ class OSRTModel(OSRTPreTrainedModel):
                     x_prev = x.detach()
 
                 if use_ckpt:
+                    # Run compiled blocks on steady-state steps; fall back to
+                    # eager block on rare telemetry logging steps (1/25) whose
+                    # .item()/.tolist() reads would otherwise fragment the
+                    # compiled block into dozens of throwaway Inductor graphs.
+                    call_block = (
+                        self._compiled_blocks[block_idx]
+                        if (self._compiled_blocks is not None and not self.telemetry_enabled)
+                        else block
+                    )
+
                     def _block_fn(
                         _x, _a, _b, _cos, _sin,
-                        _block=block, _scale=self.adapter_scale, _loop=loop,
+                        _block=call_block, _scale=self.adapter_scale, _loop=loop,
                         _tok=input_ids, _mask=attention_mask,
                         _doc=doc_ids, _bm_full=doc_bmask_full,
                         _bm_sw=doc_bmask_sw,

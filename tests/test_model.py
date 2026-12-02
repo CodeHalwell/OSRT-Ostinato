@@ -2187,3 +2187,65 @@ def test_gradient_checkpointing_off_skips_the_branch(monkeypatch):
     ids = torch.randint(0, cfg.vocab_size, (2, 16))
     model(ids, labels=ids.clone()).loss.backward()
     assert calls["n"] == 0
+
+
+def test_compiled_blocks_under_gradient_checkpointing():
+    """Explicitly compiled blocks run inside gradient_checkpoint with exact
+    loss/grad/balance-count parity, untouched state_dict keys, and zero
+    recompilations across steps and telemetry toggles."""
+    cfg = tiny_config(
+        num_blocks=2, recursive_loops=2, aux_loop_loss_weight=0.05,
+        fused_cross_entropy_chunks=2,
+    )
+    torch.manual_seed(0)
+    ref = OSRTForCausalLM(cfg)
+    ref.train()
+    ref.model._osrt_grad_ckpt = True
+    ref.set_moe_telemetry(False)
+
+    ids0 = torch.randint(0, cfg.real_vocab_size, (2, 16))
+    ref_out = ref(ids0, labels=ids0.clone())
+    ref_out.loss.backward()
+    ref_grads = {
+        k: v.grad.clone() for k, v in ref.named_parameters() if v.grad is not None
+    }
+    ref_bal = [b.moe.balance_total_accum.detach().clone() for b in ref.model.blocks]
+
+    compiled_calls = []
+
+    def _counting_aot(gm, example_inputs):
+        compiled_calls.append(len(gm.graph.nodes))
+        return torch._dynamo.backends.debugging.aot_eager(gm, example_inputs)
+
+    torch._dynamo.reset()
+    model = OSRTForCausalLM(cfg)
+    model.load_state_dict(ref.state_dict())
+    model.train()
+    model.model._osrt_grad_ckpt = True
+    keys_before = list(model.state_dict().keys())
+    model.model._compiled_blocks = [
+        torch.compile(blk, backend=_counting_aot) for blk in model.model.blocks
+    ]
+    assert list(model.state_dict().keys()) == keys_before
+
+    cm = torch.compile(model, backend=_counting_aot)
+    model.set_moe_telemetry(False)
+    out = cm(ids0, labels=ids0.clone())
+    out.loss.backward()
+    assert torch.allclose(out.loss, ref_out.loss, atol=1e-5, rtol=1e-5)
+    for k, g_ref in ref_grads.items():
+        p = dict(model.named_parameters())[k]
+        assert p.grad is not None
+        assert torch.allclose(p.grad, g_ref, atol=1e-4, rtol=1e-4)
+    for blk, bal_ref in zip(model.model.blocks, ref_bal, strict=True):
+        assert torch.equal(blk.moe.balance_total_accum, bal_ref)
+
+    after_step0 = len(compiled_calls)
+    assert after_step0 > 0 and max(compiled_calls) > 25
+
+    for telem in (False, True, False):
+        model.zero_grad(set_to_none=True)
+        model.set_moe_telemetry(telem)
+        ids = torch.randint(0, cfg.real_vocab_size, (2, 16))
+        cm(ids, labels=ids.clone()).loss.backward()
+    assert len(compiled_calls) == after_step0

@@ -780,7 +780,7 @@ def run_stage(
     if status == "rescued":
         call = run_stage.spawn(
             config_name, hf_repo, init_hf_repo, init_hf_file,
-            total_steps, micro_batch_scale, run_id, stop_step,
+            total_steps, micro_batch_scale, run_id, stop_step, require_resume,
         )
         result["next_call_id"] = call.object_id
     return result

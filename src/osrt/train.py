@@ -1428,7 +1428,7 @@ def run_training(
         # default recompile_limit=8). Hitting the default limit at the first
         # logging step permanently falls MoELayer.forward back to eager for the
         # rest of the run (+32 GB VRAM, -31% tok/s on RTX PRO 6000).
-        _min_cache = max(64, model_config.recursive_loops * 8)
+        _min_cache = max(64, model_config.recursive_loops * 12)
         if hasattr(_dynamo.config, "recompile_limit"):
             _dynamo.config.recompile_limit = max(
                 _dynamo.config.recompile_limit, _min_cache,
@@ -1470,6 +1470,11 @@ def run_training(
                       "reductions off (99 KB smem limit)")
         print("Compiling model with torch.compile...")
         compile_start = time.time()
+        _base_for_ckpt = model.model if hasattr(model, "model") else model
+        if hasattr(_base_for_ckpt, "blocks") and hasattr(_base_for_ckpt, "_compiled_blocks"):
+            _base_for_ckpt._compiled_blocks = [
+                torch.compile(blk) for blk in _base_for_ckpt.blocks
+            ]
         model = torch.compile(model)
         print(f"Model compile done in {time.time() - compile_start:.1f}s")
     else:
