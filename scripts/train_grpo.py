@@ -1393,13 +1393,18 @@ def main(argv: list[str] | None = None) -> None:
             dom_str = " ".join(
                 f"{d}={sum(v) / len(v):.2f}" for d, v in sorted(domain_rewards.items()) if v
             )
+            vram_str = (
+                f" | vram {torch.cuda.max_memory_allocated() / 1e9:.1f}GB"
+                if device.type == "cuda"
+                else ""
+            )
             print(
                 f"[rlvr] step {step:4d}/{args.steps} | loss {stats['loss']:.4f} | "
                 f"r_task {stats['reward_task_mean']:.3f} | r_conf {stats['reward_confess_mean']:.3f} | "
                 f"kl {stats['kl']:.4f} | ent {stats['entropy']:.2f} | "
                 f"active {stats['active_frac']:.2f} ({active_groups}/{raw_groups}) | "
                 f"clip {stats['clip_frac_ans']:.2f} | "
-                f"{rollout_tok_s:.0f} tok/s (roll {rollout_s:.1f}s train {stats['train_s']:.1f}s) | "
+                f"{rollout_tok_s:.0f} tok/s (roll {rollout_s:.1f}s train {stats['train_s']:.1f}s){vram_str} | "
                 f"lr {cur_lr:.2e} | {dom_str} | {time.time() - t0:.0f}s",
                 flush=True,
             )

@@ -1030,7 +1030,7 @@ def run_rlvr(
     ckpt_path = hf_hub_download(
         init_hf_repo, init_hf_file, local_dir="/root/base_rlvr",
     )
-    out_dir = "/vol/rlvr"
+    out_dir = "/vol/rlvr" if hf_repo else "/tmp/rlvr_smoke"
     os.makedirs(out_dir, exist_ok=True)
     cmd = [
         sys.executable,
@@ -1316,7 +1316,11 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
         print(res)
         return
     if rlvr_run:
-        target_repo = hf_repo or "HallD/OSRT-Ostinato-rlvr-v1"
+        target_repo = (
+            ""
+            if hf_repo.lower() == "none"
+            else (hf_repo or "HallD/OSRT-Ostinato-rlvr-v1")
+        )
         call = run_rlvr.spawn(
             init_hf_repo, init_hf_file, target_repo,
             rlvr_steps, rlvr_group_size, rlvr_prompts,
