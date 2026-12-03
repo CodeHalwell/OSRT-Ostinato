@@ -26,7 +26,7 @@ image = (
         "torch==2.15.0",  # PyPI wheel, CUDA 13.2 (PROGRESS §9f)
     )
     .pip_install(
-        "transformers==5.3.0", "datasets==4.6.1", "triton~=3.9.0",
+        "transformers==5.3.0", "datasets>=4.8.0", "triton~=3.9.0",
         "tokenizers==0.22.2", "safetensors==0.7.0", "huggingface_hub>=0.35", "numpy",
         "lm-eval>=0.4.11", "wandb==0.25.1", "langdetect", "immutabledict", "nltk",
     )
