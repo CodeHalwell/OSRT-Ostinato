@@ -63,11 +63,20 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--repo", default="")
     p.add_argument(
-        "--ckpts", default="", help="comma-separated file names in --repo"
+        "--ckpts", default="",
+        help="comma-separated file names in --repo, or cross-repo specs 'org/repo::file.pt'",
     )
     p.add_argument(
         "--local-ckpts", default="",
         help="comma-separated local checkpoint paths (skips HF download)",
+    )
+    p.add_argument(
+        "--weights", default="",
+        help="optional comma-separated non-negative weights (normalised to sum=1)",
+    )
+    p.add_argument(
+        "--out-name", default="",
+        help="optional output soup filename (default: osrt_soup_<steps>.pt)",
     )
     p.add_argument("--tokenizer", default="./tokenizer")
     p.add_argument("--local-dir", default="./checkpoints/soup")
@@ -89,12 +98,32 @@ def main(argv: list[str] | None = None) -> None:
             if lp:
                 paths.append((os.path.basename(lp), lp))
     else:
-        if not args.repo or not args.ckpts:
-            raise SystemExit("Provide either --local-ckpts or both --repo and --ckpts")
-        for n in args.ckpts.split(","):
-            n = n.strip()
-            if n:
-                paths.append((n, hf_hub_download(args.repo, n, local_dir=args.local_dir)))
+        if not args.ckpts:
+            raise SystemExit("Provide either --local-ckpts or --ckpts")
+        for spec in args.ckpts.split(","):
+            spec = spec.strip()
+            if not spec:
+                continue
+            if "::" in spec:
+                src_repo, fname = spec.split("::", 1)
+                src_repo, fname = src_repo.strip(), fname.strip()
+                dl_dir = os.path.join(args.local_dir, "dl", src_repo.replace("/", "__"))
+                label = f"{src_repo.split('/')[-1]}/{fname}"
+            else:
+                if not args.repo:
+                    raise SystemExit("--repo is required for bare checkpoint names")
+                src_repo, fname = args.repo, spec
+                dl_dir = args.local_dir
+                label = fname
+            paths.append((label, hf_hub_download(src_repo, fname, local_dir=dl_dir)))
+
+    weights: list[float] | None = None
+    if args.weights.strip():
+        weights = [float(x.strip()) for x in args.weights.split(",") if x.strip()]
+        if len(weights) != len(paths):
+            raise SystemExit(
+                f"--weights count ({len(weights)}) != checkpoints ({len(paths)})"
+            )
 
     sds, steps = {}, []
     cfg: OSRTConfig | None = None
@@ -102,17 +131,21 @@ def main(argv: list[str] | None = None) -> None:
     last_stage = None
     for n, path in paths:
         ck = torch.load(path, map_location="cpu", weights_only=False)
-        if cfg is None:
-            cfg = _config_from_checkpoint(ck, tok)
-            last_shape = ck.get("model_shape")
-            last_stage = ck.get("training_stage")
+        cfg = _config_from_checkpoint(ck, tok)
+        last_shape = ck.get("model_shape")
+        last_stage = ck.get("training_stage")
         sds[n] = ck["model_state_dict"]
         steps.append(int(ck.get("step", 0)))
         del ck
     assert cfg is not None, "No checkpoints provided"
     names = [n for n, _ in paths]
-    soup_name = "osrt_soup_" + "_".join(str(s) for s in steps) + ".pt"
-    sds[soup_name] = average_state_dicts([sds[n] for n in names])
+    if args.out_name.strip():
+        soup_name = os.path.basename(args.out_name.strip())
+        if not soup_name.endswith(".pt"):
+            soup_name += ".pt"
+    else:
+        soup_name = "osrt_soup_" + "_".join(str(s) for s in steps) + ".pt"
+    sds[soup_name] = average_state_dicts([sds[n] for n in names], weights=weights)
 
     results: dict[str, dict[str, float]] = {}
     if not args.skip_eval:
@@ -159,6 +192,7 @@ def main(argv: list[str] | None = None) -> None:
             "training_stage": last_stage,
             "model_state_dict": sds[soup_name],
             "soup_of": names,
+            "soup_weights": weights,
             "heldout": results,
         },
         out,

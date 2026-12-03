@@ -52,6 +52,15 @@ def test_chat_extraction_returns_code_fence_body_for_code_replies():
     assert w._extract_answer(reply) == "def f(x):\n    return x + 1\n"
     prose = "Use a loop:\n```python\nfor i in x: pass\n```"
     assert w._extract_answer(prose) == prose  # fence not at the start: left alone
+    tagged_code = (
+        "<|think|>Simple add.<|/think|>"
+        "<|answer|>```python\ndef f(x):\n    return x + 1\n```<|/answer|><|end_turn|>"
+    )
+    assert w._extract_answer(tagged_code) == "def f(x):\n    return x + 1\n"
+    tagged_num = "<|think|>6 * 7 = 42<|/think|><|answer|>$1,242<|/answer|><|end_turn|>"
+    assert w._extract_answer(tagged_num) == "$1,242\n#### 1242"
+    tagged_ifeval = "<|think|>plan<|/think|><|answer|>hello world<|/answer|><|end_turn|>"
+    assert w._extract_answer(tagged_ifeval) == "hello world"
 
 
 def test_chat_wrap_uses_render_chat_with_generation_prompt():
@@ -95,3 +104,13 @@ def test_generate_helpers_group_stop_and_cut():
     assert w._cut_generated([5, 6], stop_ids) == [5, 6]
     assert w._postprocess("The answer is 4.\n\nQuestion: next", st["until"]) == (
         "The answer is 4.")
+    # Chat-mode HumanEval: `\ndef` stop must not chop off a fenced or self-contained solution
+    he_until = ("\nclass", "\ndef", "\n#", "\n@", "\nprint", "\nif", "\n```", "<|end_turn|>")
+    fenced_he = (
+        "Here is the Python function:\n```python\ndef has_close(xs, t):\n    return False\n```<|end_turn|>"
+    )
+    assert w._postprocess(fenced_he, he_until) == "def has_close(xs, t):\n    return False\n"
+    import_he = "from typing import List\n\ndef sep(s: str) -> List[str]:\n    return []<|end_turn|>"
+    assert w._postprocess(import_he, he_until) == "from typing import List\n\ndef sep(s: str) -> List[str]:\n    return []\n"
+    indented_he = "    return x + 1\n\ndef helper(): pass"
+    assert w._postprocess(indented_he, he_until) == "return x + 1"

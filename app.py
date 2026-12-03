@@ -815,10 +815,12 @@ def run_soup(
     sft_eval: bool = True,
     push: bool = True,
     eval_steps: int = 20,
+    weights: str = "",
+    out_name: str = "",
 ) -> dict:
-    """Average checkpoints from an HF repo, score constituents + soup on
-    FineWeb (+ optional 64K SFT holdout), push soup/<name>.pt, and return
-    results + best checkpoint filename."""
+    """Average checkpoints from an HF repo (or cross-repo `org/repo::file.pt`
+    specs, with optional weights), score constituents + soup on FineWeb
+    (+ optional 64K SFT holdout), push soup/<name>.pt, and return results."""
     import os
     import subprocess
     import sys
@@ -837,6 +839,10 @@ def run_soup(
         "--local-dir", local_dir,
         "--eval-steps", str(eval_steps),
     ]
+    if weights:
+        cmd.extend(["--weights", weights])
+    if out_name:
+        cmd.extend(["--out-name", out_name])
     if sft_eval:
         cmd.append("--sft-eval")
     if push:
@@ -844,12 +850,17 @@ def run_soup(
     env = {**os.environ, "PYTHONPATH": "/root/src:/root"}
     subprocess.run(cmd, env=env, check=True)
 
-    soup_files = sorted(
-        f for f in os.listdir(local_dir) if f.startswith("osrt_soup_") and f.endswith(".pt")
-    )
-    if not soup_files:
-        raise RuntimeError(f"soup.py did not produce osrt_soup_*.pt in {local_dir}")
-    soup_name = soup_files[-1]
+    if out_name:
+        soup_name = os.path.basename(out_name)
+        if not soup_name.endswith(".pt"):
+            soup_name += ".pt"
+    else:
+        soup_files = sorted(
+            f for f in os.listdir(local_dir) if f.startswith("osrt_soup_") and f.endswith(".pt")
+        )
+        if not soup_files:
+            raise RuntimeError(f"soup.py did not produce osrt_soup_*.pt in {local_dir}")
+        soup_name = soup_files[-1]
     ck = torch.load(
         os.path.join(local_dir, soup_name), map_location="cpu", weights_only=False,
     )
@@ -1287,6 +1298,7 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          stage_steps: int = 0, stage_stop_step: int = 0,
          stage_require_resume: bool = False,
          soup_run: bool = False, soup_ckpts: str = "",
+         soup_weights: str = "", soup_out_name: str = "",
          soup_sft_eval: bool = True, soup_push: bool = True,
          eval_long_ctx: bool = False,
          eval_lengths: str = "4096,32768,65536,131072,262144",
@@ -1318,6 +1330,7 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
     if soup_run:
         res = run_soup.remote(
             hf_repo, soup_ckpts, soup_sft_eval, soup_push,
+            weights=soup_weights, out_name=soup_out_name,
         )
         print(res)
         return

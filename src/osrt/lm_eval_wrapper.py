@@ -339,15 +339,16 @@ class OSRTLMEval(LM):
         return wrapped or f"<|user|>{context}<|assistant|>"
 
     def _extract_answer(self, text: str) -> str:
-        """Chat-mode post-processing for the v7 contract (no think/answer tags).
+        """Chat-mode post-processing for OSRT v7 (`<|think|>` / `<|answer|>` / bare).
 
         * cut at `<|end_turn|>` (the trained end of an assistant turn);
-        * a `\\boxed{X}` answer (OpenMathInstruct-2 style) gets "\n#### X"
-          appended so lm-eval's gsm8k strict-match filter finds it, while the
-          flexible filter still sees the last number;
+        * strip `<|confession|>...<|/confession|>`, unwrap `<|answer|>...<|/answer|>`
+          if present, otherwise strip `<|think|>...<|/think|>` reasoning spans;
         * a reply that is a fenced code block (HumanEval under chat) returns
           the body of the first ```python / ``` fence, so the harness appends
-          runnable code to the prompt instead of markdown.
+          runnable code to the prompt instead of markdown;
+        * a `\\boxed{X}` answer (or a bare numeric `<|answer|>X<|/answer|>`)
+          gets `\n#### X` appended so lm-eval's gsm8k strict-match filter finds it.
         Off when extract_answer_block=False (base-model mode).
         """
         if not self._extract_answer_block:
@@ -355,7 +356,15 @@ class OSRTLMEval(LM):
         cut = text.find("<|end_turn|>")
         if cut != -1:
             text = text[:cut]
-        text = text.strip()
+        text = re.sub(r"<\|confession\|>.*?(?:<\|/confession\|>|$)", "", text, flags=re.S)
+        had_answer_tag = False
+        m_ans = re.search(r"<\|answer\|>(.*?)(?:<\|/answer\|>|$)", text, flags=re.S)
+        if m_ans is not None:
+            had_answer_tag = True
+            text = m_ans.group(1).strip()
+        else:
+            text = re.sub(r"<\|think\|>.*?<\|/think\|>", "", text, flags=re.S)
+            text = text.replace("<|think|>", "").replace("<|/think|>", "").strip()
         fence = re.search(
             r"```(?:python|py|python3)?[ \t]*\n(.*?)(?:```|$)", text, re.S)
         if fence is not None and text.lstrip().startswith("```"):
@@ -363,6 +372,22 @@ class OSRTLMEval(LM):
         boxed = re.findall(r"\\boxed\{([^{}]*)\}", text)
         if boxed:
             ans = boxed[-1].strip().replace(",", "").replace("$", "")
+            return f"{text}\n#### {ans}"
+        if (
+            had_answer_tag
+            and "####" not in text
+            and re.fullmatch(
+                r"[\$£€]?\s*[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?",
+                text,
+            )
+        ):
+            ans = (
+                text.replace(",", "")
+                .replace("$", "")
+                .replace("£", "")
+                .replace("€", "")
+                .strip()
+            )
             return f"{text}\n#### {ans}"
         return text
 
@@ -574,6 +599,35 @@ class OSRTLMEval(LM):
         return gen_ids
 
     def _postprocess(self, text: str, until: tuple[str, ...]) -> str:
+        # In chat mode on code-completion tasks (e.g. HumanEval passing
+        # until=("\ndef", "\nclass", ...)), a chat/RLVR model often responds with
+        # a complete self-contained fenced function or imports + `def ...` inside
+        # `<|think|>`/`<|answer|>` ending at `<|end_turn|>`. Cutting at `\ndef`
+        # before extracting the code block destroys the entire function.
+        is_code_completion_stops = any(s in until for s in ("\ndef", "\nclass"))
+        if self._extract_answer_block and is_code_completion_stops:
+            cut_et = text.find("<|end_turn|>")
+            raw_turn = text[:cut_et] if cut_et != -1 else text
+            unwrapped = re.sub(
+                r"<\|confession\|>.*?(?:<\|/confession\|>|$)", "", raw_turn, flags=re.S
+            )
+            m_ans = re.search(
+                r"<\|answer\|>(.*?)(?:<\|/answer\|>|$)", unwrapped, flags=re.S
+            )
+            if m_ans is not None:
+                unwrapped = m_ans.group(1).strip()
+            else:
+                unwrapped = re.sub(r"<\|think\|>.*?<\|/think\|>", "", unwrapped, flags=re.S)
+                unwrapped = unwrapped.replace("<|think|>", "").replace("<|/think|>", "").strip()
+            fence = re.search(
+                r"```(?:python|py|python3)?[ \t]*\n(.*?)(?:```|$)", unwrapped, flags=re.S
+            )
+            if fence is not None:
+                return fence.group(1).rstrip() + "\n"
+            # Bare self-contained Python starting with `from ...` / `import ...` / `def ...`
+            if re.match(r"^(?:from\s+\S+\s+import|import\s+\S+|def\s+\w+)", unwrapped):
+                return unwrapped.rstrip() + "\n"
+
         min_idx = math.inf
         for stop in until:
             idx = text.find(stop)

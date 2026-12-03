@@ -82,6 +82,19 @@ def test_soup_main_preserves_config(tmp_path: Path) -> None:
     assert ck["config"]["max_position_embeddings"] == 128
     assert ck["step"] == 200
 
+    soup_main([
+        "--local-ckpts", f"{p1},{p2}",
+        "--weights", "0.25,0.75",
+        "--out-name", "osrt_soup_weighted.pt",
+        "--tokenizer", "tokenizer",
+        "--local-dir", str(out_dir),
+        "--skip-eval",
+    ])
+    wpath = out_dir / "osrt_soup_weighted.pt"
+    assert wpath.is_file()
+    wck = torch.load(wpath, map_location="cpu", weights_only=False)
+    assert wck["soup_weights"] == [0.25, 0.75]
+
 
 def test_qat_main_2steps_and_loop_mse_only_has_nonzero_student_grad(tmp_path: Path) -> None:
     from scripts.train_qat import main as qat_main

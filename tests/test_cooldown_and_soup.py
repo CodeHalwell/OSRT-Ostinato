@@ -26,3 +26,11 @@ def test_average_state_dicts_means_floats_and_keeps_buffers():
     out = average_state_dicts([a, b])
     assert torch.equal(out["w"], torch.tensor([2.0, 4.0]))
     assert torch.equal(out["n"], torch.tensor([2]))
+
+
+def test_average_state_dicts_supports_weights():
+    a = {"w": torch.tensor([0.0, 4.0]), "n": torch.tensor([1])}
+    b = {"w": torch.tensor([4.0, 0.0]), "n": torch.tensor([2])}
+    out = average_state_dicts([a, b], weights=[0.25, 0.75])
+    assert torch.allclose(out["w"], torch.tensor([3.0, 1.0]))
+    assert torch.equal(out["n"], torch.tensor([2]))
