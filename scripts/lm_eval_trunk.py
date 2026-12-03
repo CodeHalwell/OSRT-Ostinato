@@ -57,14 +57,16 @@ def evaluate(ckpt: str, tasks: str, limit: int, tag: str, num_fewshot: int | Non
     from osrt.lm_eval_wrapper import OSRTLMEval
 
     vol.reload()
-    path = f"/vol/{hf_subdir}/{ckpt}"
+    sub = hf_subdir.strip("/")
+    rel = f"{sub}/{ckpt}" if sub else ckpt
+    path = f"/vol/{rel}"
     if not os.path.exists(path) and hf_repo:
         # Not on this workspace's volume: pull the full checkpoint from the
         # private HF mirror (Modal -> HF is fast; the laptop path is not).
         from huggingface_hub import hf_hub_download
-        print(f"[lm_eval] {path} absent; downloading {hf_subdir}/{ckpt} from "
+        print(f"[lm_eval] {path} absent; downloading {rel} from "
               f"{hf_repo}", flush=True)
-        path = hf_hub_download(hf_repo, f"{hf_subdir}/{ckpt}", local_dir="/root/ckpt")
+        path = hf_hub_download(hf_repo, rel, local_dir="/root/ckpt")
     assert os.path.exists(path), path
     wrapper = OSRTLMEval(ckpt_path=path, tokenizer_path="/root/tokenizer",
                          batch_size=batch_size, base_model=not chat,
