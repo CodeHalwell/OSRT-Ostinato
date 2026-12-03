@@ -491,20 +491,30 @@ def main(argv: list[str] | None = None) -> None:
         if step % cfg.ckpt_interval == 0 or step == cfg.total_steps:
             ckpt_path = os.path.join(args.ckpt_dir, f"osrt_vision_step_{step}.pt")
             tmp_path = f"{ckpt_path}.tmp"
+            is_final = step == cfg.total_steps
+            extra_meta: dict = {"config": lm_cfg.to_dict()}
+            if not is_final:
+                extra_meta["optimizer_state_dict"] = optimizer.state_dict()
             model.save_vision_checkpoint(
                 tmp_path,
                 include_lm=(args.stage == "sft"),
                 step=step,
-                extra={
-                    "config": lm_cfg.to_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
-                },
+                extra=extra_meta,
             )
             os.replace(tmp_path, ckpt_path)
             print(f"[vision-{args.stage}] saved {ckpt_path}", flush=True)
+            if is_final:
+                for old in os.listdir(args.ckpt_dir):
+                    if (
+                        old.startswith("osrt_vision_step_")
+                        and old.endswith(".pt")
+                        and old != os.path.basename(ckpt_path)
+                    ):
+                        os.remove(os.path.join(args.ckpt_dir, old))
             if sync is not None:
                 if not sync.flush(
-                    args.hf_repo, args.ckpt_dir, "osrt_vision", keep_remote=3,
+                    args.hf_repo, args.ckpt_dir, "osrt_vision",
+                    keep_remote=(1 if is_final else 2),
                 ):
                     raise RuntimeError(
                         f"[vision-{args.stage}] HF flush failed for {ckpt_path}"
