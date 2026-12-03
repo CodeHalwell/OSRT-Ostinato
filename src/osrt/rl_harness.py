@@ -172,16 +172,21 @@ class PythonSandboxEnv(AgentEnv):
         return p
 
     def _run_py(self, code: str) -> tuple[int, str]:
-        wrapped = "import sys as _osrt_sys; _osrt_sys.path.insert(0, '.')\n" + code
-
-        def _limit_resources() -> None:
-            try:
-                import resource
-                cpu_lim = max(2, int(self.timeout_sec) + 1)
-                resource.setrlimit(resource.RLIMIT_CPU, (cpu_lim, cpu_lim))
-                resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024 * 1024, 16 * 1024 * 1024))
-            except Exception:  # noqa: BLE001
-                pass
+        cpu_lim = max(2, int(self.timeout_sec) + 1)
+        # Apply rlimits inside the child instead of `preexec_fn` so Python uses
+        # `posix_spawn` rather than `fork()` in a multi-threaded CUDA process
+        # (eliminates CUDAGraph fork warnings and thread-pool fork hazards).
+        preamble = (
+            "import sys as _osrt_sys\n"
+            "_osrt_sys.path.insert(0, '.')\n"
+            "try:\n"
+            "    import resource as _osrt_res\n"
+            f"    _osrt_res.setrlimit(_osrt_res.RLIMIT_CPU, ({cpu_lim}, {cpu_lim}))\n"
+            "    _osrt_res.setrlimit(_osrt_res.RLIMIT_FSIZE, (16777216, 16777216))\n"
+            "except Exception:\n"
+            "    pass\n"
+        )
+        wrapped = preamble + code
 
         try:
             proc = subprocess.run(
@@ -195,7 +200,6 @@ class PythonSandboxEnv(AgentEnv):
                     "HOME": str(self.root),
                     "TMPDIR": str(self.root),
                 },
-                preexec_fn=_limit_resources,
             )
             combined = (proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip()
             return proc.returncode, combined

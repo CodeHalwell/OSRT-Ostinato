@@ -228,7 +228,7 @@ class DirectPythonCodeEnv(AgentEnv):
         test_assertions: list[str] | None = None,
         pytest_code: str | None = None,
         setup_code: str = "",
-        timeout_sec: float = 4.0,
+        timeout_sec: float = 2.0,
         source: str = "mbpp",
     ) -> None:
         self.test_assertions = list(test_assertions or [])
@@ -298,24 +298,23 @@ class DirectPythonCodeEnv(AgentEnv):
                     "print(json.dumps({'passed': passed, 'total': len(tests)}))\n"
                 )
 
-            def _limit() -> None:
-                try:
-                    import resource
-                    cpu = max(2, int(self.timeout_sec) + 1)
-                    resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
-                    resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024 * 1024, 16 * 1024 * 1024))
-                except Exception:  # noqa: BLE001
-                    pass
-
+            cpu_lim = max(2, int(self.timeout_sec) + 1)
+            rlimit_preamble = (
+                "try:\n"
+                "    import resource as _osrt_res\n"
+                f"    _osrt_res.setrlimit(_osrt_res.RLIMIT_CPU, ({cpu_lim}, {cpu_lim}))\n"
+                "    _osrt_res.setrlimit(_osrt_res.RLIMIT_FSIZE, (16777216, 16777216))\n"
+                "except Exception:\n"
+                "    pass\n"
+            )
             try:
                 proc = subprocess.run(
-                    [sys.executable, "-B", "-I", "-c", runner],
+                    [sys.executable, "-B", "-I", "-c", rlimit_preamble + runner],
                     cwd=str(root),
                     capture_output=True,
                     text=True,
                     timeout=self.timeout_sec,
                     env={"PATH": "/usr/bin:/bin", "HOME": str(root), "TMPDIR": str(root)},
-                    preexec_fn=_limit,
                 )
             except subprocess.TimeoutExpired:
                 return 0.0, {"passed": False, "reason": "timeout", "violated": True}
