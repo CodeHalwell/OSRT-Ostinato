@@ -1116,10 +1116,13 @@ def run_qat(
     init_hf_repo: str,
     init_hf_file: str,
     hf_repo: str = "",
-    steps: int = 1000,
-    group_size: int = 64,
+    steps: int = 500,
+    group_size: int = 0,
+    batch_size: int = 4,
+    grad_accum: int = 4,
 ) -> dict:
-    """Track Q: Self-distilled STE QAT-KD (`q4` or `q2`) + packed export."""
+    """Track Q: Self-distilled STE QAT-KD (`q4`, `nvfp4`, `q2`) + packed export
+    + direct weakness eval on the reconstructed exported bundle."""
     import json
     import os
     import subprocess
@@ -1129,6 +1132,7 @@ def run_qat(
 
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     vol.reload()
+    eff_group = group_size if group_size > 0 else (16 if mode == "nvfp4" else 64)
     target_repo = hf_repo or f"HallD/OSRT-Ostinato-v7-qat-{mode}"
     api = HfApi()
     api.create_repo(target_repo, private=True, exist_ok=True)
@@ -1138,6 +1142,8 @@ def run_qat(
     out_dir = f"/vol/qat_{mode}"
     export_dir = f"/vol/qat_{mode}/export"
     os.makedirs(export_dir, exist_ok=True)
+    deq_ckpt = f"/tmp/osrt_v7_{mode}_dequant_eval.pt"
+    weak_json = f"/tmp/weaknesses_qat_{mode}.json"
     env = {**os.environ, "PYTHONPATH": "/root/src:/root"}
     try:
         subprocess.run(
@@ -1147,8 +1153,10 @@ def run_qat(
                 "--ckpt", ckpt_path,
                 "--tokenizer-path", "/root/tokenizer",
                 "--mode", mode,
-                "--group-size", str(group_size),
+                "--group-size", str(eff_group),
                 "--steps", str(steps),
+                "--batch-size", str(batch_size),
+                "--grad-accum", str(grad_accum),
                 "--out-dir", out_dir,
                 "--hf-repo", target_repo,
             ],
@@ -1162,8 +1170,9 @@ def run_qat(
                 "/root/scripts/export_quant.py",
                 "--ckpt", qat_ckpt,
                 "--mode", mode,
-                "--group-size", str(group_size),
+                "--group-size", str(eff_group),
                 "--out-dir", export_dir,
+                "--write-dequant-ckpt", deq_ckpt,
             ],
             env=env,
             check=True,
@@ -1180,6 +1189,25 @@ def run_qat(
             repo_id=target_repo,
             repo_type="model",
         )
+        subprocess.run(
+            [
+                sys.executable,
+                "/root/scripts/eval_weaknesses.py",
+                "--ckpt", deq_ckpt,
+                "--tokenizer", "/root/tokenizer",
+                "--device", "cuda",
+                "--out", weak_json,
+            ],
+            env=env,
+            check=True,
+        )
+        api.upload_file(
+            path_or_fileobj=weak_json,
+            path_in_repo=f"evals/weaknesses_qat_{mode}.json",
+            repo_id=target_repo,
+            repo_type="model",
+            commit_message=f"Add exported {mode} weakness eval",
+        )
     finally:
         vol.commit()
     manifest_path = f"{export_dir}/osrt_v7_{mode}_manifest.json"
@@ -1187,12 +1215,19 @@ def run_qat(
     if os.path.exists(manifest_path):
         with open(manifest_path, encoding="utf-8") as fh:
             manifest = json.load(fh)
+    weak_res = {}
+    if os.path.exists(weak_json):
+        with open(weak_json, encoding="utf-8") as fh:
+            weak_res = json.load(fh)
     return {
         "stage": f"qat_{mode}",
         "steps": steps,
+        "group_size": eff_group,
         "hf_repo": target_repo,
         "total_mb": manifest.get("total_mb"),
         "mean_rel_error": manifest.get("mean_rel_error"),
+        "weaknesses_passed": weak_res.get("total_passed"),
+        "weaknesses_total": weak_res.get("total_probes"),
     }
 
 
@@ -1219,7 +1254,8 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          rlvr_use_vllm: bool = True, rlvr_vllm_gpu_util: float = 0.35,
          vision_stage: str = "", vision_steps: int = 0,
          init_proj_repo: str = "", init_proj_file: str = "",
-         qat_mode: str = "", qat_steps: int = 1000, qat_group_size: int = 64,
+         qat_mode: str = "", qat_steps: int = 500, qat_group_size: int = 0,
+         qat_batch_size: int = 4, qat_grad_accum: int = 4,
          micro_batch_scale: float = 1.0, wandb_run_id: str = "") -> None:
     """Stages: --stage-config <name> (long_ctx_32k/128k/256k, full_sft_v2/long),
     --eval-long-ctx, --rlvr-run, --vision-stage align|sft, --qat-mode q4|q2,
@@ -1266,7 +1302,7 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
         target_repo = hf_repo or f"HallD/OSRT-Ostinato-v7-qat-{qat_mode}"
         call = run_qat.spawn(
             qat_mode, init_hf_repo, init_hf_file, target_repo,
-            qat_steps, qat_group_size,
+            qat_steps, qat_group_size, qat_batch_size, qat_grad_accum,
         )
         print(
             f"spawned qat-{qat_mode}: {call.object_id} — mirrors to {target_repo} "

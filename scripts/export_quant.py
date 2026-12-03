@@ -146,6 +146,11 @@ def main() -> None:
     p.add_argument("--mode", type=str, default="q4", choices=("q4", "q2", "nvfp4"))
     p.add_argument("--group-size", type=int, default=64)
     p.add_argument("--out-dir", type=str, required=True)
+    p.add_argument(
+        "--write-dequant-ckpt", type=str, default="",
+        help="Optional path to save a dequantised checkpoint reconstructed directly "
+             "from the exported safetensors+manifest for zero-gap downstream eval.",
+    )
     args = p.parse_args()
 
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
@@ -157,12 +162,14 @@ def main() -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     try:
-        from safetensors.torch import save_file
+        from safetensors.torch import load_file, save_file
         weight_path = out_dir / f"osrt_v7_{args.mode}.safetensors"
         save_file(packed, str(weight_path))
+        reloaded = load_file(str(weight_path), device="cpu")
     except ImportError:
         weight_path = out_dir / f"osrt_v7_{args.mode}.pt"
         torch.save(packed, weight_path)
+        reloaded = torch.load(weight_path, map_location="cpu", weights_only=False)
 
     manifest_path = out_dir / f"osrt_v7_{args.mode}_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2))
@@ -172,6 +179,17 @@ def main() -> None:
         f"breakdown={manifest['mb_by_scheme']})",
         flush=True,
     )
+    if args.write_dequant_ckpt:
+        deq_sd = dequantise_exported_state_dict(reloaded, manifest)
+        deq_payload = {
+            "step": ckpt.get("step", 0),
+            "mode": args.mode,
+            "group_size": args.group_size,
+            "config": ckpt.get("config"),
+            "model_state_dict": deq_sd,
+        }
+        torch.save(deq_payload, args.write_dequant_ckpt)
+        print(f"Wrote dequantised eval checkpoint -> {args.write_dequant_ckpt}", flush=True)
 
 
 if __name__ == "__main__":
