@@ -181,11 +181,16 @@ def main() -> None:
     )
     if args.write_dequant_ckpt:
         deq_sd = dequantise_exported_state_dict(reloaded, manifest)
+        deq_cfg = dict(ckpt["config"]) if isinstance(ckpt.get("config"), dict) else None
+        if deq_cfg is not None:
+            # Export drops training-only `mtp_heads.*` tensors; zero
+            # `num_mtp_heads` so strict inference loaders match cleanly.
+            deq_cfg["num_mtp_heads"] = 0
         deq_payload = {
             "step": ckpt.get("step", 0),
             "mode": args.mode,
             "group_size": args.group_size,
-            "config": ckpt.get("config"),
+            "config": deq_cfg,
             "model_state_dict": deq_sd,
         }
         torch.save(deq_payload, args.write_dequant_ckpt)
