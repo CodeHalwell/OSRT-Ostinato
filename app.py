@@ -1287,6 +1287,97 @@ def run_qat(
     }
 
 
+KD_GPU = __import__("os").environ.get("OSRT_KD_GPU", TRUNK_GPU)
+
+
+@app.function(
+    gpu=KD_GPU,
+    timeout=TRUNK_TIMEOUT_H * 3600,
+    volumes={"/vol": vol},
+    secrets=[modal.Secret.from_name("hf-secret"),
+             modal.Secret.from_name("wandb-secret")],
+)
+def run_kd(
+    init_hf_repo: str,
+    init_hf_file: str,
+    hf_repo: str = "HallD/OSRT-Ostinato-kd-v1",
+    teacher_model: str = "HuggingFaceTB/SmolLM2-1.7B",
+    steps: int = 2500,
+    stop_step: int = 0,
+    seq_len: int = 4096,
+    batch_size: int = 4,
+    know_micros: int = 5,
+    replay_micros: int = 3,
+    peak_lr: float = 2e-5,
+    muon_lr: float = 6e-4,
+    lr_schedule: str = "wsd",
+    wsd_decay_frac: float = 0.15,
+    ckpt_interval: int = 250,
+    eval_interval: int = 250,
+    eval_steps: int = 20,
+    log_interval: int = 10,
+    wandb_run_name: str = "osrt-v7-kd-v1",
+) -> dict:
+    """Track KD: Exact-vocab dual-teacher knowledge distillation (SmolLM2-1.7B
+    + frozen OSRT replay anchor) with chunked exact full-vocab CE + KL."""
+    import os
+    import subprocess
+    import sys
+
+    from huggingface_hub import HfApi, hf_hub_download
+
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = "/vol/inductor_cache"
+    vol.reload()
+    if hf_repo:
+        HfApi().create_repo(hf_repo, private=True, exist_ok=True)
+    ckpt_path = hf_hub_download(
+        init_hf_repo, init_hf_file, local_dir="/root/base_kd",
+    )
+    out_dir = f"/vol/{hf_repo.split('/')[-1]}" if hf_repo else "/tmp/kd_smoke"
+    os.makedirs(out_dir, exist_ok=True)
+    cmd = [
+        sys.executable,
+        "/root/scripts/train_kd.py",
+        "--ckpt", ckpt_path,
+        "--tokenizer-path", "/root/tokenizer",
+        "--teacher-model", teacher_model,
+        "--out-dir", out_dir,
+        "--steps", str(steps),
+        "--stop-step", str(stop_step),
+        "--seq-len", str(seq_len),
+        "--batch-size", str(batch_size),
+        "--know-micros", str(know_micros),
+        "--replay-micros", str(replay_micros),
+        "--peak-lr", str(peak_lr),
+        "--min-lr", str(peak_lr * 0.1),
+        "--muon-lr", str(muon_lr),
+        "--muon-min-lr", str(muon_lr * 0.1),
+        "--lr-schedule", lr_schedule,
+        "--wsd-decay-frac", str(wsd_decay_frac),
+        "--ckpt-interval", str(ckpt_interval),
+        "--eval-interval", str(eval_interval),
+        "--eval-steps", str(eval_steps),
+        "--log-interval", str(log_interval),
+        "--wandb-run-name", wandb_run_name,
+        "--keep-remote", "2",
+    ]
+    if hf_repo:
+        cmd.extend(["--hf-repo", hf_repo])
+    env = {**os.environ, "PYTHONPATH": "/root/src:/root"}
+    try:
+        subprocess.run(cmd, env=env, check=True)
+    finally:
+        vol.commit()
+    return {
+        "hf_repo": hf_repo,
+        "teacher_model": teacher_model,
+        "steps": steps,
+        "stop_step": stop_step,
+        "out_dir": out_dir,
+    }
+
+
 @app.local_entrypoint()
 def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          spawn: bool = False, sanity: bool = False, sanity_steps: int = 30,
@@ -1322,6 +1413,14 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          init_proj_repo: str = "", init_proj_file: str = "",
          qat_mode: str = "", qat_steps: int = 500, qat_group_size: int = 0,
          qat_batch_size: int = 4, qat_grad_accum: int = 4,
+         kd_run: bool = False, kd_teacher: str = "HuggingFaceTB/SmolLM2-1.7B",
+         kd_steps: int = 2500, kd_stop_step: int = 0, kd_seq_len: int = 4096,
+         kd_batch_size: int = 4, kd_know_micros: int = 5,
+         kd_replay_micros: int = 3, kd_peak_lr: float = 2e-5,
+         kd_muon_lr: float = 6e-4, kd_lr_schedule: str = "wsd",
+         kd_wsd_decay_frac: float = 0.15, kd_ckpt_interval: int = 250,
+         kd_eval_interval: int = 250, kd_eval_steps: int = 20,
+         kd_log_interval: int = 10, kd_wandb_name: str = "osrt-v7-kd-v1",
          micro_batch_scale: float = 1.0, wandb_run_id: str = "") -> None:
     """Stages: --stage-config <name> (long_ctx_32k/128k/256k, full_sft_v2/long),
     --eval-long-ctx, --rlvr-run, --vision-stage align|sft, --qat-mode q4|q2,
@@ -1341,6 +1440,26 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
             eval_n_per_task, eval_chat_format, eval_weaknesses, hf_repo,
         )
         print(res)
+        return
+    if kd_run:
+        target_repo = (
+            ""
+            if hf_repo.lower() == "none"
+            else (hf_repo or "HallD/OSRT-Ostinato-kd-v1")
+        )
+        call = run_kd.spawn(
+            init_hf_repo, init_hf_file, target_repo,
+            kd_teacher, kd_steps, kd_stop_step, kd_seq_len,
+            kd_batch_size, kd_know_micros, kd_replay_micros,
+            kd_peak_lr, kd_muon_lr, kd_lr_schedule, kd_wsd_decay_frac,
+            kd_ckpt_interval, kd_eval_interval, kd_eval_steps,
+            kd_log_interval, kd_wandb_name,
+        )
+        print(
+            f"spawned kd: {call.object_id} — mirrors to {target_repo} "
+            f"(init={init_hf_repo}/{init_hf_file}, teacher={kd_teacher}, "
+            f"steps={kd_steps}, stop={kd_stop_step}, gpu={KD_GPU})"
+        )
         return
     if rlvr_run:
         target_repo = (

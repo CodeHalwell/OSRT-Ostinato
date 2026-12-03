@@ -910,6 +910,7 @@ _ANS_BLOCK_RE = re.compile(r"<\|answer\|>(.*?)<\|/answer\|>", re.DOTALL)
 _TOOL_RES_STRIP_RE = re.compile(r"<\|tool_result\|>.*?<\|/tool_result\|>", re.DOTALL)
 _CTRL_STRIP_RE = re.compile(r"<\|(?:end_turn|eot|assistant)\|>")
 _MULTI_WS_RE = re.compile(r"(?:\s{12,}|\n{6,})")
+_BLOAT_BULLET_RE = re.compile(r"(?:^|\n)\s*\*\s{2,}(?:Topic|Constraint|Task|Input|Question)\b", re.I)
 
 
 def _strip_env_observations(raw_response: str) -> str:
@@ -928,8 +929,9 @@ def score_format_reward(
 
     - On `ifeval`: rewards clean completion with zero leaked `<|think|>` or
       `<|answer|>` wrapper tags so whole-response formatting rules never clash.
-    - On reasoning/tool/code/RAG: rewards non-empty `<|think|>` (>=12 non-ws chars)
-      paired with non-empty `<|answer|>` (blocking empty-tag reward hacking).
+    - On reasoning/tool/code/RAG: actively penalises unclosed `<|think|>` blocks
+      (-0.5) and bloated prompt-restatement bullet outlines inside `<|think|>`
+      (-0.25), while rewarding concise `<|think|>` + non-empty `<|answer|>`.
     """
     txt = _strip_env_observations(raw_response)
     if domain == "ifeval":
@@ -943,14 +945,25 @@ def score_format_reward(
             return 0.0
         return 1.0 if len(txt.strip()) >= 2 else 0.0
 
+    # Unclosed <|think|> wastes the entire turn budget before emitting an answer
+    if "<|think|>" in txt and "<|/think|>" not in txt:
+        return -0.5
+
     m_ans = _ANS_BLOCK_RE.search(txt)
     has_ans = bool(m_ans and len(m_ans.group(1).strip()) >= 1)
     m_think = _THINK_BLOCK_RE.search(txt)
     has_real_think = bool(m_think and len(re.sub(r"\s+", "", m_think.group(1))) >= 12)
+    bloat_pen = 0.0
+    if m_think is not None:
+        think_txt = m_think.group(1)
+        if len(_BLOAT_BULLET_RE.findall(think_txt)) >= 3:
+            bloat_pen = 0.25
+        elif has_ans and len(think_txt) > 350 and len(think_txt) > 0.80 * max(1, len(txt)):
+            bloat_pen = 0.25
     if has_real_think and has_ans and not truncated:
-        return 1.0
+        return max(0.0, 1.0 - bloat_pen)
     if has_ans and not truncated:
-        return 0.5
+        return max(0.0, 0.5 - bloat_pen)
     return 0.0
 
 
@@ -970,10 +983,17 @@ def score_quality_reward(
         return -1.0
     words = re.findall(r"\S+", txt.lower())
     if len(words) >= 24:
-        ngrams = [tuple(words[i : i + 5]) for i in range(len(words) - 4)]
-        distinct = len(set(ngrams)) / float(len(ngrams))
-        if distinct < 0.65:
+        ngrams5 = [tuple(words[i : i + 5]) for i in range(len(words) - 4)]
+        distinct5 = len(set(ngrams5)) / float(len(ngrams5))
+        if distinct5 < 0.70:
             return -1.0
+        ngrams4 = [tuple(words[i : i + 4]) for i in range(len(words) - 3)]
+        counts4: dict[tuple[str, ...], int] = {}
+        for ng in ngrams4:
+            c = counts4.get(ng, 0) + 1
+            if c >= 4:
+                return -1.0
+            counts4[ng] = c
     if truncated:
         return -0.5
     budget = max(1, int(max_turn_tokens))
@@ -991,6 +1011,14 @@ _DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = {
     "code": 0.25,
     "ifeval": 0.20,
     "tool": 0.15,
+    "rag": 0.10,
+}
+
+_AGENTIC_V4_DOMAIN_WEIGHTS: dict[str, float] = {
+    "math": 0.25,
+    "tool": 0.25,
+    "code": 0.20,
+    "ifeval": 0.20,
     "rag": 0.10,
 }
 
@@ -1257,8 +1285,8 @@ class RLVRTaskPool:
             item = self.math_items[rng.randrange(len(self.math_items))]
             raw_prompt, ans, src = item["prompt"], item["answer"], item["source"]
         else:
-            # Procedural multi-step arithmetic & asymmetric percentage drills
-            variant = rng.randrange(3)
+            # Procedural multi-step arithmetic, UK reverse-VAT, & state-cancellation drills
+            variant = rng.randrange(5)
             if variant == 0:
                 up = rng.choice([10, 20, 25, 40, 50])
                 down = rng.choice([10, 20, 25, 30])
@@ -1280,6 +1308,33 @@ class RLVRTaskPool:
                     f"removes {c} damaged boxes. How many boxes remain?"
                 )
                 src = "proc_word"
+            elif variant == 2:
+                # Reverse VAT (gross = net * 1.20 -> net = gross / 1.20)
+                net = rng.choice([250, 400, 600, 800, 1000, 1200, 1500])
+                gross = int(round(net * 1.2))
+                vat = gross - net
+                ask_vat = rng.random() < 0.5
+                ans = str(vat if ask_vat else net)
+                target_q = "VAT amount" if ask_vat else "pre-VAT net price"
+                raw_prompt = (
+                    f"A UK invoice totals £{gross} inclusive of 20% VAT. "
+                    f"What is the {target_q} in pounds?"
+                )
+                src = "proc_reverse_vat"
+            elif variant == 3:
+                # Multi-step budget cancellation state tracking
+                budget = rng.choice([1200, 1500, 2000, 2500])
+                trip1 = rng.choice([240, 310, 380, 420])
+                trip2 = rng.choice([280, 350, 460, 540])
+                trip3 = rng.choice([180, 250, 320, 410])
+                ans = str(budget - trip2 - trip3)
+                raw_prompt = (
+                    f"You start with a £{budget} quarterly travel budget. "
+                    f"First you book a £{trip1} trip and a £{trip2} trip. "
+                    f"Later you book a £{trip3} trip, and the £{trip1} trip is cancelled "
+                    f"for a full refund. How many pounds remain in your budget?"
+                )
+                src = "proc_state_budget"
             else:
                 x = rng.randint(3, 19)
                 m = rng.randint(2, 9)
@@ -1477,8 +1532,49 @@ class RLVRTaskPool:
                         "required": ["flight_number"],
                     },
                 },
+                {
+                    "name": "create_calendar_event",
+                    "description": "Create a calendar meeting on an ISO YYYY-MM-DD date.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string"},
+                            "date": {"type": "string"},
+                            "start_time": {"type": "string"},
+                            "duration_minutes": {"type": "integer"},
+                        },
+                        "required": ["title", "date", "start_time", "duration_minutes"],
+                    },
+                },
             ]
-            t_pick = rng.randrange(5)
+            t_pick = rng.randrange(6)
+            if t_pick == 5:
+                today_d = rng.randint(10, 26)
+                tom_d = today_d + 1
+                today_iso = f"2026-11-{today_d:02d}"
+                tom_iso = f"2026-11-{tom_d:02d}"
+                title = rng.choice(["Q4 Review", "Risk Sync", "Infra Audit", "Roadmap Check"])
+                st = rng.choice(["09:30", "11:00", "14:30", "16:00"])
+                dur = rng.choice([30, 45, 60])
+                env = ToolDispatchAndRestraintEnv(
+                    tools_schema=schema,
+                    should_call=True,
+                    expected_tool="create_calendar_event",
+                    required_arg_substrings={"date": tom_iso, "start_time": st},
+                    tool_responses={
+                        "create_calendar_event": json.dumps({
+                            "status": "confirmed", "title": title,
+                            "date": tom_iso, "start_time": st, "duration_minutes": dur,
+                        }),
+                    },
+                    expected_answer_substrings=[tom_iso, st],
+                )
+                return (
+                    f"Today's date is {today_iso}. Schedule a {dur}-minute meeting titled "
+                    f"'{title}' for tomorrow at {st} using the calendar tool.",
+                    env,
+                    {"domain": "tool", "kind": "tool_exec_schedule_iso", "audit": False},
+                )
             if t_pick == 0:
                 day = f"2026-12-{rng.randint(10, 28)}"
                 meeting = rng.choice(["Design Sync", "Board Review", "Sprint Demo", "Clinic Checkup"])

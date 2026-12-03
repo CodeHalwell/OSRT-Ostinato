@@ -926,8 +926,8 @@ def _parse_rlvr_args(argv: list[str] | None = None):
         "--task-mix",
         type=str,
         default="procedural",
-        choices=("procedural", "full"),
-        help="'procedural' = offline 4-sandbox tasks; 'full' = 5-domain HF+procedural RLVRTaskPool",
+        choices=("procedural", "full", "full_v4"),
+        help="'procedural' = offline 4-sandbox; 'full' = 5-domain; 'full_v4' = boosted 25% agentic tool harness",
     )
     p.add_argument("--offline-pool", action="store_true", help="Run 5-domain RLVRTaskPool with offline procedural fallback")
     p.add_argument("--max-pool-per-source", type=int, default=2500)
@@ -1094,13 +1094,16 @@ def main(argv: list[str] | None = None) -> None:
         print(f"[rlvr] resumed from {resume_path} (step {start_step})", flush=True)
 
     task_pool = None
-    if args.task_mix == "full":
-        from osrt.rl_tasks import RLVRTaskPool
+    if args.task_mix in ("full", "full_v4"):
+        from osrt.rl_tasks import _AGENTIC_V4_DOMAIN_WEIGHTS, RLVRTaskPool
 
         task_pool = RLVRTaskPool(
             offline=args.offline_pool,
             seed=args.seed,
             max_per_source=args.max_pool_per_source,
+            domain_weights=(
+                _AGENTIC_V4_DOMAIN_WEIGHTS if args.task_mix == "full_v4" else None
+            ),
         )
 
     def _sample_task(t_seed: int, *, domain: str | None = None, single_turn_code: bool = False):
@@ -1425,26 +1428,16 @@ def main(argv: list[str] | None = None) -> None:
                 device=device,
             )
 
-            # Compute old_lps in policy.train() mode (under no_grad) so kernel
-            # dispatch matches epoch-0 new_lps bit-for-bit (exact s_ans == 1.0000,
-            # zero eval-packed vs train-unpacked bf16 ULP drift).
+            # Precompute frozen ref_lps once; mb.old_lps is captured directly
+            # from epoch-0 new_lps.detach() so clip_ep0 is identically 0.0000
+            # (no CUDA MoE atomic drift) and we save one full policy forward/step.
             policy.train()
-            with torch.no_grad(), torch.amp.autocast(
-                "cuda", dtype=torch.bfloat16, enabled=device.type == "cuda",
-            ):
-                for mb in microbatches:
-                    mb_mask = mb.m_ans | mb.m_conf
-                    mb.old_lps, _ = _gather_seq_log_probs_masked(
-                        policy,
-                        mb.packed_ids,
-                        mb_mask,
-                        cfg.real_vocab_size,
-                        position_ids=mb.position_ids,
-                        doc_ids=mb.doc_ids,
-                        max_chunk_tokens=args.max_chunk_tokens,
-                        compute_entropy=False,
-                    )
-                    if ref_model is not None:
+            if ref_model is not None:
+                with torch.no_grad(), torch.amp.autocast(
+                    "cuda", dtype=torch.bfloat16, enabled=device.type == "cuda",
+                ):
+                    for mb in microbatches:
+                        mb_mask = mb.m_ans | mb.m_conf
                         mb.ref_lps, _ = _gather_seq_log_probs_masked(
                             ref_model,
                             mb.packed_ids,
@@ -1483,6 +1476,8 @@ def main(argv: list[str] | None = None) -> None:
                             max_chunk_tokens=args.max_chunk_tokens,
                             compute_entropy=True,
                         )
+                        if epoch_idx == 0:
+                            mb.old_lps = new_lps.detach()
                         assert mb.old_lps is not None
                         mb_loss, mb_stats = compute_packed_microbatch_gspo_loss(
                             new_lps,

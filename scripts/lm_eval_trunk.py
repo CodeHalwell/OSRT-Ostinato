@@ -35,7 +35,7 @@ image = (
     .add_local_dir(
         str(Path(__file__).resolve().parent.parent / "tokenizer"), "/root/tokenizer")
 )
-vol = modal.Volume.from_name("osrt-v7-ladder-ckpt")
+vol = modal.Volume.from_name("osrt-v7-ladder-ckpt", create_if_missing=True)
 app = modal.App("osrt-lm-eval", image=image)
 
 

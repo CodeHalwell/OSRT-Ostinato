@@ -329,6 +329,17 @@ def test_gdpo_rewards_and_advantage_gating() -> None:
         truncated=False,
     ) == 0.5
     assert score_format_reward("42", domain="math", truncated=False) == 0.0
+    # Unclosed <|think|> is actively penalised (-0.5) and bloated bullet restate is docked (-0.25)
+    assert score_format_reward(
+        "<|think|>*   Topic: leverage\n*   Constraint 1: 3 lines",
+        domain="math",
+        truncated=True,
+    ) == -0.5
+    bloat = (
+        "<|think|>*   Topic: X\n*   Constraint 1: A\n*   Constraint 2: B\n*   Constraint 3: C"
+        "<|/think|><|answer|>42<|/answer|>"
+    )
+    assert score_format_reward(bloat, domain="math", truncated=False) == 0.75
     # IFEval forbids leaked <|think|> or <|answer|> wrapper tags
     assert score_format_reward("hello world<|end_turn|>", domain="ifeval", truncated=False) == 1.0
     assert score_format_reward("<|think|>plan<|/think|>hello", domain="ifeval", truncated=False) == 0.0
