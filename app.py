@@ -998,7 +998,7 @@ RLVR_GPU = __import__("os").environ.get("OSRT_RLVR_GPU", TRUNK_GPU)
 def run_rlvr(
     init_hf_repo: str,
     init_hf_file: str,
-    hf_repo: str = "HallD/OSRT-Ostinato-rlvr-v2",
+    hf_repo: str = "HallD/OSRT-Ostinato-rlvr-v3",
     steps: int = 500,
     group_size: int = 8,
     prompts_per_step: int = 4,
@@ -1010,8 +1010,8 @@ def run_rlvr(
     task_mix: str = "full",
     dynamic_sampling: bool = True,
     kl_coeff: float = 0.001,
-    clip_eps_low: float = 3e-4,
-    clip_eps_high: float = 4e-4,
+    clip_eps_low: float = 3e-3,
+    clip_eps_high: float = 4e-3,
     gdpo: bool = True,
     max_turn_tokens: int = 512,
     max_total_tokens: int = 2560,
@@ -1301,7 +1301,7 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          rlvr_backend: str = "static_latent", rlvr_kv_quant: str = "",
          rlvr_task_mix: str = "full",
          rlvr_dynamic_sampling: bool = True, rlvr_kl_coeff: float = 0.001,
-         rlvr_clip_eps_low: float = 3e-4, rlvr_clip_eps_high: float = 4e-4,
+         rlvr_clip_eps_low: float = 3e-3, rlvr_clip_eps_high: float = 4e-3,
          rlvr_gdpo: bool = True,
          rlvr_max_turn_tokens: int = 512, rlvr_max_total_tokens: int = 2560,
          rlvr_ckpt_interval: int = 250, rlvr_log_interval: int = 10,
@@ -1333,7 +1333,7 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
         target_repo = (
             ""
             if hf_repo.lower() == "none"
-            else (hf_repo or "HallD/OSRT-Ostinato-rlvr-v2")
+            else (hf_repo or "HallD/OSRT-Ostinato-rlvr-v3")
         )
         call = run_rlvr.spawn(
             init_hf_repo, init_hf_file, target_repo,

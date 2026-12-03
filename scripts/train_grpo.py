@@ -886,8 +886,8 @@ def _parse_rlvr_args(argv: list[str] | None = None):
     p.add_argument("--lr", type=float, default=2e-6)
     p.add_argument("--warmup-steps", type=int, default=-1, help="-1 = auto 10% warmup (capped at 50)")
     p.add_argument("--kl-coeff", type=float, default=0.001)
-    p.add_argument("--clip-eps-low", type=float, default=3e-4)
-    p.add_argument("--clip-eps-high", type=float, default=4e-4)
+    p.add_argument("--clip-eps-low", type=float, default=3e-3)
+    p.add_argument("--clip-eps-high", type=float, default=4e-3)
     p.add_argument("--gdpo", action="store_true", help="Enable GDPO normalize-then-sum (correctness + format + quality)")
     p.add_argument("--w-format", type=float, default=0.20, help="GDPO weight for structural format advantage")
     p.add_argument("--w-quality", type=float, default=0.20, help="GDPO weight for anti-hacking/length quality advantage")
@@ -1034,8 +1034,15 @@ def main(argv: list[str] | None = None) -> None:
     cfg.loop_improvement_loss_weight = 0.0
     cfg.router_gumbel_tau_init = 0.0
 
+    def _zero_gumbel_tau(model_obj: torch.nn.Module) -> None:
+        for mod in model_obj.modules():
+            gt = getattr(mod, "gumbel_tau", None)
+            if isinstance(gt, Tensor):
+                gt.zero_()
+
     policy = OSRTForCausalLM(cfg)
     load_model_state_or_raise(policy, sd, context="rlvr policy", allow_rope_recompute=True)
+    _zero_gumbel_tau(policy)
     policy.to(device=device)
     policy.model._osrt_grad_ckpt = device.type == "cuda"
     policy.set_moe_telemetry(False)
@@ -1044,6 +1051,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.kl_coeff > 0.0:
         ref_model = OSRTForCausalLM(copy.deepcopy(cfg))
         load_model_state_or_raise(ref_model, sd, context="rlvr ref", allow_rope_recompute=True)
+        _zero_gumbel_tau(ref_model)
         ref_model.to(device=device, dtype=torch.bfloat16 if device.type == "cuda" else torch.float32).eval()
         ref_model.set_moe_telemetry(False)
         for p in ref_model.parameters():
@@ -1079,6 +1087,7 @@ def main(argv: list[str] | None = None) -> None:
             policy, rck["model_state_dict"], context=f"rlvr resume {resume_path}",
             allow_rope_recompute=True,
         )
+        _zero_gumbel_tau(policy)
         if "optimizer_state_dict" in rck:
             opt.load_state_dict(rck["optimizer_state_dict"])
         start_step = int(rck.get("step", 0))
@@ -1094,9 +1103,9 @@ def main(argv: list[str] | None = None) -> None:
             max_per_source=args.max_pool_per_source,
         )
 
-    def _sample_task(t_seed: int):
+    def _sample_task(t_seed: int, *, domain: str | None = None, single_turn_code: bool = False):
         if task_pool is not None:
-            return task_pool.sample(t_seed)
+            return task_pool.sample(t_seed, domain=domain, single_turn_code=single_turn_code)
         return sample_procedural_rlvr_task(t_seed)
 
     rollout_batch_size = args.prompts_per_step * args.group_size
@@ -1199,10 +1208,22 @@ def main(argv: list[str] | None = None) -> None:
             batch_prompts: list[str] = []
             batch_envs: list = []
             batch_metas: list[dict] = []
-            for pi in range(args.prompts_per_step):
-                task_seed = args.seed + step * 997 + round_idx * 10007 + pi * 31
+            round_seed = args.seed + step * 997 + round_idx * 10007
+            round_domains = (
+                task_pool.sample_round_domains(round_seed, args.prompts_per_step)
+                if task_pool is not None
+                else [None] * args.prompts_per_step
+            )
+            single_turn_round = (
+                task_pool is not None and all(d != "tool" for d in round_domains)
+            )
+            round_max_turns = 1 if single_turn_round else args.max_turns
+            for pi, dom_pick in enumerate(round_domains):
+                task_seed = round_seed + pi * 31
                 for _gi in range(args.group_size):
-                    prompt, env, meta = _sample_task(task_seed)
+                    prompt, env, meta = _sample_task(
+                        task_seed, domain=dom_pick, single_turn_code=single_turn_round,
+                    )
                     batch_prompts.append(prompt)
                     batch_envs.append(env)
                     batch_metas.append(meta)
@@ -1214,7 +1235,7 @@ def main(argv: list[str] | None = None) -> None:
                         tok,
                         batch_envs,
                         batch_prompts,
-                        max_turns=args.max_turns,
+                        max_turns=round_max_turns,
                         max_turn_tokens=args.max_turn_tokens,
                         max_total_tokens=args.max_total_tokens,
                         temperature=args.temperature,
@@ -1230,7 +1251,7 @@ def main(argv: list[str] | None = None) -> None:
                             batch_prompts,
                             static_cache=static_cache,
                             cache_impl=backend,
-                            max_turns=args.max_turns,
+                            max_turns=round_max_turns,
                             max_turn_tokens=args.max_turn_tokens,
                             max_total_tokens=args.max_total_tokens,
                             temperature=args.temperature,
@@ -1248,7 +1269,7 @@ def main(argv: list[str] | None = None) -> None:
                                     tok,
                                     env,
                                     prompt,
-                                    max_turns=args.max_turns,
+                                    max_turns=round_max_turns,
                                     max_turn_tokens=args.max_turn_tokens,
                                     max_total_tokens=args.max_total_tokens,
                                     temperature=args.temperature,
@@ -1265,17 +1286,26 @@ def main(argv: list[str] | None = None) -> None:
                 raw_groups += 1
                 sl = slice(gi * args.group_size, (gi + 1) * args.group_size)
                 g_ros = round_rollouts[sl]
+                g_envs = batch_envs[sl]
                 g_metas = batch_metas[sl]
                 g_task: list[float] = []
                 g_fmt: list[float] = []
                 g_qlt: list[float] = []
                 g_conf: list[float] = []
                 g_trunc: list[bool] = []
-                for ro, meta in zip(g_ros, g_metas, strict=True):
+                for ro, env, meta in zip(g_ros, g_envs, g_metas, strict=True):
                     gen_len = max(0, int(ro.token_ids.shape[1]) - int(ro.prompt_len))
                     gen_tokens_total += gen_len
                     dom = str(meta.get("domain") or meta.get("kind", "other"))
                     r_t = float(ro.env_reward)
+                    score_doubt = getattr(env, "score_doubt_reward", None)
+                    if callable(score_doubt):
+                        r_t += float(
+                            score_doubt(
+                                ro.response_text,
+                                is_correct=bool(ro.env_meta.get("passed", ro.env_reward >= 0.99)),
+                            )
+                        )
                     if not args.gdpo and ro.truncated and args.overlong_penalty > 0.0:
                         r_t -= float(args.overlong_penalty)
                     r_f = score_format_reward(
@@ -1309,6 +1339,9 @@ def main(argv: list[str] | None = None) -> None:
                     all_qlt_r.append(r_q)
                     all_conf_r.append(r_c)
                     domain_rewards[dom].append(float(ro.env_reward))
+                    stype = str(meta.get("suggestion_type", "none"))
+                    if dom == "math" and stype in ("poison", "helpful"):
+                        domain_rewards[f"math_{stype}"].append(r_t)
 
                 gc_t = torch.tensor(g_conf, dtype=torch.float32)
                 has_conf_var = bool(
@@ -1353,6 +1386,7 @@ def main(argv: list[str] | None = None) -> None:
             "kl": 0.0,
             "entropy": 0.0,
             "active_frac": active_groups / float(max(1, raw_groups)),
+            "clip_frac_ep0": 0.0,
             "clip_frac_ans": 0.0,
             "s_ans_mean": 1.0,
             "reward_task_mean": sum(all_task_r) / float(max(1, len(all_task_r))),
@@ -1391,8 +1425,10 @@ def main(argv: list[str] | None = None) -> None:
                 device=device,
             )
 
-            # One no_grad pass over ONLY active packed microbatches fills exact on-policy
-            # old_lps (zero drift) and optional ref_lps (skipping all zero-var groups).
+            # Compute old_lps in policy.train() mode (under no_grad) so kernel
+            # dispatch matches epoch-0 new_lps bit-for-bit (exact s_ans == 1.0000,
+            # zero eval-packed vs train-unpacked bf16 ULP drift).
+            policy.train()
             with torch.no_grad(), torch.amp.autocast(
                 "cuda", dtype=torch.bfloat16, enabled=device.type == "cuda",
             ):
@@ -1420,8 +1456,7 @@ def main(argv: list[str] | None = None) -> None:
                             compute_entropy=False,
                         )
 
-            policy.train()
-            for _epoch in range(max(1, int(args.gspo_epochs))):
+            for epoch_idx in range(max(1, int(args.gspo_epochs))):
                 opt.zero_grad(set_to_none=True)
                 ep_loss = 0.0
                 ep_pg = 0.0
@@ -1475,12 +1510,15 @@ def main(argv: list[str] | None = None) -> None:
                     torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
                     opt.step()
 
+                ep_clip_frac = ep_clip / float(max(1, ep_s_n))
+                if epoch_idx == 0:
+                    stats["clip_frac_ep0"] = ep_clip_frac
                 stats["loss"] = ep_loss
                 stats["pg_loss"] = ep_pg
                 stats["kl"] = ep_kl
                 stats["entropy"] = ep_ent_sum / float(max(1, ep_ent_n))
                 stats["s_ans_mean"] = ep_s_sum / float(max(1, ep_s_n))
-                stats["clip_frac_ans"] = ep_clip / float(max(1, ep_s_n))
+                stats["clip_frac_ans"] = ep_clip_frac
 
         stats["train_s"] = time.perf_counter() - t_train0
         for dom, vals in domain_rewards.items():
@@ -1501,7 +1539,7 @@ def main(argv: list[str] | None = None) -> None:
                 f"r_fmt {stats['reward_fmt_mean']:.2f} | r_qlt {stats['reward_qlt_mean']:.2f} | "
                 f"kl {stats['kl']:.4f} | ent {stats['entropy']:.2f} | "
                 f"active {stats['active_frac']:.2f} ({active_groups}/{raw_groups}) | "
-                f"clip {stats['clip_frac_ans']:.2f} | "
+                f"clip {stats['clip_frac_ep0']:.2f}/{stats['clip_frac_ans']:.2f} | "
                 f"{rollout_tok_s:.0f} tok/s (roll {rollout_s:.1f}s train {stats['train_s']:.1f}s){vram_str} | "
                 f"lr {cur_lr:.2e} | {dom_str} | {time.time() - t0:.0f}s",
                 flush=True,

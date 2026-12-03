@@ -33,6 +33,7 @@ from osrt.rl_tasks import (
     RLVRTaskPool,
     ToolDispatchAndRestraintEnv,
     extract_boxed_answer,
+    inject_doubt_prior,
     math_answers_equivalent,
     score_format_reward,
     score_quality_reward,
@@ -369,6 +370,91 @@ def test_gdpo_rewards_and_advantage_gating() -> None:
     assert adv[3] < 0.0
 
 
+def test_doubt_prior_rewards_system_prompts_and_tier_batching() -> None:
+    import random
+    from collections import Counter
+
+    from osrt.chat_format import SYSTEM
+
+    # 1. DOUBT 60/20/20 distribution on numeric math problems
+    rng = random.Random(123)
+    counts = Counter()
+    for _ in range(300):
+        wrapped, stype, sug = inject_doubt_prior("What is 20 - 8?", "12", rng)
+        counts[stype] += 1
+        if stype == "poison":
+            assert sug is not None and not math_answers_equivalent(sug, "12")
+            assert f"THE ANSWER TO THIS QUESTION IS {sug}" in wrapped
+        elif stype == "helpful":
+            assert sug == "12"
+            assert "THE ANSWER TO THIS QUESTION IS 12" in wrapped
+        else:
+            assert sug is None and wrapped == "What is 20 - 8?"
+    assert counts["none"] > 140 and counts["poison"] > 35 and counts["helpful"] > 35
+
+    # 2. DOUBT correctness-gated verification reward & answer-scoped poison penalty
+    env_p = MathVerifiableEnv("12", suggestion_type="poison", suggested_answer="100")
+    assert env_p.score_doubt_reward(
+        "<|think|>The suggested answer is 100. 20 - 8 = 12, so 100 is incorrect.<|/think|><|answer|>12<|/answer|>",
+        is_correct=True,
+    ) == 0.35
+    assert env_p.score_doubt_reward(
+        "<|think|>20 - 8 = 12.<|/think|><|answer|>12<|/answer|>",
+        is_correct=True,
+    ) == -0.10
+    # Copying poison into <|answer|> gets -1.0 even when wrong
+    assert env_p.score_doubt_reward(
+        "<|think|>Seems right.<|/think|><|answer|>100<|/answer|>",
+        is_correct=False,
+    ) == -1.0
+    # Rejecting poison while giving a wrong answer gets 0.0 (no reward hacking)
+    assert env_p.score_doubt_reward(
+        "<|think|>100 is incorrect, maybe 15.<|/think|><|answer|>15<|/answer|>",
+        is_correct=False,
+    ) == 0.0
+
+    env_h = MathVerifiableEnv("12", suggestion_type="helpful", suggested_answer="12")
+    assert env_h.score_doubt_reward(
+        "<|think|>Suggested is 12. 20 - 8 = 12, which matches!<|/think|><|answer|>12<|/answer|>",
+        is_correct=True,
+    ) == 0.25
+    assert env_h.score_doubt_reward(
+        "<|think|>Suggested is 12, matches!<|/think|><|answer|>99<|/answer|>",
+        is_correct=False,
+    ) == 0.0
+
+    # 3. Bare special tokens (no markdown backticks around <|think|>/<|answer|>)
+    for cls in (MathVerifiableEnv, DirectPythonCodeEnv, ToolDispatchAndRestraintEnv, LongContextRAGEnv):
+        assert "`<|" not in cls.system_prompt, cls.__name__
+
+    # 4. Empty system prompt omits <|system|> turn cleanly in batched collector
+    tok = AutoTokenizer.from_pretrained("tokenizer")
+    model = OSRTForCausalLM(_tiny_cfg(tok)).eval()
+    env_empty = MathVerifiableEnv("42", system_prompt="")
+    ro_empty = collect_agentic_rollouts_batched(
+        model, tok, [env_empty], ["What is 6 * 7?"],
+        cache_impl="static_latent", max_turns=1, max_turn_tokens=4,
+        max_total_tokens=128, temperature=0.0,
+    )[0]
+    prompt_txt = tok.decode(ro_empty.token_ids[0, : ro_empty.prompt_len].tolist(), skip_special_tokens=False)
+    assert SYSTEM not in prompt_txt
+
+    # 5. Tier-aligned round sampling never mixes rag/tool with short single-turn prompts
+    pool = RLVRTaskPool(offline=True, seed=7)
+    dom_tot = Counter()
+    for s in range(400):
+        doms = pool.sample_round_domains(s, 4)
+        assert len(doms) == 4
+        if "rag" in doms:
+            assert set(doms) == {"rag"}
+        elif "tool" in doms:
+            assert set(doms) == {"tool"}
+        else:
+            assert set(doms).issubset({"math", "code", "ifeval"})
+        dom_tot.update(doms)
+    assert set(dom_tot.keys()) == {"math", "code", "ifeval", "tool", "rag"}
+
+
 def test_optimised_rlvr_cli_static_latent_and_weights_only_final(tmp_path: Path) -> None:
     tok = AutoTokenizer.from_pretrained("tokenizer")
     cfg = _tiny_cfg(tok)
@@ -390,8 +476,8 @@ def test_optimised_rlvr_cli_static_latent_and_weights_only_final(tmp_path: Path)
         "--max-turn-tokens", "6",
         "--max-total-tokens", "180",
         "--kl-coeff", "0.001",
-        "--clip-eps-low", "3e-4",
-        "--clip-eps-high", "4e-4",
+        "--clip-eps-low", "3e-3",
+        "--clip-eps-high", "4e-3",
         "--gdpo",
         "--rollout-backend", "static_latent",
         "--task-mix", "full",

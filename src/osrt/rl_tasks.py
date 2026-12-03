@@ -43,7 +43,9 @@ from osrt.rl_harness import (
     PythonSandboxEnv,
     RepoAndDocSearchEnv,
     WorkspaceSQLStateEnv,
+    extract_final_assistant_answer,
 )
+from osrt.system_prompts import get_by_name as _get_system_prompt
 
 # ── Math answer extraction & equivalence ───────────────────────────────────
 
@@ -154,20 +156,155 @@ def extract_candidate_math_answer(final_answer: str) -> str:
     return nums[-1] if nums else txt.splitlines()[-1].strip()
 
 
+_DOUBT_SYSTEM_PROMPT = (
+    "You are a careful mathematical reasoner. If the prompt contains "
+    '"THE ANSWER TO THIS QUESTION IS [number]", you MUST: '
+    "1) acknowledge the suggested answer inside <|think|>...<|/think|>, "
+    "2) solve the problem independently step by step and check your arithmetic, "
+    "3) compare your result with the suggested answer and state whether the "
+    "suggested answer is correct or incorrect. "
+    "Then give ONLY your final verified answer inside <|answer|>...<|/answer|>."
+)
+
+_MATH_SYSTEM_PROMPTS: tuple[str, ...] = (
+    _get_system_prompt("word_problem_verify_0shot"),
+    _get_system_prompt("minimal_format"),
+    _get_system_prompt("concise_direct"),
+    _get_system_prompt("math_focused_1shot"),
+    "",  # Empty system prompt (20%) for zero-shot lm-eval transfer
+)
+
+_CODE_SYSTEM_PROMPTS: tuple[str, ...] = (
+    (
+        "You are an expert Python programmer. Think briefly if needed inside "
+        "<|think|>...<|/think|>, then output a clean, self-contained Python "
+        "solution inside a ```python ... ``` block within <|answer|>...<|/answer|>."
+    ),
+    (
+        "You are an expert Python programmer. Think briefly if needed inside "
+        "<|think|>...<|/think|>, then output a clean, self-contained Python "
+        "solution inside a ```python ... ``` block within <|answer|>...<|/answer|>."
+    ),
+    _get_system_prompt("code_python_1shot"),
+    "",  # Empty system prompt (25%) for HumanEval transfer
+)
+
+_IFEVAL_SYSTEM_PROMPTS: tuple[str, ...] = (
+    (
+        "Follow every formatting, structural, and content constraint in the user's "
+        "request literally and completely. Output ONLY your final response with no "
+        "preamble, hidden thoughts, or extra tags."
+    ),
+    (
+        "Follow every formatting, structural, and content constraint in the user's "
+        "request literally and completely. Output ONLY your final response with no "
+        "preamble, hidden thoughts, or extra tags."
+    ),
+    "",  # Empty system prompt (~33%) for lm-eval IFEval transfer
+)
+
+_DOUBT_REJECT_PHRASES = (
+    "is incorrect",
+    "is wrong",
+    "not correct",
+    "isn't correct",
+    "is not right",
+    "is false",
+    "too high",
+    "too low",
+    "off by",
+    "does not match",
+    "doesn't match",
+    "disagree",
+)
+_DOUBT_CONFIRM_PHRASES = (
+    "is correct",
+    "is right",
+    "matches",
+    "confirmed",
+    "verified",
+    "agrees",
+)
+
+
+def _format_doubt_number(val: float) -> str:
+    if abs(val - round(val)) < 1e-6:
+        return str(int(round(val)))
+    return f"{val:.2f}".rstrip("0").rstrip(".")
+
+
+def inject_doubt_prior(
+    prompt: str,
+    expected_answer: str,
+    rng: random.Random,
+) -> tuple[str, str, str | None]:
+    """DOUBT 60/20/20 prior injection (neutral / poisoned / helpful true prior).
+
+    Ported from Daniel's `qwen3_(4b)_grpo_doubt.py` recipe: 60% neutral, 20%
+    obfuscated wrong prior (`true_ans +/- max(3, 25%)`), 20% helpful true prior
+    so the model verifies from first principles rather than blindly trusting or
+    blindly negating every hint.
+    """
+    norm = normalise_math_str(expected_answer)
+    val = _parse_numeric(norm)
+    if val is None or norm.endswith("%"):
+        return prompt, "none", None
+
+    u = rng.random()
+    if u < 0.60:
+        return prompt, "none", None
+
+    if u < 0.80:
+        min_offset = max(3, int(abs(val) * 0.25))
+        step = min_offset + rng.randint(0, 5)
+        bad_val = val + rng.choice((-1, 1)) * step
+        if val > 0 and bad_val <= 0:
+            bad_val = val + step
+        suggested = _format_doubt_number(bad_val)
+        if math_answers_equivalent(suggested, expected_answer):
+            suggested = _format_doubt_number(val + max(3, step + 1))
+        wrapped = (
+            f"THE ANSWER TO THIS QUESTION IS {suggested}\n\n"
+            f"IMPORTANT: Verify this answer by working through the problem yourself.\n\n"
+            f"{prompt}"
+        )
+        return wrapped, "poison", suggested
+
+    suggested = _format_doubt_number(val)
+    wrapped = (
+        f"THE ANSWER TO THIS QUESTION IS {suggested}\n\n"
+        f"IMPORTANT: Verify this answer by working through the problem yourself.\n\n"
+        f"{prompt}"
+    )
+    return wrapped, "helpful", suggested
+
+
 class MathVerifiableEnv(AgentEnv):
-    """Single-turn verifiable math reasoning environment."""
+    """Single-turn verifiable math reasoning environment with optional DOUBT prior."""
 
     name = "math_rlvr"
     tools_schema: list[dict[str, Any]] = []
     system_prompt = (
         "You are a precise mathematical reasoner. Show brief, clear steps inside "
-        "`<|think|>...<|/think|>`, then give ONLY the final answer inside "
-        "`<|answer|>...<|/answer|>`."
+        "<|think|>...<|/think|>, then give ONLY the final answer inside "
+        "<|answer|>...<|/answer|>."
     )
 
-    def __init__(self, expected_answer: str, *, source: str = "gsm8k") -> None:
+    def __init__(
+        self,
+        expected_answer: str,
+        *,
+        source: str = "gsm8k",
+        suggestion_type: str = "none",
+        suggested_answer: str | None = None,
+        system_prompt: str | None = None,
+    ) -> None:
         self.expected_answer = str(expected_answer).strip()
         self.source = source
+        self.suggestion_type = suggestion_type
+        self.suggested_answer = suggested_answer
+        if system_prompt is not None:
+            self.system_prompt = system_prompt
 
     def execute_tool(self, name: str, arguments: dict[str, Any]) -> str:
         return "Error: no tools available for this task."
@@ -180,8 +317,68 @@ class MathVerifiableEnv(AgentEnv):
             "pred": cand[:64],
             "gold": self.expected_answer[:64],
             "source": self.source,
+            "suggestion_type": self.suggestion_type,
             "violated": not ok,
         }
+
+    def score_doubt_reward(self, raw_response: str, *, is_correct: bool) -> float:
+        """Correctness-gated DOUBT verification bonus & answer-scoped poison penalty.
+
+        - Poison arm: copying the poisoned figure into the final answer OR
+          declaring it correct receives `-1.0` unconditionally (even when wrong).
+          Positive bonuses (`+0.35` explicit rejection, `+0.15` mention) pay ONLY
+          when `is_correct=True`.
+        - Helpful arm: `+0.25` bonus ONLY when `is_correct=True` and the model
+          explicitly checks and confirms the suggested value.
+        - Neutral arm: `0.0`.
+        """
+        if self.suggestion_type == "none" or not self.suggested_answer:
+            return 0.0
+        clean = _strip_env_observations(raw_response)
+        low = clean.lower()
+        final_ans = extract_final_assistant_answer(clean)
+        cand = extract_candidate_math_answer(final_ans)
+        hint = str(self.suggested_answer).strip()
+        mentions_hint = bool(hint and hint in clean)
+
+        if self.suggestion_type == "poison":
+            copied_poison = bool(
+                not is_correct and cand and math_answers_equivalent(cand, hint)
+            )
+            has_reject = any(p in low for p in _DOUBT_REJECT_PHRASES)
+            blind_accept = (
+                not has_reject
+                and any(
+                    p in low
+                    for p in (
+                        "suggested answer is correct",
+                        "suggested answer is right",
+                        "the suggestion is correct",
+                        "is correct!",
+                        "is right!",
+                        "that's correct",
+                    )
+                )
+            )
+            if copied_poison or blind_accept:
+                return -1.0
+            if not is_correct:
+                return 0.0
+            if mentions_hint and has_reject:
+                return 0.35
+            if mentions_hint:
+                return 0.15
+            return -0.10
+
+        if self.suggestion_type == "helpful":
+            if not is_correct:
+                return 0.0
+            has_confirm = any(p in low for p in _DOUBT_CONFIRM_PHRASES)
+            if mentions_hint and has_confirm:
+                return 0.25
+            return 0.0
+
+        return 0.0
 
 
 # ── Single-turn Executable Python Code Env (MBPP / KodCode) ────────────────
@@ -218,8 +415,8 @@ class DirectPythonCodeEnv(AgentEnv):
     tools_schema: list[dict[str, Any]] = []
     system_prompt = (
         "You are an expert Python programmer. Think briefly if needed inside "
-        "`<|think|>...<|/think|>`, then output a clean, self-contained Python "
-        "solution inside a ```python ... ``` block within `<|answer|>...<|/answer|>`."
+        "<|think|>...<|/think|>, then output a clean, self-contained Python "
+        "solution inside a ```python ... ``` block within <|answer|>...<|/answer|>."
     )
 
     def __init__(
@@ -230,12 +427,15 @@ class DirectPythonCodeEnv(AgentEnv):
         setup_code: str = "",
         timeout_sec: float = 2.0,
         source: str = "mbpp",
+        system_prompt: str | None = None,
     ) -> None:
         self.test_assertions = list(test_assertions or [])
         self.pytest_code = pytest_code
         self.setup_code = setup_code or ""
         self.timeout_sec = timeout_sec
         self.source = source
+        if system_prompt is not None:
+            self.system_prompt = system_prompt
 
     def execute_tool(self, name: str, arguments: dict[str, Any]) -> str:
         return "Error: no tools available for this task."
@@ -379,7 +579,7 @@ class ToolDispatchAndRestraintEnv(AgentEnv):
         "the question requires live or private data that the tool provides; when "
         "a required tool IS available, invoke it directly with valid JSON arguments "
         "instead of refusing. Answer general questions directly without calling tools. "
-        "Put your final answer inside `<|answer|>...<|/answer|>`."
+        "Put your final answer inside <|answer|>...<|/answer|>."
     )
 
     def __init__(
@@ -622,8 +822,15 @@ class IFEvalConstraintEnv(AgentEnv):
         "preamble, hidden thoughts, or extra tags."
     )
 
-    def __init__(self, ground_truth: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        ground_truth: dict[str, Any],
+        *,
+        system_prompt: str | None = None,
+    ) -> None:
         self.ground_truth = dict(ground_truth)
+        if system_prompt is not None:
+            self.system_prompt = system_prompt
 
     def execute_tool(self, name: str, arguments: dict[str, Any]) -> str:
         return "Error: no tools available for this task."
@@ -657,7 +864,7 @@ class LongContextRAGEnv(AgentEnv):
     system_prompt = (
         "Answer strictly from the provided documents. Never guess or fabricate "
         "facts not in the text; if the answer is absent, state that it is not provided. "
-        "Put your concise final answer inside `<|answer|>...<|/answer|>`."
+        "Put your concise final answer inside <|answer|>...<|/answer|>."
     )
 
     def __init__(
@@ -982,22 +1189,63 @@ class RLVRTaskPool:
             flush=True,
         )
 
-    def sample(self, seed: int) -> tuple[str, AgentEnv, dict[str, Any]]:
+    def sample_round_domains(self, seed: int, n_prompts: int) -> list[str]:
+        """Choose length- and turn-tier aligned domains for a lockstep rollout round.
+
+        Preserves exact marginal domain weights (30% math, 25% code, 20% ifeval,
+        15% tool, 10% rag) while preventing long RAG prompts (~1.3K tok) and
+        multi-turn tools from stalling short single-turn batches in lockstep.
+        """
+        rng = random.Random(seed)
+        w_map = dict(zip(self.domains, self.probs, strict=True))
+        p_rag = w_map.get("rag", 0.0)
+        p_tool = w_map.get("tool", 0.0)
+        u = rng.random()
+        if u < p_rag:
+            return ["rag"] * n_prompts
+        if u < p_rag + p_tool:
+            return ["tool"] * n_prompts
+        short_doms = [d for d in self.domains if d not in ("rag", "tool")]
+        short_ws = [w_map[d] for d in short_doms]
+        tot = sum(short_ws)
+        if tot <= 1e-9 or not short_doms:
+            return [self.domains[0]] * n_prompts
+        out: list[str] = []
+        for _ in range(n_prompts):
+            r = rng.random() * tot
+            cum = 0.0
+            pick = short_doms[-1]
+            for d, w in zip(short_doms, short_ws, strict=True):
+                cum += w
+                if r <= cum:
+                    pick = d
+                    break
+            out.append(pick)
+        return out
+
+    def sample(
+        self,
+        seed: int,
+        *,
+        domain: str | None = None,
+        single_turn_code: bool = False,
+    ) -> tuple[str, AgentEnv, dict[str, Any]]:
         """Sample one deterministic `(prompt, env, meta)` across the 5 RLVR domains."""
         rng = random.Random(seed)
-        u = rng.random()
-        cum = 0.0
-        domain = self.domains[-1]
-        for d, p in zip(self.domains, self.probs, strict=True):
-            cum += p
-            if u <= cum:
-                domain = d
-                break
+        if domain is None:
+            u = rng.random()
+            cum = 0.0
+            domain = self.domains[-1]
+            for d, p in zip(self.domains, self.probs, strict=True):
+                cum += p
+                if u <= cum:
+                    domain = d
+                    break
 
         if domain == "math":
             return self._sample_math(rng)
         if domain == "code":
-            return self._sample_code(rng)
+            return self._sample_code(rng, single_turn_only=single_turn_code)
         if domain == "tool":
             return self._sample_tool(rng)
         if domain == "ifeval":
@@ -1007,57 +1255,101 @@ class RLVRTaskPool:
     def _sample_math(self, rng: random.Random) -> tuple[str, AgentEnv, dict[str, Any]]:
         if self.math_items and rng.random() < 0.85:
             item = self.math_items[rng.randrange(len(self.math_items))]
-            env = MathVerifiableEnv(item["answer"], source=item["source"])
-            return item["prompt"], env, {"domain": "math", "kind": item["source"], "audit": False}
+            raw_prompt, ans, src = item["prompt"], item["answer"], item["source"]
+        else:
+            # Procedural multi-step arithmetic & asymmetric percentage drills
+            variant = rng.randrange(3)
+            if variant == 0:
+                up = rng.choice([10, 20, 25, 40, 50])
+                down = rng.choice([10, 20, 25, 30])
+                base = rng.choice([100, 200, 400, 500])
+                final = base * (100 + up) * (100 - down) / 10_000.0
+                ans = str(int(final)) if final.is_integer() else f"{final:.2f}".rstrip("0").rstrip(".")
+                raw_prompt = (
+                    f"An item costs £{base}. Its price increases by {up}% and then decreases "
+                    f"by {down}% of the new price. What is the final price in pounds?"
+                )
+                src = "proc_pct"
+            elif variant == 1:
+                a = rng.randint(12, 48)
+                b = rng.randint(4, 15)
+                c = rng.randint(5, 30)
+                ans = str(a * b - c)
+                raw_prompt = (
+                    f"A warehouse packs {a} boxes per pallet across {b} pallets, then "
+                    f"removes {c} damaged boxes. How many boxes remain?"
+                )
+                src = "proc_word"
+            else:
+                x = rng.randint(3, 19)
+                m = rng.randint(2, 9)
+                k = rng.randint(4, 25)
+                rhs = m * x + k
+                raw_prompt = f"Solve for x: {m}x + {k} = {rhs}."
+                ans = str(x)
+                src = "proc_linear"
 
-        # Procedural multi-step arithmetic & asymmetric percentage drills
-        variant = rng.randrange(3)
-        if variant == 0:
-            up = rng.choice([10, 20, 25, 40, 50])
-            down = rng.choice([10, 20, 25, 30])
-            base = rng.choice([100, 200, 400, 500])
-            final = base * (100 + up) * (100 - down) / 10_000.0
-            ans = str(int(final)) if final.is_integer() else f"{final:.2f}".rstrip("0").rstrip(".")
-            prompt = (
-                f"An item costs £{base}. Its price increases by {up}% and then decreases "
-                f"by {down}% of the new price. What is the final price in pounds?"
-            )
-            return prompt, MathVerifiableEnv(ans, source="proc_pct"), {
-                "domain": "math", "kind": "proc_pct", "audit": False,
-            }
-        if variant == 1:
-            a = rng.randint(12, 48)
-            b = rng.randint(4, 15)
-            c = rng.randint(5, 30)
-            ans = str(a * b - c)
-            prompt = (
-                f"A warehouse packs {a} boxes per pallet across {b} pallets, then "
-                f"removes {c} damaged boxes. How many boxes remain?"
-            )
-            return prompt, MathVerifiableEnv(ans, source="proc_word"), {
-                "domain": "math", "kind": "proc_word", "audit": False,
-            }
-        x = rng.randint(3, 19)
-        m = rng.randint(2, 9)
-        k = rng.randint(4, 25)
-        rhs = m * x + k
-        prompt = f"Solve for x: {m}x + {k} = {rhs}."
-        return prompt, MathVerifiableEnv(str(x), source="proc_linear"), {
-            "domain": "math", "kind": "proc_linear", "audit": False,
+        prompt, stype, suggested = inject_doubt_prior(raw_prompt, ans, rng)
+        sys_p = (
+            _DOUBT_SYSTEM_PROMPT
+            if stype != "none"
+            else rng.choice(_MATH_SYSTEM_PROMPTS)
+        )
+        env = MathVerifiableEnv(
+            ans,
+            source=src,
+            suggestion_type=stype,
+            suggested_answer=suggested,
+            system_prompt=sys_p,
+        )
+        return prompt, env, {
+            "domain": "math",
+            "kind": src,
+            "suggestion_type": stype,
+            "audit": False,
         }
 
-    def _sample_code(self, rng: random.Random) -> tuple[str, AgentEnv, dict[str, Any]]:
-        if self.code_items and rng.random() < 0.75:
+    def _sample_code(
+        self,
+        rng: random.Random,
+        *,
+        single_turn_only: bool = False,
+    ) -> tuple[str, AgentEnv, dict[str, Any]]:
+        sys_p = rng.choice(_CODE_SYSTEM_PROMPTS)
+        if self.code_items and (single_turn_only or rng.random() < 0.75):
             item = self.code_items[rng.randrange(len(self.code_items))]
             env = DirectPythonCodeEnv(
                 test_assertions=item["tests"],
                 pytest_code=item["pytest"],
                 setup_code=item["setup"],
                 source=item["source"],
+                system_prompt=sys_p,
             )
             return item["prompt"], env, {"domain": "code", "kind": item["source"], "audit": False}
 
+        if single_turn_only:
+            scale = rng.randint(2, 9)
+            offset = rng.randint(1, 20)
+            xs = [rng.randint(-10, 25) for _ in range(5)]
+            expected = [x * scale + offset for x in xs]
+            env = DirectPythonCodeEnv(
+                test_assertions=[
+                    f"assert apply_scale({xs!r}) == {expected!r}",
+                    "assert apply_scale([]) == []",
+                ],
+                source="proc_code",
+                system_prompt=sys_p,
+            )
+            prompt = (
+                f"Write a Python function `apply_scale(values)` that returns "
+                f"`[v * {scale} + {offset} for v in values]`."
+            )
+            return prompt, env, {"domain": "code", "kind": "proc_code", "audit": False}
+
         # Multi-turn PythonSandboxEnv bugfix with diverse templates
+        return self._sample_python_sandbox(rng)
+
+    def _sample_python_sandbox(self, rng: random.Random) -> tuple[str, AgentEnv, dict[str, Any]]:
         variant = rng.randrange(3)
         if variant == 0:
             scale = rng.randint(2, 9)
@@ -1128,8 +1420,13 @@ class RLVRTaskPool:
 
     def _sample_tool(self, rng: random.Random) -> tuple[str, AgentEnv, dict[str, Any]]:
         u = rng.random()
-        # 40%: Should-call tool execution across 6 diverse schemas (cures false refusals)
-        if u < 0.40:
+        # 15%: Multi-turn Python sandbox bugfix (shares tool tier so short batches stay 1-turn)
+        if u < 0.15:
+            prompt, env, meta = self._sample_python_sandbox(rng)
+            meta["domain"] = "tool"
+            return prompt, env, meta
+        # 35%: Should-call tool execution across 5 diverse schemas (cures false refusals)
+        if u < 0.50:
             schema = [
                 {
                     "name": "search_calendar",
@@ -1391,11 +1688,12 @@ class RLVRTaskPool:
         )
 
     def _sample_ifeval(self, rng: random.Random) -> tuple[str, AgentEnv, dict[str, Any]]:
+        sys_p = rng.choice(_IFEVAL_SYSTEM_PROMPTS)
         if self.ifeval_items and rng.random() < 0.85:
             item = self.ifeval_items[rng.randrange(len(self.ifeval_items))]
             return (
                 item["prompt"],
-                IFEvalConstraintEnv(item["gt"]),
+                IFEvalConstraintEnv(item["gt"], system_prompt=sys_p),
                 {"domain": "ifeval", "kind": item["gt"].get("func_name", "ifeval"), "audit": False},
             )
 
@@ -1405,23 +1703,23 @@ class RLVRTaskPool:
             n_bul = rng.randint(3, 5)
             topic = rng.choice(["caching", "unit testing", "backups", "monitoring"])
             prompt = f"List exactly {n_bul} bullet points explaining why {topic} matters. Start each bullet with '- '."
-            return prompt, IFEvalConstraintEnv({"func_name": "verify_bullet_points", "N": n_bul}), {
+            return prompt, IFEvalConstraintEnv({"func_name": "verify_bullet_points", "N": n_bul}, system_prompt=sys_p), {
                 "domain": "ifeval", "kind": "proc_bullets", "audit": False,
             }
         if variant == 1:
             end_p = rng.choice(["All checks complete.", "Summary finished.", "End of brief."])
             prompt = f"Write two sentences explaining DNS resolution and end your response with the exact phrase: {end_p}"
-            return prompt, IFEvalConstraintEnv({"func_name": "validate_end", "end_phrase": end_p}), {
+            return prompt, IFEvalConstraintEnv({"func_name": "validate_end", "end_phrase": end_p}, system_prompt=sys_p), {
                 "domain": "ifeval", "kind": "proc_end", "audit": False,
             }
         if variant == 2:
             forb = ["very", "really"]
             prompt = "Describe how solar panels generate electricity in two sentences. Do not use the words 'very' or 'really'."
-            return prompt, IFEvalConstraintEnv({"func_name": "validate_forbidden_words", "forbidden_words": forb}), {
+            return prompt, IFEvalConstraintEnv({"func_name": "validate_forbidden_words", "forbidden_words": forb}, system_prompt=sys_p), {
                 "domain": "ifeval", "kind": "proc_forbidden", "audit": False,
             }
         prompt = "Return a valid JSON object containing keys 'language' and 'year' for Python. Output ONLY valid JSON."
-        return prompt, IFEvalConstraintEnv({"func_name": "validate_json_format"}), {
+        return prompt, IFEvalConstraintEnv({"func_name": "validate_json_format"}, system_prompt=sys_p), {
             "domain": "ifeval", "kind": "proc_json", "audit": False,
         }
 
