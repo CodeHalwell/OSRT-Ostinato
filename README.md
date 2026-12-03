@@ -1,3 +1,5 @@
+![OSRT Ostinato: a copper ribbon and repeating three-note motif pass through decoder blocks](docs/assets/ostinato-readme-banner.png)
+
 # OSRT
 
 **Optimized Sparse Recursive Transformer** — a small language model that
