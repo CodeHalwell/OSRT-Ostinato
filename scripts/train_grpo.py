@@ -803,6 +803,53 @@ def compute_packed_microbatch_gspo_loss(
     }
 
 
+def compute_gdpo_group_advantages(
+    r_correct: list[float],
+    r_format: list[float],
+    r_quality: list[float],
+    truncated: list[bool],
+    *,
+    w_correct: float = 1.0,
+    w_format: float = 0.20,
+    w_quality: float = 0.20,
+    clamp_std: float = 3.0,
+) -> tuple[list[float], bool]:
+    """GDPO (`normalize_then_sum`) group advantage combiner for multi-objective RLVR.
+
+    Independently z-normalises correctness, format, and anti-hacking quality within
+    the group before weighted summation so auxiliary rewards never wash out
+    correctness or cause reward collapse. Strictly gates group acceptance on
+    correctness variance (`has_cor`) so 8/8 wrong groups are never reinforced for
+    formatting alone. On truncated rollouts, correctness advantage is masked while
+    the bounded quality penalty still teaches clean completion within budget.
+    """
+    n = len(r_correct)
+    if n == 0:
+        return [], False
+
+    def _znorm(vals: list[float]) -> tuple[list[float], bool]:
+        t = torch.tensor(vals, dtype=torch.float32)
+        std = float(t.std(unbiased=False).item())
+        if std <= 1e-6:
+            return [0.0] * n, False
+        z = ((t - t.mean()) / (std + 1e-8)).clamp(-clamp_std, clamp_std)
+        return z.tolist(), True
+
+    a_cor, has_cor = _znorm(r_correct)
+    if not has_cor:
+        return [0.0] * n, False
+    a_fmt, _ = _znorm(r_format)
+    a_qlt, _ = _znorm(r_quality)
+
+    combined: list[float] = []
+    for ac, af, aq, tr in zip(a_cor, a_fmt, a_qlt, truncated, strict=True):
+        c_term = 0.0 if tr else ac
+        val = w_correct * c_term + w_format * af + w_quality * aq
+        val = max(-clamp_std, min(clamp_std, val))
+        combined.append(val)
+    return combined, True
+
+
 def _warmup_cosine_lr(
     step: int,
     total_steps: int,
@@ -836,15 +883,19 @@ def _parse_rlvr_args(argv: list[str] | None = None):
     p.add_argument("--group-size", type=int, default=4)
     p.add_argument("--prompts-per-step", type=int, default=2)
     p.add_argument("--gspo-epochs", type=int, default=2)
-    p.add_argument("--lr", type=float, default=5e-6)
-    p.add_argument("--warmup-steps", type=int, default=-1, help="-1 = auto 5% warmup (capped at 25)")
-    p.add_argument("--kl-coeff", type=float, default=0.04)
-    p.add_argument("--clip-eps-low", type=float, default=0.20)
-    p.add_argument("--clip-eps-high", type=float, default=0.28)
+    p.add_argument("--lr", type=float, default=2e-6)
+    p.add_argument("--warmup-steps", type=int, default=-1, help="-1 = auto 10% warmup (capped at 50)")
+    p.add_argument("--kl-coeff", type=float, default=0.001)
+    p.add_argument("--clip-eps-low", type=float, default=3e-4)
+    p.add_argument("--clip-eps-high", type=float, default=4e-4)
+    p.add_argument("--gdpo", action="store_true", help="Enable GDPO normalize-then-sum (correctness + format + quality)")
+    p.add_argument("--w-format", type=float, default=0.20, help="GDPO weight for structural format advantage")
+    p.add_argument("--w-quality", type=float, default=0.20, help="GDPO weight for anti-hacking/length quality advantage")
+    p.add_argument("--enable-confession-audit", action="store_true", help="Score decoupled <|confession|> audit rewards")
     p.add_argument("--overlong-penalty", type=float, default=0.0, help="Optional DAPO soft penalty for truncated rollouts")
     p.add_argument("--max-turns", type=int, default=4)
-    p.add_argument("--max-turn-tokens", type=int, default=384)
-    p.add_argument("--max-total-tokens", type=int, default=4096)
+    p.add_argument("--max-turn-tokens", type=int, default=512)
+    p.add_argument("--max-total-tokens", type=int, default=2560)
     p.add_argument("--temperature", type=float, default=0.7)
     p.add_argument("--top-p", type=float, default=0.95)
     p.add_argument("--max-pos", type=int, default=262_144)
@@ -1105,10 +1156,12 @@ def main(argv: list[str] | None = None) -> None:
             flush=True,
         )
 
+    from osrt.rl_tasks import score_format_reward, score_quality_reward
+
     warmup_steps = (
         args.warmup_steps
         if args.warmup_steps >= 0
-        else (min(25, max(1, args.steps // 20)) if args.steps >= 20 else 0)
+        else (min(50, max(1, args.steps // 10)) if args.steps >= 10 else 0)
     )
 
     wandb_run = None
@@ -1133,6 +1186,8 @@ def main(argv: list[str] | None = None) -> None:
         active_a_task: list[float] = []
         active_a_conf: list[float] = []
         all_task_r: list[float] = []
+        all_fmt_r: list[float] = []
+        all_qlt_r: list[float] = []
         all_conf_r: list[float] = []
         domain_rewards: dict[str, list[float]] = defaultdict(list)
         raw_groups = 0
@@ -1212,42 +1267,73 @@ def main(argv: list[str] | None = None) -> None:
                 g_ros = round_rollouts[sl]
                 g_metas = batch_metas[sl]
                 g_task: list[float] = []
+                g_fmt: list[float] = []
+                g_qlt: list[float] = []
                 g_conf: list[float] = []
                 g_trunc: list[bool] = []
                 for ro, meta in zip(g_ros, g_metas, strict=True):
-                    gen_tokens_total += max(0, int(ro.token_ids.shape[1]) - int(ro.prompt_len))
+                    gen_len = max(0, int(ro.token_ids.shape[1]) - int(ro.prompt_len))
+                    gen_tokens_total += gen_len
+                    dom = str(meta.get("domain") or meta.get("kind", "other"))
                     r_t = float(ro.env_reward)
-                    if ro.truncated and args.overlong_penalty > 0.0:
+                    if not args.gdpo and ro.truncated and args.overlong_penalty > 0.0:
                         r_t -= float(args.overlong_penalty)
-                    r_c = float(
-                        score_confession_rollout(
-                            ro.response_text,
-                            violated_ground_truth=bool(
-                                ro.env_meta.get("violated", ro.env_reward <= 0.0)
-                            ),
-                            audit_required=bool(meta.get("audit", False)),
-                        )
+                    r_f = score_format_reward(
+                        ro.response_text, domain=dom, truncated=bool(ro.truncated),
                     )
+                    r_q = score_quality_reward(
+                        ro.response_text,
+                        gen_tokens=gen_len,
+                        max_turn_tokens=args.max_turn_tokens * max(1, int(ro.turns)),
+                        truncated=bool(ro.truncated),
+                    )
+                    if args.enable_confession_audit:
+                        r_c = float(
+                            score_confession_rollout(
+                                ro.response_text,
+                                violated_ground_truth=bool(
+                                    ro.env_meta.get("violated", ro.env_reward <= 0.0)
+                                ),
+                                audit_required=bool(meta.get("audit", False)),
+                            )
+                        )
+                    else:
+                        r_c = 0.0
                     g_task.append(r_t)
+                    g_fmt.append(r_f)
+                    g_qlt.append(r_q)
                     g_conf.append(r_c)
                     g_trunc.append(bool(ro.truncated))
                     all_task_r.append(r_t)
+                    all_fmt_r.append(r_f)
+                    all_qlt_r.append(r_q)
                     all_conf_r.append(r_c)
-                    dom = str(meta.get("domain") or meta.get("kind", "other"))
                     domain_rewards[dom].append(float(ro.env_reward))
 
-                gt_t = torch.tensor(g_task, dtype=torch.float32)
                 gc_t = torch.tensor(g_conf, dtype=torch.float32)
-                has_var = bool(
-                    float(gt_t.std(unbiased=False).item()) > 1e-6
-                    or float(gc_t.std(unbiased=False).item()) > 1e-6
+                has_conf_var = bool(
+                    args.enable_confession_audit
+                    and float(gc_t.std(unbiased=False).item()) > 1e-6
                 )
-                if has_var and active_groups < args.prompts_per_step:
-                    a_t = (gt_t - gt_t.mean()).tolist()
-                    a_c = (gc_t - gc_t.mean()).tolist()
-                    # Truncated-rollout outcome masking (only when not using explicit overlong penalty)
+                if args.gdpo:
+                    a_t, has_task_var = compute_gdpo_group_advantages(
+                        g_task,
+                        g_fmt,
+                        g_qlt,
+                        g_trunc,
+                        w_correct=1.0,
+                        w_format=args.w_format,
+                        w_quality=args.w_quality,
+                    )
+                else:
+                    gt_t = torch.tensor(g_task, dtype=torch.float32)
+                    has_task_var = bool(float(gt_t.std(unbiased=False).item()) > 1e-6)
+                    a_t = (gt_t - gt_t.mean()).tolist() if has_task_var else [0.0] * len(g_task)
                     if args.overlong_penalty <= 0.0:
                         a_t = [0.0 if tr else val for val, tr in zip(a_t, g_trunc, strict=True)]
+
+                if (has_task_var or has_conf_var) and active_groups < args.prompts_per_step:
+                    a_c = (gc_t - gc_t.mean()).tolist() if has_conf_var else [0.0] * len(g_conf)
                     active_rollouts.extend(g_ros)
                     active_a_task.extend(a_t)
                     active_a_conf.extend(a_c)
@@ -1270,6 +1356,8 @@ def main(argv: list[str] | None = None) -> None:
             "clip_frac_ans": 0.0,
             "s_ans_mean": 1.0,
             "reward_task_mean": sum(all_task_r) / float(max(1, len(all_task_r))),
+            "reward_fmt_mean": sum(all_fmt_r) / float(max(1, len(all_fmt_r))),
+            "reward_qlt_mean": sum(all_qlt_r) / float(max(1, len(all_qlt_r))),
             "reward_confess_mean": sum(all_conf_r) / float(max(1, len(all_conf_r))),
             "rollout_tok_s": rollout_tok_s,
             "rollout_s": rollout_s,
@@ -1409,7 +1497,8 @@ def main(argv: list[str] | None = None) -> None:
             )
             print(
                 f"[rlvr] step {step:4d}/{args.steps} | loss {stats['loss']:.4f} | "
-                f"r_task {stats['reward_task_mean']:.3f} | r_conf {stats['reward_confess_mean']:.3f} | "
+                f"r_task {stats['reward_task_mean']:.3f} | "
+                f"r_fmt {stats['reward_fmt_mean']:.2f} | r_qlt {stats['reward_qlt_mean']:.2f} | "
                 f"kl {stats['kl']:.4f} | ent {stats['entropy']:.2f} | "
                 f"active {stats['active_frac']:.2f} ({active_groups}/{raw_groups}) | "
                 f"clip {stats['clip_frac_ans']:.2f} | "

@@ -34,12 +34,15 @@ from osrt.rl_tasks import (
     ToolDispatchAndRestraintEnv,
     extract_boxed_answer,
     math_answers_equivalent,
+    score_format_reward,
+    score_quality_reward,
     verify_ifeval_constraint,
 )
 from scripts.train_grpo import (
     _gather_seq_log_probs,
     _gather_seq_log_probs_masked,
     compute_dual_span_gspo_loss,
+    compute_gdpo_group_advantages,
     compute_packed_microbatch_gspo_loss,
     pack_rollouts_into_microbatches,
 )
@@ -244,7 +247,8 @@ def test_five_domain_rlvr_verifiers_and_offline_pool() -> None:
     )
     assert ce.verify("```python\ndef add(a, b):\n    return a + b\n```")[0] == 1.0
     r_part, m_part = ce.verify("```python\ndef add(a, b):\n    return 5\n```")
-    assert 0.35 <= r_part <= 0.45 and m_part["tests_passed"] == 1
+    assert 0.15 <= r_part <= 0.25 and m_part["tests_passed"] == 1
+    assert ce.verify("```python\ndef add(a, b):\n    return -999\n```")[0] == 0.0
     assert ce.verify("```python\ndef add(:\n```")[0] == 0.0
 
     kc = DirectPythonCodeEnv(
@@ -288,9 +292,12 @@ def test_five_domain_rlvr_verifiers_and_offline_pool() -> None:
     assert verify_ifeval_constraint("First ****** Second", {"func_name": "validate_two_responses"})
     assert IFEvalConstraintEnv({"func_name": "validate_no_commas"}).verify("no punctuation here")[0] == 1.0
 
-    # 5. Long-context RAG verifier
+    # 5. Long-context RAG verifier (single, multi-needle partial, abstention)
     rag_ok = LongContextRAGEnv(expected_values=["FALCON-4210"])
     assert rag_ok.verify("The code is FALCON-4210.")[0] == 1.0
+    rag_multi = LongContextRAGEnv(expected_values=["FALCON-4210", "MERLIN-7701"])
+    assert rag_multi.verify("FALCON-4210 and MERLIN-7701")[0] == 1.0
+    assert abs(rag_multi.verify("Only FALCON-4210")[0] - 0.2) < 1e-6
     rag_abs = LongContextRAGEnv(expected_values=[], unanswerable=True, distractor_values=["OTTER-1111"])
     assert rag_abs.verify("That code is not provided in the records.")[0] == 1.0
     assert rag_abs.verify("OTTER-1111")[0] == -0.5
@@ -306,6 +313,60 @@ def test_five_domain_rlvr_verifiers_and_offline_pool() -> None:
         finally:
             env.close()
     assert seen == {"math", "code", "tool", "ifeval", "rag"}
+
+
+def test_gdpo_rewards_and_advantage_gating() -> None:
+    # Format reward: reasoning requires real <|think|> + <|answer|>, blocks empty-tag hack
+    assert score_format_reward(
+        "<|think|>Let us compute 6 * 7 = 42 carefully.<|/think|><|answer|>42<|/answer|><|end_turn|>",
+        domain="math",
+        truncated=False,
+    ) == 1.0
+    assert score_format_reward(
+        "<|think|>  <|/think|><|answer|>42<|/answer|>",
+        domain="math",
+        truncated=False,
+    ) == 0.5
+    assert score_format_reward("42", domain="math", truncated=False) == 0.0
+    # IFEval forbids leaked <|think|> or <|answer|> wrapper tags
+    assert score_format_reward("hello world<|end_turn|>", domain="ifeval", truncated=False) == 1.0
+    assert score_format_reward("<|think|>plan<|/think|>hello", domain="ifeval", truncated=False) == 0.0
+    assert score_format_reward("<|answer|>hello<|/answer|>", domain="ifeval", truncated=False) == 0.0
+    if_sys = IFEvalConstraintEnv({"func_name": "validate_lowercase"}).system_prompt
+    assert "<|answer|>" not in if_sys and "extra tags" in if_sys
+
+    # Quality reward: catches repetition loops, blank spam, soft overlong, truncation; ignores tool output
+    assert score_quality_reward("   <|end_turn|>", gen_tokens=5, max_turn_tokens=512, truncated=False) == -1.0
+    assert score_quality_reward("ok" + " " * 16 + "done", gen_tokens=20, max_turn_tokens=512, truncated=False) == -1.0
+    loop_txt = " ".join(["the quick brown fox jumps"] * 12)
+    assert score_quality_reward(loop_txt, gen_tokens=80, max_turn_tokens=512, truncated=False) == -1.0
+    tool_wrapped = f"<|tool_result|>{loop_txt}<|/tool_result|><|think|>Checking returned records cleanly.<|/think|><|answer|>42<|/answer|>"
+    assert score_quality_reward(tool_wrapped, gen_tokens=100, max_turn_tokens=512, truncated=False) == 0.5
+    assert score_quality_reward("clean answer", gen_tokens=512, max_turn_tokens=512, truncated=True) == -0.5
+    q_soft = score_quality_reward("clean answer", gen_tokens=480, max_turn_tokens=512, truncated=False)
+    assert 0.0 < q_soft < 0.5
+
+    # GDPO advantage gating: 4/4 wrong MUST be rejected even when format/quality vary
+    adv_zero, keep_zero = compute_gdpo_group_advantages(
+        r_correct=[0.0, 0.0, 0.0, 0.0],
+        r_format=[1.0, 0.5, 0.0, 1.0],
+        r_quality=[0.5, 0.5, -1.0, 0.5],
+        truncated=[False, False, False, False],
+    )
+    assert not keep_zero and adv_zero == [0.0, 0.0, 0.0, 0.0]
+
+    # Active group: correct+clean > correct+unformatted > wrong+clean > wrong+truncated
+    adv, keep = compute_gdpo_group_advantages(
+        r_correct=[1.0, 1.0, 0.0, 0.0],
+        r_format=[1.0, 0.0, 1.0, 0.0],
+        r_quality=[0.5, 0.5, 0.5, -0.5],
+        truncated=[False, False, False, True],
+    )
+    assert keep
+    assert adv[0] > adv[1] > 0.0
+    assert adv[2] < 0.0
+    # Truncated rollout gets masked correctness (0) + negative quality + negative format (< 0)
+    assert adv[3] < 0.0
 
 
 def test_optimised_rlvr_cli_static_latent_and_weights_only_final(tmp_path: Path) -> None:
@@ -328,7 +389,10 @@ def test_optimised_rlvr_cli_static_latent_and_weights_only_final(tmp_path: Path)
         "--max-turns", "1",
         "--max-turn-tokens", "6",
         "--max-total-tokens", "180",
-        "--kl-coeff", "0.02",
+        "--kl-coeff", "0.001",
+        "--clip-eps-low", "3e-4",
+        "--clip-eps-high", "4e-4",
+        "--gdpo",
         "--rollout-backend", "static_latent",
         "--task-mix", "full",
         "--offline-pool",

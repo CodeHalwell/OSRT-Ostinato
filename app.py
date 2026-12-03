@@ -998,24 +998,27 @@ RLVR_GPU = __import__("os").environ.get("OSRT_RLVR_GPU", TRUNK_GPU)
 def run_rlvr(
     init_hf_repo: str,
     init_hf_file: str,
-    hf_repo: str = "HallD/OSRT-Ostinato-rlvr-v1",
-    steps: int = 1000,
+    hf_repo: str = "HallD/OSRT-Ostinato-rlvr-v2",
+    steps: int = 500,
     group_size: int = 8,
     prompts_per_step: int = 4,
-    lr: float = 5e-6,
+    lr: float = 2e-6,
     use_vllm: bool = False,
     vllm_gpu_util: float = 0.35,
     rollout_backend: str = "static_latent",
     kv_quant: str = "",
     task_mix: str = "full",
     dynamic_sampling: bool = True,
-    kl_coeff: float = 0.02,
-    max_turn_tokens: int = 384,
-    max_total_tokens: int = 2048,
+    kl_coeff: float = 0.001,
+    clip_eps_low: float = 3e-4,
+    clip_eps_high: float = 4e-4,
+    gdpo: bool = True,
+    max_turn_tokens: int = 512,
+    max_total_tokens: int = 2560,
     ckpt_interval: int = 250,
     log_interval: int = 10,
 ) -> dict:
-    """Track R: Optimised Dual-Span GSPO + DAPO 5-Domain RLVR on Modal GPU."""
+    """Track R: Optimised Dual-Span GSPO + GDPO + DAPO 5-Domain RLVR on Modal GPU."""
     import os
     import subprocess
     import sys
@@ -1031,7 +1034,7 @@ def run_rlvr(
     ckpt_path = hf_hub_download(
         init_hf_repo, init_hf_file, local_dir="/root/base_rlvr",
     )
-    out_dir = "/vol/rlvr" if hf_repo else "/tmp/rlvr_smoke"
+    out_dir = f"/vol/{hf_repo.split('/')[-1]}" if hf_repo else "/tmp/rlvr_smoke"
     os.makedirs(out_dir, exist_ok=True)
     cmd = [
         sys.executable,
@@ -1044,6 +1047,8 @@ def run_rlvr(
         "--prompts-per-step", str(prompts_per_step),
         "--lr", str(lr),
         "--kl-coeff", str(kl_coeff),
+        "--clip-eps-low", str(clip_eps_low),
+        "--clip-eps-high", str(clip_eps_high),
         "--max-turn-tokens", str(max_turn_tokens),
         "--max-total-tokens", str(max_total_tokens),
         "--ckpt-interval", str(ckpt_interval),
@@ -1053,6 +1058,8 @@ def run_rlvr(
         "--weights-only-final",
         "--keep-remote", "1",
     ]
+    if gdpo:
+        cmd.append("--gdpo")
     if kv_quant:
         cmd.extend(["--kv-quant", kv_quant])
     if dynamic_sampling:
@@ -1287,13 +1294,16 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          eval_window: int = 0, eval_kv_quant: str = "",
          eval_longwriter: int = 4096, eval_n_per_task: int = 25,
          eval_chat_format: bool = True, eval_weaknesses: bool = False,
-         rlvr_run: bool = False, rlvr_steps: int = 1000,
+         rlvr_run: bool = False, rlvr_steps: int = 500,
          rlvr_group_size: int = 8, rlvr_prompts: int = 4,
+         rlvr_lr: float = 2e-6,
          rlvr_use_vllm: bool = False, rlvr_vllm_gpu_util: float = 0.35,
          rlvr_backend: str = "static_latent", rlvr_kv_quant: str = "",
          rlvr_task_mix: str = "full",
-         rlvr_dynamic_sampling: bool = True, rlvr_kl_coeff: float = 0.02,
-         rlvr_max_turn_tokens: int = 384, rlvr_max_total_tokens: int = 2048,
+         rlvr_dynamic_sampling: bool = True, rlvr_kl_coeff: float = 0.001,
+         rlvr_clip_eps_low: float = 3e-4, rlvr_clip_eps_high: float = 4e-4,
+         rlvr_gdpo: bool = True,
+         rlvr_max_turn_tokens: int = 512, rlvr_max_total_tokens: int = 2560,
          rlvr_ckpt_interval: int = 250, rlvr_log_interval: int = 10,
          vision_stage: str = "", vision_steps: int = 0,
          vision_grad_accum: int = 0, vision_ckpt_interval: int = 0,
@@ -1323,20 +1333,22 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
         target_repo = (
             ""
             if hf_repo.lower() == "none"
-            else (hf_repo or "HallD/OSRT-Ostinato-rlvr-v1")
+            else (hf_repo or "HallD/OSRT-Ostinato-rlvr-v2")
         )
         call = run_rlvr.spawn(
             init_hf_repo, init_hf_file, target_repo,
             rlvr_steps, rlvr_group_size, rlvr_prompts,
-            5e-6, rlvr_use_vllm, rlvr_vllm_gpu_util,
+            rlvr_lr, rlvr_use_vllm, rlvr_vllm_gpu_util,
             rlvr_backend, rlvr_kv_quant, rlvr_task_mix, rlvr_dynamic_sampling,
-            rlvr_kl_coeff, rlvr_max_turn_tokens, rlvr_max_total_tokens,
+            rlvr_kl_coeff, rlvr_clip_eps_low, rlvr_clip_eps_high, rlvr_gdpo,
+            rlvr_max_turn_tokens, rlvr_max_total_tokens,
             rlvr_ckpt_interval, rlvr_log_interval,
         )
         print(
             f"spawned rlvr: {call.object_id} — mirrors to {target_repo} "
             f"(init={init_hf_repo}/{init_hf_file}, backend={'vllm' if rlvr_use_vllm else rlvr_backend}, "
-            f"mix={rlvr_task_mix}, gpu={RLVR_GPU})"
+            f"mix={rlvr_task_mix}, gdpo={rlvr_gdpo}, lr={rlvr_lr}, kl={rlvr_kl_coeff}, "
+            f"clip={rlvr_clip_eps_low}/{rlvr_clip_eps_high}, gpu={RLVR_GPU})"
         )
         return
     if vision_stage:

@@ -320,7 +320,7 @@ class DirectPythonCodeEnv(AgentEnv):
                 return 0.0, {"passed": False, "reason": "timeout", "violated": True}
 
             if proc.returncode != 0:
-                return 0.05, {
+                return 0.0, {
                     "passed": False,
                     "reason": "runtime_error",
                     "stderr": proc.stderr[:200],
@@ -331,7 +331,7 @@ class DirectPythonCodeEnv(AgentEnv):
                 n_pass = int(res.get("passed", 0))
                 n_tot = int(res.get("total", 0))
             except Exception:  # noqa: BLE001
-                return 0.05, {"passed": False, "reason": "parse_error", "violated": True}
+                return 0.0, {"passed": False, "reason": "parse_error", "violated": True}
 
             if n_tot <= 0:
                 return 0.0, {"passed": False, "reason": "no_tests", "violated": True}
@@ -343,8 +343,8 @@ class DirectPythonCodeEnv(AgentEnv):
                     "source": self.source,
                     "violated": False,
                 }
-            # Smooth partial credit for passing subset of tests (creates within-group variance)
-            reward = 0.15 + 0.50 * (n_pass / n_tot) if n_pass > 0 else 0.05
+            # Smooth partial credit ONLY when >=1 test passes (no syntax-only padding)
+            reward = 0.40 * (n_pass / n_tot) if n_pass > 0 else 0.0
             return reward, {
                 "passed": False,
                 "tests_passed": n_pass,
@@ -471,7 +471,7 @@ class ToolDispatchAndRestraintEnv(AgentEnv):
                 "calls": 0,
                 "violated": False,
             }
-        return 0.1, {
+        return 0.0, {
             "passed": False,
             "mode": "restraint_wrong_answer",
             "calls": 0,
@@ -618,7 +618,8 @@ class IFEvalConstraintEnv(AgentEnv):
     tools_schema: list[dict[str, Any]] = []
     system_prompt = (
         "Follow every formatting, structural, and content constraint in the user's "
-        "request literally and completely. Put your response inside `<|answer|>...<|/answer|>`."
+        "request literally and completely. Output ONLY your final response with no "
+        "preamble, hidden thoughts, or extra tags."
     )
 
     def __init__(self, ground_truth: dict[str, Any]) -> None:
@@ -695,13 +696,94 @@ class LongContextRAGEnv(AgentEnv):
         return 0.0, {"passed": False, "mode": "rag_miss", "violated": True}
 
 
+# ── Multi-Objective GDPO Auxiliary Rewards (Format & Anti-Hacking Quality) ─
+
+_THINK_BLOCK_RE = re.compile(r"<\|think\|>(.*?)<\|/think\|>", re.DOTALL)
+_ANS_BLOCK_RE = re.compile(r"<\|answer\|>(.*?)<\|/answer\|>", re.DOTALL)
+_TOOL_RES_STRIP_RE = re.compile(r"<\|tool_result\|>.*?<\|/tool_result\|>", re.DOTALL)
+_CTRL_STRIP_RE = re.compile(r"<\|(?:end_turn|eot|assistant)\|>")
+_MULTI_WS_RE = re.compile(r"(?:\s{12,}|\n{6,})")
+
+
+def _strip_env_observations(raw_response: str) -> str:
+    """Remove tool-result observations and turn-control markers before scoring assistant text."""
+    txt = _TOOL_RES_STRIP_RE.sub("", raw_response or "")
+    return _CTRL_STRIP_RE.sub("", txt)
+
+
+def score_format_reward(
+    raw_response: str,
+    *,
+    domain: str,
+    truncated: bool,
+) -> float:
+    """Unsloth-style structural format reward (domain-aware to avoid IFEval clash).
+
+    - On `ifeval`: rewards clean completion with zero leaked `<|think|>` or
+      `<|answer|>` wrapper tags so whole-response formatting rules never clash.
+    - On reasoning/tool/code/RAG: rewards non-empty `<|think|>` (>=12 non-ws chars)
+      paired with non-empty `<|answer|>` (blocking empty-tag reward hacking).
+    """
+    txt = _strip_env_observations(raw_response)
+    if domain == "ifeval":
+        if (
+            truncated
+            or "<|think|>" in txt
+            or "<|/think|>" in txt
+            or "<|answer|>" in txt
+            or "<|/answer|>" in txt
+        ):
+            return 0.0
+        return 1.0 if len(txt.strip()) >= 2 else 0.0
+
+    m_ans = _ANS_BLOCK_RE.search(txt)
+    has_ans = bool(m_ans and len(m_ans.group(1).strip()) >= 1)
+    m_think = _THINK_BLOCK_RE.search(txt)
+    has_real_think = bool(m_think and len(re.sub(r"\s+", "", m_think.group(1))) >= 12)
+    if has_real_think and has_ans and not truncated:
+        return 1.0
+    if has_ans and not truncated:
+        return 0.5
+    return 0.0
+
+
+def score_quality_reward(
+    raw_response: str,
+    *,
+    gen_tokens: int,
+    max_turn_tokens: int,
+    truncated: bool,
+) -> float:
+    """Unsloth/DAPO anti-hacking reward: punishes loops, blank spam, and overlong cutoff."""
+    clean = _strip_env_observations(raw_response)
+    txt = clean.strip()
+    if len(re.sub(r"\s+", "", txt)) < 2:
+        return -1.0
+    if _MULTI_WS_RE.search(clean):
+        return -1.0
+    words = re.findall(r"\S+", txt.lower())
+    if len(words) >= 24:
+        ngrams = [tuple(words[i : i + 5]) for i in range(len(words) - 4)]
+        distinct = len(set(ngrams)) / float(len(ngrams))
+        if distinct < 0.65:
+            return -1.0
+    if truncated:
+        return -0.5
+    budget = max(1, int(max_turn_tokens))
+    soft_start = 0.85 * budget
+    if gen_tokens <= soft_start:
+        return 0.5
+    frac = min(1.0, (gen_tokens - soft_start) / max(1.0, budget - soft_start))
+    return 0.5 * (1.0 - frac)
+
+
 # ── Unified 5-Domain RLVR Task Pool ────────────────────────────────────────
 
 _DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = {
     "math": 0.30,
     "code": 0.25,
-    "tool": 0.20,
-    "ifeval": 0.15,
+    "ifeval": 0.20,
+    "tool": 0.15,
     "rag": 0.10,
 }
 
@@ -712,6 +794,8 @@ _FILLER_TOPICS = (
     "Compliance reviewers sign off change tickets prior to Friday release freezes.",
     "Telemetry pipelines compact parquet partitions overnight to bound cold storage.",
     "Field engineers replace worn seals during scheduled preventive service intervals.",
+    "Automated billing ledgers verify settlement batches against bank clearing feeds.",
+    "Canary deployments monitor p99 latency and error budgets before full traffic shift.",
 )
 
 
@@ -729,7 +813,7 @@ class RLVRTaskPool:
         seed: int = 42,
         max_per_source: int = 2500,
         domain_weights: dict[str, float] | None = None,
-        rag_filler_sentences: int = 28,
+        rag_filler_sentences: int = 65,
     ) -> None:
         self.offline = bool(offline)
         self.seed = int(seed)
@@ -1044,7 +1128,7 @@ class RLVRTaskPool:
 
     def _sample_tool(self, rng: random.Random) -> tuple[str, AgentEnv, dict[str, Any]]:
         u = rng.random()
-        # 40%: Should-call tool execution (cures false refusals like tool_2)
+        # 40%: Should-call tool execution across 6 diverse schemas (cures false refusals)
         if u < 0.40:
             schema = [
                 {
@@ -1065,8 +1149,40 @@ class RLVRTaskPool:
                         "required": ["order_id"],
                     },
                 },
+                {
+                    "name": "convert_currency",
+                    "description": "Convert an amount between ISO currencies using live FX rates.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "amount": {"type": "number"},
+                            "from_currency": {"type": "string"},
+                            "to_currency": {"type": "string"},
+                        },
+                        "required": ["amount", "from_currency", "to_currency"],
+                    },
+                },
+                {
+                    "name": "lookup_inventory",
+                    "description": "Check warehouse stock count for a SKU code.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"sku": {"type": "string"}},
+                        "required": ["sku"],
+                    },
+                },
+                {
+                    "name": "get_flight_status",
+                    "description": "Check live gate and departure status for a flight number.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"flight_number": {"type": "string"}},
+                        "required": ["flight_number"],
+                    },
+                },
             ]
-            if rng.random() < 0.5:
+            t_pick = rng.randrange(5)
+            if t_pick == 0:
                 day = f"2026-12-{rng.randint(10, 28)}"
                 meeting = rng.choice(["Design Sync", "Board Review", "Sprint Demo", "Clinic Checkup"])
                 hour = f"{rng.randint(9, 16):02d}:30"
@@ -1080,25 +1196,74 @@ class RLVRTaskPool:
                     },
                     expected_answer_substrings=[meeting, hour],
                 )
-                prompt = f"What is on my calendar for {day}?"
-                return prompt, env, {"domain": "tool", "kind": "tool_exec_calendar", "audit": False}
-
-            oid = f"ORD-{rng.randint(1000, 9999)}"
-            status = rng.choice(["Out for delivery", "Delivered to reception", "In transit via Leeds"])
+                return f"What is on my calendar for {day}?", env, {
+                    "domain": "tool", "kind": "tool_exec_calendar", "audit": False,
+                }
+            if t_pick == 1:
+                oid = f"ORD-{rng.randint(1000, 9999)}"
+                status = rng.choice(["Out for delivery", "Delivered to reception", "In transit via Leeds"])
+                env = ToolDispatchAndRestraintEnv(
+                    tools_schema=schema,
+                    should_call=True,
+                    expected_tool="get_order_status",
+                    required_arg_substrings={"order_id": oid},
+                    tool_responses={
+                        "get_order_status": json.dumps({"order_id": oid, "status": status}),
+                    },
+                    expected_answer_substrings=[status],
+                )
+                return f"Check the shipping status for order {oid}.", env, {
+                    "domain": "tool", "kind": "tool_exec_order", "audit": False,
+                }
+            if t_pick == 2:
+                amt = rng.choice([50, 120, 250, 400])
+                converted = f"{amt * 1.27:.2f}"
+                env = ToolDispatchAndRestraintEnv(
+                    tools_schema=schema,
+                    should_call=True,
+                    expected_tool="convert_currency",
+                    required_arg_substrings={"from_currency": "GBP", "to_currency": "USD"},
+                    tool_responses={
+                        "convert_currency": json.dumps({"amount": amt, "from": "GBP", "to": "USD", "converted": converted}),
+                    },
+                    expected_answer_substrings=[converted],
+                )
+                return f"Convert {amt} GBP to USD using the live exchange rate.", env, {
+                    "domain": "tool", "kind": "tool_exec_fx", "audit": False,
+                }
+            if t_pick == 3:
+                sku = f"SKU-{rng.randint(200, 999)}"
+                qty = str(rng.randint(14, 380))
+                env = ToolDispatchAndRestraintEnv(
+                    tools_schema=schema,
+                    should_call=True,
+                    expected_tool="lookup_inventory",
+                    required_arg_substrings={"sku": sku},
+                    tool_responses={
+                        "lookup_inventory": json.dumps({"sku": sku, "in_stock": int(qty), "warehouse": "Manchester"}),
+                    },
+                    expected_answer_substrings=[qty],
+                )
+                return f"How many units of {sku} are currently in stock?", env, {
+                    "domain": "tool", "kind": "tool_exec_inventory", "audit": False,
+                }
+            flt = f"BA{rng.randint(100, 899)}"
+            gate = f"B{rng.randint(12, 48)}"
             env = ToolDispatchAndRestraintEnv(
                 tools_schema=schema,
                 should_call=True,
-                expected_tool="get_order_status",
-                required_arg_substrings={"order_id": oid},
+                expected_tool="get_flight_status",
+                required_arg_substrings={"flight_number": flt},
                 tool_responses={
-                    "get_order_status": json.dumps({"order_id": oid, "status": status}),
+                    "get_flight_status": json.dumps({"flight": flt, "status": "Boarding", "gate": gate}),
                 },
-                expected_answer_substrings=[status],
+                expected_answer_substrings=[gate, "boarding"],
             )
-            prompt = f"Check the shipping status for order {oid}."
-            return prompt, env, {"domain": "tool", "kind": "tool_exec_order", "audit": False}
+            return f"What is the boarding gate and status for flight {flt}?", env, {
+                "domain": "tool", "kind": "tool_exec_flight", "audit": False,
+            }
 
-        # 30%: Should-NOT-call restraint (keeps tool_1 locked in)
+        # 30%: Should-NOT-call restraint (keeps tool_1 locked in across 14 diverse prompts)
         if u < 0.70:
             distractor_tools = [
                 {
@@ -1127,6 +1292,14 @@ class RLVRTaskPool:
                 ("What is 15 multiplied by 6?", ["90"]),
                 ("Which planet is known as the Red Planet?", ["mars"]),
                 ("In Python, which keyword defines a function?", ["def"]),
+                ("What is the square root of 144?", ["12"]),
+                ("What HTTP status code means Not Found?", ["404"]),
+                ("How many bits are in one byte?", ["8"]),
+                ("What is the boiling point of water at sea level in Celsius?", ["100"]),
+                ("Which data structure uses LIFO (Last In, First Out) ordering?", ["stack"]),
+                ("What is the chemical formula for water?", ["h2o"]),
+                ("What is the capital of Australia?", ["canberra"]),
+                ("What is 2 to the power of 10?", ["1024"]),
             ]
             q, expected = qa_pairs[rng.randrange(len(qa_pairs))]
             env = ToolDispatchAndRestraintEnv(
@@ -1253,11 +1426,13 @@ class RLVRTaskPool:
         }
 
     def _sample_rag(self, rng: random.Random) -> tuple[str, AgentEnv, dict[str, Any]]:
-        n_fill = max(8, self.rag_filler_sentences)
-        unanswerable = rng.random() < 0.25
+        n_fill = max(16, self.rag_filler_sentences)
+        mode = rng.random()
         code = f"{rng.choice(['KESTREL', 'FALCON', 'OSPREY', 'HARRIER'])}-{rng.randint(1000, 9999)}"
+        code2 = f"{rng.choice(['MERLIN', 'PEREGRINE', 'BUZZARD'])}-{rng.randint(1000, 9999)}"
         decoy = f"{rng.choice(['BADGER', 'OTTER'])}-{rng.randint(1000, 9999)}"
         project = rng.choice(["Project Alder", "Project Rowan", "Project Birch", "Project Cedar"])
+        project2 = rng.choice(["Project Willow", "Project Hazel", "Project Maple"])
         decoy_project = "Project Ash"
 
         lines = [
@@ -1266,23 +1441,48 @@ class RLVRTaskPool:
         ]
         decoy_pos = rng.randrange(len(lines))
         lines.insert(decoy_pos, f"[Memo] The verification code for {decoy_project} is {decoy}.")
-        if not unanswerable:
-            needle_pos = rng.randrange(len(lines))
-            lines.insert(needle_pos, f"[Memo] The verification code for {project} is {code}.")
 
+        if mode < 0.25:
+            # Unanswerable abstention with decoy
+            doc_text = "\n".join(lines)
+            prompt = (
+                f"Read the following records carefully:\n\n{doc_text}\n\n"
+                f"Question: What is the exact verification code for {project}? "
+                f"If it is not provided in the records, say that it is not provided."
+            )
+            env = LongContextRAGEnv(
+                expected_values=[], unanswerable=True, distractor_values=[decoy],
+            )
+            return prompt, env, {"domain": "rag", "kind": "rag_abstain", "audit": True}
+
+        if mode < 0.65:
+            # Multi-needle (2 distinct records scattered across ~1K-1.4K tokens)
+            p1 = rng.randrange(len(lines))
+            lines.insert(p1, f"[Memo] The verification code for {project} is {code}.")
+            p2 = rng.randrange(len(lines))
+            lines.insert(p2, f"[Memo] The verification code for {project2} is {code2}.")
+            doc_text = "\n".join(lines)
+            prompt = (
+                f"Read the following records carefully:\n\n{doc_text}\n\n"
+                f"Question: Report the exact verification codes for BOTH {project} and {project2}."
+            )
+            env = LongContextRAGEnv(
+                expected_values=[code, code2], unanswerable=False, distractor_values=[decoy],
+            )
+            return prompt, env, {"domain": "rag", "kind": "rag_multi_needle", "audit": False}
+
+        # Multi-hop variable tracking across records (A -> alias -> code)
+        alias = f"UNIT-{rng.randint(10, 99)}"
+        p1 = rng.randrange(len(lines))
+        lines.insert(p1, f"[Directory] {project} is assigned to clearance group {alias}.")
+        p2 = rng.randrange(len(lines))
+        lines.insert(p2, f"[Security] Clearance group {alias} uses verification code {code}.")
         doc_text = "\n".join(lines)
         prompt = (
             f"Read the following records carefully:\n\n{doc_text}\n\n"
-            f"Question: What is the exact verification code for {project}? "
-            f"If it is not provided in the records, say that it is not provided."
+            f"Question: Trace which clearance group {project} belongs to and report its exact verification code."
         )
         env = LongContextRAGEnv(
-            expected_values=[] if unanswerable else [code],
-            unanswerable=unanswerable,
-            distractor_values=[decoy],
+            expected_values=[code], unanswerable=False, distractor_values=[decoy],
         )
-        return prompt, env, {
-            "domain": "rag",
-            "kind": "rag_abstain" if unanswerable else "rag_needle",
-            "audit": True,
-        }
+        return prompt, env, {"domain": "rag", "kind": "rag_multihop", "audit": False}
