@@ -185,3 +185,31 @@ def test_nvfp4_ste_quantise_export_and_safetensors_roundtrip(tmp_path) -> None:
         rebuilt_sf["model.blocks.0.moe.experts.0.w_gate.weight"],
         rebuilt["model.blocks.0.moe.experts.0.w_gate.weight"],
     )
+
+
+def test_build_dequant_eval_checkpoint_strict_loads_without_mtp(tmp_path) -> None:
+    import json
+    from safetensors.torch import save_file
+
+    from osrt.train import load_model_state_or_raise
+    from scripts.eval_quant_bundles import build_dequant_eval_checkpoint
+
+    cfg = _tiny_cfg()
+    cfg.num_mtp_heads = 2
+    model = OSRTForCausalLM(cfg).eval()
+    packed, man = export_quantised_state_dict(model.state_dict(), mode="q4", group_size=64)
+    w_path = tmp_path / "osrt_v7_q4.safetensors"
+    m_path = tmp_path / "osrt_v7_q4_manifest.json"
+    out_pt = tmp_path / "dequant_eval.pt"
+    save_file(packed, str(w_path))
+    m_path.write_text(json.dumps(man), encoding="utf-8")
+
+    build_dequant_eval_checkpoint(w_path, m_path, cfg.to_dict(), out_pt)
+    ck = torch.load(out_pt, map_location="cpu", weights_only=False)
+    eval_cfg = OSRTConfig.from_dict(ck["config"])
+    assert eval_cfg.num_mtp_heads == 0
+    eval_model = OSRTForCausalLM(eval_cfg)
+    load_model_state_or_raise(
+        eval_model, ck["model_state_dict"], context="dequant strict test",
+        allow_rope_recompute=True,
+    )
