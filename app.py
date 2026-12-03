@@ -984,8 +984,11 @@ def run_eval_long_ctx(
     return result
 
 
+RLVR_GPU = __import__("os").environ.get("OSRT_RLVR_GPU", TRUNK_GPU)
+
+
 @app.function(
-    gpu=TRUNK_GPU,
+    gpu=RLVR_GPU,
     image=rlvr_image,
     timeout=TRUNK_TIMEOUT_H * 3600,
     volumes={"/vol": vol},
@@ -996,14 +999,22 @@ def run_rlvr(
     init_hf_repo: str,
     init_hf_file: str,
     hf_repo: str = "HallD/OSRT-Ostinato-rlvr-v1",
-    steps: int = 1500,
+    steps: int = 1000,
     group_size: int = 8,
     prompts_per_step: int = 4,
     lr: float = 5e-6,
-    use_vllm: bool = True,
+    use_vllm: bool = False,
     vllm_gpu_util: float = 0.35,
+    rollout_backend: str = "static",
+    task_mix: str = "full",
+    dynamic_sampling: bool = True,
+    kl_coeff: float = 0.02,
+    max_turn_tokens: int = 384,
+    max_total_tokens: int = 2048,
+    ckpt_interval: int = 250,
+    log_interval: int = 10,
 ) -> dict:
-    """Track R: Dual-Span GSPO + DAPO Agentic RLVR on Modal B200."""
+    """Track R: Optimised Dual-Span GSPO + DAPO 5-Domain RLVR on Modal GPU."""
     import os
     import subprocess
     import sys
@@ -1012,6 +1023,7 @@ def run_rlvr(
 
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = "/vol/inductor_cache"
     vol.reload()
     if hf_repo:
         HfApi().create_repo(hf_repo, private=True, exist_ok=True)
@@ -1030,12 +1042,22 @@ def run_rlvr(
         "--group-size", str(group_size),
         "--prompts-per-step", str(prompts_per_step),
         "--lr", str(lr),
+        "--kl-coeff", str(kl_coeff),
+        "--max-turn-tokens", str(max_turn_tokens),
+        "--max-total-tokens", str(max_total_tokens),
+        "--ckpt-interval", str(ckpt_interval),
+        "--log-interval", str(log_interval),
+        "--rollout-backend", rollout_backend,
+        "--task-mix", task_mix,
+        "--weights-only-final",
+        "--keep-remote", "1",
     ]
+    if dynamic_sampling:
+        cmd.append("--dynamic-sampling")
     if use_vllm:
         cmd.extend([
             "--use-vllm",
             "--vllm-gpu-util", str(vllm_gpu_util),
-            "--vllm-enforce-eager",
         ])
     if hf_repo:
         cmd.extend(["--hf-repo", hf_repo])
@@ -1044,7 +1066,14 @@ def run_rlvr(
         subprocess.run(cmd, env=env, check=True)
     finally:
         vol.commit()
-    return {"stage": "rlvr", "steps": steps, "hf_repo": hf_repo, "use_vllm": use_vllm}
+    return {
+        "stage": "rlvr",
+        "steps": steps,
+        "hf_repo": hf_repo,
+        "rollout_backend": "vllm" if use_vllm else rollout_backend,
+        "task_mix": task_mix,
+        "gpu": RLVR_GPU,
+    }
 
 
 @app.function(
@@ -1255,9 +1284,13 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          eval_window: int = 0, eval_kv_quant: str = "",
          eval_longwriter: int = 4096, eval_n_per_task: int = 25,
          eval_chat_format: bool = True, eval_weaknesses: bool = False,
-         rlvr_run: bool = False, rlvr_steps: int = 1500,
+         rlvr_run: bool = False, rlvr_steps: int = 1000,
          rlvr_group_size: int = 8, rlvr_prompts: int = 4,
-         rlvr_use_vllm: bool = True, rlvr_vllm_gpu_util: float = 0.35,
+         rlvr_use_vllm: bool = False, rlvr_vllm_gpu_util: float = 0.35,
+         rlvr_backend: str = "static", rlvr_task_mix: str = "full",
+         rlvr_dynamic_sampling: bool = True, rlvr_kl_coeff: float = 0.02,
+         rlvr_max_turn_tokens: int = 384, rlvr_max_total_tokens: int = 2048,
+         rlvr_ckpt_interval: int = 250, rlvr_log_interval: int = 10,
          vision_stage: str = "", vision_steps: int = 0,
          vision_grad_accum: int = 0, vision_ckpt_interval: int = 0,
          init_proj_repo: str = "", init_proj_file: str = "",
@@ -1288,10 +1321,14 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
             init_hf_repo, init_hf_file, target_repo,
             rlvr_steps, rlvr_group_size, rlvr_prompts,
             5e-6, rlvr_use_vllm, rlvr_vllm_gpu_util,
+            rlvr_backend, rlvr_task_mix, rlvr_dynamic_sampling,
+            rlvr_kl_coeff, rlvr_max_turn_tokens, rlvr_max_total_tokens,
+            rlvr_ckpt_interval, rlvr_log_interval,
         )
         print(
             f"spawned rlvr: {call.object_id} — mirrors to {target_repo} "
-            f"(init={init_hf_repo}/{init_hf_file}, vllm={rlvr_use_vllm})"
+            f"(init={init_hf_repo}/{init_hf_file}, backend={'vllm' if rlvr_use_vllm else rlvr_backend}, "
+            f"mix={rlvr_task_mix}, gpu={RLVR_GPU})"
         )
         return
     if vision_stage:

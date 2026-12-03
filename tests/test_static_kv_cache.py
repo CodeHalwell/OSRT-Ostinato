@@ -60,17 +60,99 @@ def test_static_generate_matches_latent_reduced_loops():
     assert torch.equal(a, b)
 
 
-def test_static_cache_rejects_attention_mask():
+def test_static_and_static_latent_match_latent_left_padded_and_reusable():
     model = _model()
-    ids = torch.randint(0, 512, (2, 8))
-    mask = torch.ones(2, 8, dtype=torch.long)
+    g = torch.Generator().manual_seed(7)
+    # 3 rows with distinct real lengths (left-padded to 10):
+    # row 0: 4 pad + 6 real, row 1: 0 pad + 10 real, row 2: 2 pad + 8 real
+    ids = torch.randint(1, 512, (3, 10), generator=g)
+    ids[0, :4] = 0
+    ids[2, :2] = 0
+    mask = torch.ones(3, 10, dtype=torch.long)
+    mask[0, :4] = 0
+    mask[2, :2] = 0
+
+    with torch.no_grad():
+        ref = model.generate(
+            ids, max_new_tokens=8, attention_mask=mask,
+            temperature=0.0, cache_impl="latent",
+        )
+        out_static = model.generate(
+            ids, max_new_tokens=8, attention_mask=mask,
+            temperature=0.0, cache_impl="static",
+        )
+        out_latent = model.generate(
+            ids, max_new_tokens=8, attention_mask=mask,
+            temperature=0.0, cache_impl="static_latent",
+        )
+    assert torch.equal(ref, out_static)
+    assert torch.equal(ref, out_latent)
+
+    # Reusable caches across two different prompt lengths / masks keep identical addresses
+    for impl in ("static", "static_latent"):
+        cache = model.prepare_for_rlvr_rollouts(
+            batch_size=3, max_len=32, cache_impl=impl, compile_model=False,
+        )
+        ptr_before = cache.k[0].data_ptr() if impl == "static" else cache.c[0].data_ptr()
+        with torch.no_grad():
+            r1 = model.generate(
+                ids, max_new_tokens=8, attention_mask=mask,
+                temperature=0.0, cache_impl=impl, static_cache=cache,
+            )
+            ids2 = torch.randint(1, 512, (3, 6), generator=g)
+            mask2 = torch.ones(3, 6, dtype=torch.long)
+            mask2[1, :3] = 0
+            ref2 = model.generate(
+                ids2, max_new_tokens=6, attention_mask=mask2,
+                temperature=0.0, cache_impl="latent",
+            )
+            r2 = model.generate(
+                ids2, max_new_tokens=6, attention_mask=mask2,
+                temperature=0.0, cache_impl=impl, static_cache=cache,
+            )
+        ptr_after = cache.k[0].data_ptr() if impl == "static" else cache.c[0].data_ptr()
+        assert ptr_before == ptr_after
+        assert torch.equal(r1, ref)
+        assert torch.equal(r2, ref2)
+
+    # Right-padded batches must still be rejected
+    bad_mask = torch.ones(3, 10, dtype=torch.long)
+    bad_mask[0, -1] = 0
     try:
         with torch.no_grad():
-            model.generate(ids, max_new_tokens=4, attention_mask=mask,
-                           cache_impl="static")
-        raise AssertionError("expected ValueError")
+            model.generate(
+                ids, max_new_tokens=4, attention_mask=bad_mask,
+                cache_impl="static_latent",
+            )
+        raise AssertionError("expected ValueError on right-padded batch")
     except ValueError:
         pass
+
+
+def test_rlvr_inplace_expert_prepack_keeps_static_addresses():
+    model = _model()
+    moe = model.model.blocks[0].moe
+    model.refresh_packed_expert_weights(keep_static=True)
+    ptr_g = moe._packed_w_gate.data_ptr()
+    ptr_gu = moe._packed_w_gate_up.data_ptr()
+    ptr_d = moe._packed_w_down.data_ptr()
+
+    # Switching to train() keeps static buffers alive (for CUDA graphs), while
+    # gradients still flow through live expert parameters.
+    model.train()
+    assert moe._packed_w_gate is not None
+    assert moe._packed_w_gate.data_ptr() == ptr_g
+
+    before_val = moe._packed_w_gate.clone()
+    with torch.no_grad():
+        moe.experts[0].w_gate.weight.add_(0.25)
+
+    model.eval()
+    model.refresh_packed_expert_weights(keep_static=True)
+    assert moe._packed_w_gate.data_ptr() == ptr_g
+    assert moe._packed_w_gate_up.data_ptr() == ptr_gu
+    assert moe._packed_w_down.data_ptr() == ptr_d
+    assert not torch.equal(before_val, moe._packed_w_gate)
 
 
 def test_bmm_dispatch_matches_grouped():

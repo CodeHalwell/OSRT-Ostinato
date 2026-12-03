@@ -815,26 +815,18 @@ class MoELayer(nn.Module):
             )
         return moe_out, total_dropped
 
-    def prepack_expert_weights(self) -> None:
+    def prepack_expert_weights(self, keep_static: bool = False) -> None:
         """Pre-stack + pre-cast the routed experts' SwiGLU weights for decode.
 
-        _grouped_ffn otherwise torch.stack's all E experts' weights AND casts
-        them fp32->bf16 on EVERY call — at decode that is 3 stacks x 18 MoE
-        invocations x every token (~2.5B weight elements, ~35 GB/token of
-        nominal traffic). NOTE: the predicted throughput win did NOT materialise
-        under fullgraph torch.compile (paired bench: no b1 gain — Inductor
-        likely already hoists the constant stack/cast, and/or decode is
-        host-bound); kept because it is cheap at load time, value-identical,
-        and may pay once CUDA-graph replay removes the host overhead. Costs
-        one bf16 copy of the routed experts (~1.6 GiB on the v7 preset).
-        The weights are frozen at inference, so build the exact same
-        (E, in, out) bf16 tensors ONCE and reuse. Non-persistent buffers:
-        excluded from state_dict (checkpoint layout unchanged), moved by
-        .to(device) with the module. Inference-only — call via
-        optimize_for_inference(); training keeps the per-call stacking (weights
-        change every step). Stale after any weight update; re-call to refresh.
+        When called again on a module whose packed buffers already exist with
+        matching shape/dtype/device, copies IN-PLACE so captured CUDA graphs
+        keep valid static pointers across RLVR optimizer steps. Pass
+        ``keep_static=True`` so ``.train(True)`` retains the allocated buffers
+        (while training forwards bypass them via ``not self.training``).
         """
         cdt = torch.bfloat16
+        if keep_static:
+            self._keep_static_packed = True
         with torch.no_grad():
             wg = torch.stack([_effective_weight(e.w_gate).t()
                               for e in self.experts]).to(cdt).contiguous()
@@ -842,14 +834,43 @@ class MoELayer(nn.Module):
                               for e in self.experts]).to(cdt).contiguous()
             wd = torch.stack([_effective_weight(e.w_down).t()
                               for e in self.experts]).to(cdt).contiguous()
-            self.register_buffer("_packed_w_gate", wg, persistent=False)
-            self.register_buffer("_packed_w_up", wu, persistent=False)
-            self.register_buffer("_packed_w_down", wd, persistent=False)
-            self.register_buffer(
-                "_packed_w_gate_up",
-                torch.cat([wg, wu], dim=-1).contiguous(),
-                persistent=False,
-            )
+            wgu = torch.cat([wg, wu], dim=-1).contiguous()
+
+            cur_wg = getattr(self, "_packed_w_gate", None)
+            cur_wu = getattr(self, "_packed_w_up", None)
+            cur_wd = getattr(self, "_packed_w_down", None)
+            cur_wgu = getattr(self, "_packed_w_gate_up", None)
+            if (
+                cur_wg is not None
+                and cur_wu is not None
+                and cur_wd is not None
+                and cur_wgu is not None
+                and cur_wg.shape == wg.shape
+                and cur_wg.dtype == wg.dtype
+                and cur_wg.device == wg.device
+            ):
+                cur_wg.copy_(wg)
+                cur_wu.copy_(wu)
+                cur_wd.copy_(wd)
+                cur_wgu.copy_(wgu)
+            else:
+                self.register_buffer("_packed_w_gate", wg, persistent=False)
+                self.register_buffer("_packed_w_up", wu, persistent=False)
+                self.register_buffer("_packed_w_down", wd, persistent=False)
+                self.register_buffer("_packed_w_gate_up", wgu, persistent=False)
+                if wg.is_cuda:
+                    try:
+                        from torch._dynamo import mark_static_address
+
+                        for buf in (
+                            self._packed_w_gate,
+                            self._packed_w_up,
+                            self._packed_w_down,
+                            self._packed_w_gate_up,
+                        ):
+                            mark_static_address(buf)
+                    except ImportError:
+                        pass
 
     def _invalidate_packed_weights(self) -> None:
         """Drop the prepacked buffers (fast path falls back to per-call
@@ -862,10 +883,10 @@ class MoELayer(nn.Module):
             self._packed_w_gate_up = None
 
     def train(self, mode: bool = True) -> "MoELayer":
-        # Entering training invalidates the packs: optimizer steps mutate the
-        # expert weights in place and the packed copies would go silently
-        # stale. Zero cost on the decode hot path (eval stays packed).
-        if mode:
+        # Entering training invalidates the packs unless keep_static was opted
+        # in (RLVR CUDA-graph reuse: training forwards bypass packed buffers
+        # via `not self.training`, and eval refreshes them in-place).
+        if mode and not getattr(self, "_keep_static_packed", False):
             self._invalidate_packed_weights()
         return super().train(mode)
 
@@ -894,7 +915,7 @@ class MoELayer(nn.Module):
         """
         if use_kernel is None:
             use_kernel = x_sorted.is_cuda
-        packed = getattr(self, "_packed_w_gate", None)
+        packed = None if self.training else getattr(self, "_packed_w_gate", None)
         if packed is not None and use_kernel:
             # Inference fast path: identical (E, in, out) bf16 tensors, built
             # once. bf16(w) commutes with stack/t(), so values match the
@@ -1020,7 +1041,7 @@ class MoELayer(nn.Module):
         # The bf16 prepacked stacks are used on CUDA, or on MPS/accelerator runs
         # already in bf16; on CPU fp32 tests/reference runs they stay unused so
         # decode is not cast to bf16 while prefill stayed fp32.
-        packed_gu = getattr(self, "_packed_w_gate_up", None)
+        packed_gu = None if self.training else getattr(self, "_packed_w_gate_up", None)
         use_packed = packed_gu is not None and (
             x_flat.is_cuda or x_flat.dtype == packed_gu.dtype
         )
@@ -1572,17 +1593,43 @@ class StaticKVCache:
         self.py_cursor: int = 0
         # Fixed position index row for the validity mask (kpos <= cursor-1).
         self.kpos = torch.arange(max_len, device=device)
-        # CUDA-graph contract: these tensors keep one address for the model's
-        # lifetime. mark_static_address tells compile's cudagraph wrapper NOT
-        # to copy them into its private static storage — so the in-graph
-        # index_copy_ mutations land in OUR buffers and persist across replays
-        # (the HF StaticCache pattern). No-op without reduce-overhead.
+        # Per-row key validity mask for left-padded batches (1=real, 0=pad).
+        self.key_valid = torch.ones(
+            batch, 1, 1, max_len, dtype=torch.bool, device=device,
+        )
+        self.has_left_pad: bool = False
         try:
             from torch._dynamo import mark_static_address
-            for t in (*self.k, *self.v, self.cursor, self.kpos):
+            for t in (*self.k, *self.v, self.cursor, self.kpos, self.key_valid):
                 mark_static_address(t)
         except ImportError:  # older torch — static cache still works uncaptured
             pass
+
+    def reset_for_prefill(
+        self,
+        prompt_len: int,
+        attention_mask: Tensor | None = None,
+    ) -> None:
+        """Reset cursor and key-validity mask in-place after writing prefill K/V."""
+        if prompt_len > self.max_len:
+            raise ValueError(
+                f"prompt_len={prompt_len} exceeds StaticKVCache max_len={self.max_len}"
+            )
+        self.cursor.fill_(prompt_len)
+        self.py_cursor = int(prompt_len)
+        self.key_valid.fill_(True)
+        if attention_mask is not None:
+            B = self.k[0].shape[0]
+            if attention_mask.shape[0] != B or attention_mask.shape[1] != prompt_len:
+                raise ValueError(
+                    f"attention_mask shape {tuple(attention_mask.shape)} does not match "
+                    f"(batch={B}, prompt_len={prompt_len})"
+                )
+            mask_bool = attention_mask.to(device=self.key_valid.device, dtype=torch.bool)
+            self.key_valid[:, 0, 0, :prompt_len].copy_(mask_bool)
+            self.has_left_pad = not bool(mask_bool.all())
+        else:
+            self.has_left_pad = False
 
     def advance(self) -> None:
         """Advance past the token just written. Call once per decode forward."""
@@ -1594,6 +1641,8 @@ class StaticKVCache:
             k=self.k[idx], v=self.v[idx],
             cursor=self.cursor, kpos=self.kpos, max_len=self.max_len,
             py_cursor=self.py_cursor,
+            key_valid=self.key_valid,
+            has_left_pad=self.has_left_pad,
         )
 
 
@@ -1606,6 +1655,8 @@ class _StaticLayerView(NamedTuple):
     kpos: Tensor
     max_len: int
     py_cursor: int = 0
+    key_valid: Tensor | None = None
+    has_left_pad: bool = False
 
 
 def _quantize_latent(c: Tensor, kv_quant: str) -> tuple[Tensor, Tensor]:
@@ -2008,10 +2059,14 @@ class StaticLatentCache:
         self.cursor = torch.zeros(1, dtype=torch.long, device=device)
         self.py_cursor: int = 0
         self.kpos = torch.arange(alloc_len, device=device)
+        self.key_valid = torch.ones(
+            batch, 1, 1, alloc_len, dtype=torch.bool, device=device,
+        )
+        self.has_left_pad: bool = False
         if not self.grow_slabs:
             try:
                 from torch._dynamo import mark_static_address
-                tensors = [*self.c, self.cursor, self.kpos]
+                tensors = [*self.c, self.cursor, self.kpos, self.key_valid]
                 if self.c_scale is not None:
                     tensors.extend(self.c_scale)
                 for t in tensors:
@@ -2068,7 +2123,35 @@ class StaticLatentCache:
                 new_s.append(ns)
             self.c_scale = new_s
         self.kpos = torch.arange(new_len, device=self.device)
+        new_kv = torch.ones(
+            self.batch, 1, 1, new_len, dtype=torch.bool, device=self.device,
+        )
+        if used > 0:
+            new_kv[:, :, :, :used] = self.key_valid[:, :, :, :used]
+        self.key_valid = new_kv
         self.max_len = new_len
+
+    def reset_for_prefill(
+        self,
+        prompt_len: int,
+        attention_mask: Tensor | None = None,
+    ) -> None:
+        """Reset cursor and key-validity mask in-place after writing prefill latents."""
+        self.ensure_capacity(prompt_len)
+        self.cursor.fill_(prompt_len)
+        self.py_cursor = int(prompt_len)
+        self.key_valid.fill_(True)
+        if attention_mask is not None:
+            if attention_mask.shape[0] != self.batch or attention_mask.shape[1] != prompt_len:
+                raise ValueError(
+                    f"attention_mask shape {tuple(attention_mask.shape)} does not match "
+                    f"(batch={self.batch}, prompt_len={prompt_len})"
+                )
+            mask_bool = attention_mask.to(device=self.key_valid.device, dtype=torch.bool)
+            self.key_valid[:, 0, 0, :prompt_len].copy_(mask_bool)
+            self.has_left_pad = not bool(mask_bool.all())
+        else:
+            self.has_left_pad = False
 
     def write_range(self, layer_idx: int, start: int, end: int, c_val: Tensor) -> None:
         """Write prefill latent slice `(B, end-start, kv_dim)` into `layer_idx`."""
@@ -2111,6 +2194,8 @@ class StaticLatentCache:
             c_scale=self.c_scale[idx] if self.c_scale is not None else None,
             kv_quant=self.kv_quant,
             compute_dtype=self.compute_dtype,
+            key_valid=self.key_valid,
+            has_left_pad=self.has_left_pad,
         )
 
 
@@ -2125,6 +2210,8 @@ class _StaticLatentView(NamedTuple):
     c_scale: Tensor | None = None
     kv_quant: str | None = None
     compute_dtype: torch.dtype = torch.bfloat16
+    key_valid: Tensor | None = None
+    has_left_pad: bool = False
 
 
 class RecursiveBlock(nn.Module):
@@ -2437,11 +2524,14 @@ class RecursiveBlock(nn.Module):
             view.v.index_copy_(2, pos, v_new.transpose(1, 2).to(view.v.dtype))
 
             # Validity mask over the whole buffer: keep [0, cursor] (or sliding
-            # window (cursor-window, cursor] on middle loops). Device-side compare.
+            # window (cursor-window, cursor] on middle loops), intersected with
+            # per-row left-padding validity. Device-side compare, static shape.
             valid = view.kpos <= pos
             if window is not None:
                 valid = valid & (view.kpos > (pos - window))
             mask = valid.view(1, 1, 1, view.max_len)
+            if view.key_valid is not None:
+                mask = mask & view.key_valid
             attn_out = F.scaled_dot_product_attention(
                 q.transpose(1, 2).to(view.k.dtype), view.k, view.v,
                 attn_mask=mask, enable_gqa=self.group_size > 1,
@@ -2463,10 +2553,16 @@ class RecursiveBlock(nn.Module):
             v_new = self.v_from_k(c_new).view(B, S, self.kv_heads, self.head_dim)
             view.k[:, :, cur:end] = k_new.transpose(1, 2).to(view.k.dtype)
             view.v[:, :, cur:end] = v_new.transpose(1, 2).to(view.v.dtype)
+            attn_mask = (
+                view.key_valid[:, :, :, start:end]
+                if (view.has_left_pad and view.key_valid is not None)
+                else None
+            )
             attn_out = F.scaled_dot_product_attention(
                 q.transpose(1, 2).to(view.k.dtype),
                 view.k[:, :, start:end],
                 view.v[:, :, start:end],
+                attn_mask=attn_mask,
                 is_causal=False,
                 enable_gqa=self.group_size > 1,
             )
@@ -2561,6 +2657,8 @@ class RecursiveBlock(nn.Module):
             if window is not None:
                 valid = valid & (view.kpos > (pos - window))
             valid = valid.view(1, 1, 1, view.max_len)
+            if view.key_valid is not None:
+                valid = valid & view.key_valid
             scores = scores.float().masked_fill(~valid, float("-inf"))
             probs = (
                 F.softmax(scores, dim=-1)
@@ -2578,6 +2676,7 @@ class RecursiveBlock(nn.Module):
             x_in.device.type == "mps"
             and view.kv_quant is None
             and window is None
+            and not view.has_left_pad
             and (view.py_cursor + S) <= 384
         ):
             # Below L=384 on eager MPS, a single fused Metal FlashAttention GQA
@@ -2642,6 +2741,10 @@ class RecursiveBlock(nn.Module):
             )
             k_t = k_slice.to(cdtype).transpose(-1, -2)
             scores = torch.matmul(q_g, k_t) * scale
+            if view.has_left_pad and view.key_valid is not None:
+                scores = scores.float().masked_fill(
+                    ~view.key_valid[:, :, :, start:end], float("-inf")
+                )
             probs = (
                 F.softmax(scores.float(), dim=-1)
                 .to(cdtype)
@@ -3480,6 +3583,84 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
                 )
         return self
 
+    def refresh_packed_expert_weights(self, keep_static: bool = True) -> None:
+        """Refresh prepacked bf16 expert buffers in-place after an optimizer step.
+
+        Safe to call between RLVR `opt.step()` and CUDA-graph rollouts: updates
+        the exact same static buffer addresses so `_compiled_decode` never
+        re-captures its CUDA graph or reads stale expert weights.
+        """
+        for blk in self.model.blocks:
+            blk.moe.prepack_expert_weights(keep_static=keep_static)
+
+    def prepare_for_rlvr_rollouts(
+        self,
+        batch_size: int,
+        max_len: int,
+        *,
+        cache_impl: str = "static",
+        compile_model: bool = True,
+        reduce_overhead: bool = True,
+        num_loops: int | None = None,
+    ) -> StaticKVCache | StaticLatentCache:
+        """Set up reusable CUDA-graph static cache + static-address expert packs.
+
+        Supports both `cache_impl="static_latent"` (OSRT's true single-buffer
+        `c_kv` latent cache, 50% VRAM, `v_from_k` commuted to O(1)) and
+        `cache_impl="static"` (materialised post-RoPE K/V decode scratchpad,
+        7,783 tok/s at `B=32` on H100). Allocates ONE persistent cache reused
+        across every turn and step so CUDA graphs capture ONCE and replay with
+        zero re-captures after optimizer updates.
+        """
+        if cache_impl not in ("static", "static_latent"):
+            raise ValueError(
+                f"cache_impl must be 'static' or 'static_latent', got {cache_impl!r}"
+            )
+        self.set_moe_telemetry(False)
+        self.refresh_packed_expert_weights(keep_static=True)
+        dev = next(self.parameters()).device
+        if compile_model and dev.type == "cuda":
+            import torch._dynamo as _dynamo
+
+            _dynamo.config.capture_scalar_outputs = True
+            _dynamo.config.capture_dynamic_output_shape_ops = True
+            _dynamo.config.cache_size_limit = max(
+                int(getattr(_dynamo.config, "cache_size_limit", 8)), 32,
+            )
+            if self._compiled_forward is None:
+                self._compiled_forward = torch.compile(
+                    self.forward, fullgraph=True, dynamic=True,
+                )
+            if reduce_overhead and self._compiled_decode is None:
+                self._compiled_decode = torch.compile(
+                    self.forward, fullgraph=True, mode="reduce-overhead",
+                )
+        n_loops = self.model._resolve_num_loops(num_loops)
+        cache_dtype = torch.bfloat16 if dev.type in ("cuda", "mps") else torch.float32
+        if cache_impl == "static_latent":
+            use_last_loop = bool(self.config.last_loop_kv)
+            n_layers = self.config.num_blocks if use_last_loop else self.config.num_blocks * n_loops
+            return StaticLatentCache(
+                num_layers=n_layers,
+                batch=batch_size,
+                kv_heads=self.config.num_kv_heads,
+                head_dim=self.config.head_dim,
+                max_len=max_len,
+                device=dev,
+                dtype=cache_dtype,
+                grow_slabs=False,
+                last_loop_kv=use_last_loop,
+            )
+        return StaticKVCache(
+            num_layers=self.config.num_blocks * n_loops,
+            batch=batch_size,
+            kv_heads=self.config.num_kv_heads,
+            head_dim=self.config.head_dim,
+            max_len=max_len,
+            device=dev,
+            dtype=cache_dtype,
+        )
+
     def _fwd(self, *args, **kwargs) -> CausalLMOutputWithPast:
         """Dispatch to the compiled forward when inference-optimized, else the
         eager forward. Decode paths (generate/speculative) call this so
@@ -3835,6 +4016,7 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
         cache_impl: str = "latent",
         kv_quant: str | None = None,
         last_loop_kv: bool | None = None,
+        static_cache: StaticKVCache | StaticLatentCache | None = None,
         **kwargs,
     ) -> Tensor:
         """Autoregressive generation with KV cache.
@@ -3960,15 +4142,10 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
         )
         past_key_values = cast("PastKV | None", out.past_key_values)
 
-        # cache_impl="static" (2-buffer K+V) or "static_latent" (1-buffer c_kv,
-        # 50% VRAM + post-attention v_from_k).
-        static_cache: StaticKVCache | StaticLatentCache | None = None
+        # cache_impl="static" (materialised post-RoPE K/V scratchpad) or
+        # "static_latent" (single-buffer c_kv latent cache, 50% VRAM + post-attn v_from_k).
+        active_static_cache: StaticKVCache | StaticLatentCache | None = None
         if cache_impl in ("static", "static_latent"):
-            if attn is not None:
-                raise ValueError(
-                    f"cache_impl={cache_impl!r} does not support attention_mask "
-                    "(left-padded batches)."
-                )
             latents = cast("list[Tensor]", past_key_values)
             B, prompt_len = context.shape
             max_len = prompt_len + max_new_tokens
@@ -3987,43 +4164,71 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
                 n_cache_layers = (
                     self.config.num_blocks if use_last_loop else len(latents)
                 )
-                grow_slabs = max_len > 4096 and self._compiled_decode is None
-                static_cache = StaticLatentCache(
-                    num_layers=n_cache_layers, batch=B,
-                    kv_heads=self.config.num_kv_heads,
-                    head_dim=self.config.head_dim,
-                    max_len=max_len, device=context.device,
-                    dtype=cache_dtype,
-                    grow_slabs=grow_slabs,
-                    initial_capacity=prompt_len + 64 if grow_slabs else None,
-                    kv_quant=kv_quant,
-                    last_loop_kv=use_last_loop,
-                )
+                if static_cache is not None:
+                    if (
+                        not isinstance(static_cache, StaticLatentCache)
+                        or len(static_cache.c) != n_cache_layers
+                        or static_cache.batch != B
+                        or (not static_cache.grow_slabs and static_cache.max_len < max_len)
+                    ):
+                        raise ValueError(
+                            f"Reusable StaticLatentCache mismatch: expected layers={n_cache_layers} "
+                            f"batch={B} max_len>={max_len}"
+                        )
+                    active_static_cache = static_cache
+                else:
+                    grow_slabs = max_len > 4096 and self._compiled_decode is None
+                    active_static_cache = StaticLatentCache(
+                        num_layers=n_cache_layers, batch=B,
+                        kv_heads=self.config.num_kv_heads,
+                        head_dim=self.config.head_dim,
+                        max_len=max_len, device=context.device,
+                        dtype=cache_dtype,
+                        grow_slabs=grow_slabs,
+                        initial_capacity=prompt_len + 64 if grow_slabs else None,
+                        kv_quant=kv_quant,
+                        last_loop_kv=use_last_loop,
+                    )
                 src_latents = (
                     latents[-self.config.num_blocks:]
                     if use_last_loop
                     else latents
                 )
                 for idx, c_kv in enumerate(src_latents):
-                    static_cache.write_range(idx, 0, prompt_len, c_kv)
+                    active_static_cache.write_range(idx, 0, prompt_len, c_kv)
+                active_static_cache.reset_for_prefill(prompt_len, attention_mask=attn)
             else:
-                static_cache = StaticKVCache(
-                    num_layers=len(latents), batch=B,
-                    kv_heads=self.config.num_kv_heads,
-                    head_dim=self.config.head_dim,
-                    max_len=max_len, device=context.device,
-                    dtype=cache_dtype,
-                )
-                cos, sin = mdl._get_rope(max_len, context.device)
+                if static_cache is not None:
+                    if (
+                        not isinstance(static_cache, StaticKVCache)
+                        or len(static_cache.k) != len(latents)
+                        or static_cache.k[0].shape[0] != B
+                        or static_cache.max_len < max_len
+                    ):
+                        raise ValueError(
+                            f"Reusable StaticKVCache mismatch: expected layers={len(latents)} "
+                            f"batch={B} max_len>={max_len}"
+                        )
+                    active_static_cache = static_cache
+                else:
+                    active_static_cache = StaticKVCache(
+                        num_layers=len(latents), batch=B,
+                        kv_heads=self.config.num_kv_heads,
+                        head_dim=self.config.head_dim,
+                        max_len=max_len, device=context.device,
+                        dtype=cache_dtype,
+                    )
+                cos, sin = mdl._get_rope(active_static_cache.max_len, context.device)
                 cos = cos.to(latents[0].dtype)
                 sin = sin.to(latents[0].dtype)
                 for idx, c_kv in enumerate(latents):
                     blk = mdl.blocks[idx % self.config.num_blocks]
                     blk.write_latent_to_static(
-                        c_kv, cos, sin, static_cache.k[idx], static_cache.v[idx],
+                        c_kv, cos, sin,
+                        active_static_cache.k[idx],
+                        active_static_cache.v[idx],
                     )
-            static_cache.cursor.fill_(prompt_len)
-            static_cache.py_cursor = prompt_len
+                active_static_cache.reset_for_prefill(prompt_len, attention_mask=attn)
             past_key_values = None  # latents no longer needed
             out.past_key_values = None
             del latents
@@ -4079,7 +4284,7 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
                 # cache grow naturally is safe. Memory cost grows with generation
                 # length; if that becomes a constraint, the right fix
                 # is sliding-window with re-rotation, not a naive trim.
-                if attn is not None:
+                if attn is not None and active_static_cache is None:
                     # New token is always real → append a 1 to the mask so the
                     # cached pad columns stay masked as the span grows.
                     attn = torch.cat(
@@ -4088,16 +4293,16 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
                         )],
                         dim=1,
                     )
-                if static_cache is not None:
-                    if isinstance(static_cache, StaticLatentCache):
-                        static_cache.ensure_capacity(static_cache.py_cursor + 1)
+                if active_static_cache is not None:
+                    if isinstance(active_static_cache, StaticLatentCache):
+                        active_static_cache.ensure_capacity(active_static_cache.py_cursor + 1)
                     out = self._fwd(
                         new_tok,
-                        past_key_values=static_cache,
+                        past_key_values=active_static_cache,
                         use_cache=False,
                         num_loops=num_loops,
                     )
-                    static_cache.advance()
+                    active_static_cache.advance()
                 else:
                     out = self._fwd(
                         new_tok,

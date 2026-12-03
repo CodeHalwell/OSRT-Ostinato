@@ -188,3 +188,45 @@ def test_model_loss_and_grad_unchanged_when_fused_ce_enabled():
         loss_off.item(), loss_on.item(),
     )
     assert torch.allclose(g_off, g_on, atol=1e-4, rtol=1e-4)
+
+
+def test_fused_log_probs_and_entropy_exact_parity():
+    from osrt.fused_ce import fused_linear_log_probs_and_entropy
+
+    torch.manual_seed(42)
+    B, S, D, V_real, V_pad = 3, 12, 16, 40, 48
+    hidden = torch.randn(B, S, D)
+    weight = torch.randn(V_pad, D)
+    targets = torch.randint(0, V_real, (B, S))
+    mask = torch.zeros(B, S, dtype=torch.bool)
+    mask[0, 4:10] = True
+    mask[1, 7:12] = True
+    mask[2, 2:5] = True
+    weights = torch.randn(B, S) * mask.float()
+
+    h1 = hidden.clone().requires_grad_(True)
+    w1 = weight.clone().requires_grad_(True)
+    logits = F.linear(h1, w1[:V_real]).float()
+    log_p = F.log_softmax(logits, dim=-1)
+    ref_lp = log_p.gather(-1, targets.unsqueeze(-1)).squeeze(-1) * mask.float()
+    ref_ent = (-(log_p.detach().exp() * log_p.detach()).sum(dim=-1)[mask]).mean()
+    (ref_lp * weights).sum().backward()
+
+    h2 = hidden.clone().requires_grad_(True)
+    w2 = weight.clone().requires_grad_(True)
+    fused_lp, fused_ent = fused_linear_log_probs_and_entropy(
+        h2, w2, targets, mask, real_vocab_size=V_real, n_chunks=3, max_chunk_tokens=4,
+    )
+    (fused_lp * weights).sum().backward()
+
+    assert torch.allclose(fused_lp, ref_lp, atol=1e-5, rtol=1e-4)
+    assert torch.allclose(fused_ent, ref_ent, atol=1e-5, rtol=1e-4)
+    assert torch.allclose(h2.grad, h1.grad, atol=1e-5, rtol=1e-4)
+    assert torch.allclose(w2.grad, w1.grad, atol=1e-5, rtol=1e-4)
+    assert (h2.grad[~mask] == 0.0).all()
+
+    # Empty mask returns finite zeros cleanly
+    z_lp, z_ent = fused_linear_log_probs_and_entropy(
+        hidden, weight, targets, torch.zeros_like(mask), real_vocab_size=V_real,
+    )
+    assert (z_lp == 0.0).all() and z_ent.item() == 0.0
