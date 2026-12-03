@@ -1063,6 +1063,8 @@ def run_vision(
     init_proj_repo: str = "",
     init_proj_file: str = "",
     total_steps: int | None = None,
+    grad_accum_steps: int | None = None,
+    ckpt_interval: int | None = None,
 ) -> dict:
     """Track B: SigLIP-2 projector alignment (`align`) or multimodal SFT (`sft`)."""
     import os
@@ -1096,6 +1098,10 @@ def run_vision(
         cmd.extend(["--init-projector-ckpt", proj_ckpt])
     if total_steps:
         cmd.extend(["--total-steps", str(total_steps)])
+    if grad_accum_steps:
+        cmd.extend(["--grad-accum-steps", str(grad_accum_steps)])
+    if ckpt_interval:
+        cmd.extend(["--ckpt-interval", str(ckpt_interval)])
     env = {**os.environ, "PYTHONPATH": "/root/src:/root"}
     try:
         subprocess.run(cmd, env=env, check=True)
@@ -1253,6 +1259,7 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          rlvr_group_size: int = 8, rlvr_prompts: int = 4,
          rlvr_use_vllm: bool = True, rlvr_vllm_gpu_util: float = 0.35,
          vision_stage: str = "", vision_steps: int = 0,
+         vision_grad_accum: int = 0, vision_ckpt_interval: int = 0,
          init_proj_repo: str = "", init_proj_file: str = "",
          qat_mode: str = "", qat_steps: int = 500, qat_group_size: int = 0,
          qat_batch_size: int = 4, qat_grad_accum: int = 4,
@@ -1292,6 +1299,7 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
         call = run_vision.spawn(
             vision_stage, init_hf_repo, init_hf_file, target_repo,
             init_proj_repo, init_proj_file, vision_steps or None,
+            vision_grad_accum or None, vision_ckpt_interval or None,
         )
         print(
             f"spawned vision-{vision_stage}: {call.object_id} — mirrors to {target_repo} "

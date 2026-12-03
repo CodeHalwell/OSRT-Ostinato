@@ -305,6 +305,7 @@ def main(argv: list[str] | None = None) -> None:
         cfg.vision_model_name = args.vision_model
     if args.total_steps:
         cfg.total_steps = args.total_steps
+        cfg.warmup_steps = min(cfg.warmup_steps, max(1, cfg.total_steps // 10))
     if args.batch_size:
         cfg.batch_size = args.batch_size
     if args.grad_accum_steps:
