@@ -193,6 +193,7 @@ class OSRTLMEval(LM):
         # import time when this file might be parsed but not used.
         from transformers import AutoTokenizer
 
+        from osrt.config import OSRTConfig
         from osrt.model import OSRTForCausalLM
         from osrt.presets import OSRT_V7, build_config
         from osrt.train import load_model_state_or_raise
@@ -206,35 +207,51 @@ class OSRTLMEval(LM):
                 f"{OSRT_V7['real_vocab_size']}"
             )
         padded = ((real + 127) // 128) * 128  # exactly as app.py::trunk built it
-        # legacy_gates=True reproduces the trunk's routing function: gates from
-        # the bias-adjusted selection distribution (`router_bias_in_gates`),
-        # which is how every checkpoint written before 2026-09-30 was trained.
-        # Verified against the pinned implementation by
-        # scripts/check_trunk_loader.py.
-        cfg = build_config(
-            vocab_size=padded, real_vocab_size=real,
-            bos_token_id=self._tok.bos_token_id,
-            eos_token_id=self._tok.eos_token_id,
-            pad_token_id=self._tok.pad_token_id,
-            fused_cross_entropy_chunks=8,
-            router_bias_in_gates=legacy_gates,
-        )
+
+        print(f"[lm_eval] Loading weights from {ckpt_path}", flush=True)
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        saved_cfg = ckpt.get("config")
+        if isinstance(saved_cfg, dict) and saved_cfg:
+            cfg = OSRTConfig.from_dict(saved_cfg)
+        else:
+            shape = ckpt.get("model_shape") or {}
+            # legacy_gates=True reproduces the trunk's routing function: gates from
+            # the bias-adjusted selection distribution (`router_bias_in_gates`),
+            # which is how every checkpoint written before 2026-09-30 was trained.
+            # Verified against the pinned implementation by
+            # scripts/check_trunk_loader.py.
+            cfg = build_config(
+                vocab_size=padded, real_vocab_size=real,
+                bos_token_id=self._tok.bos_token_id,
+                eos_token_id=self._tok.eos_token_id,
+                pad_token_id=self._tok.pad_token_id,
+                fused_cross_entropy_chunks=8,
+                router_bias_in_gates=bool(shape.get("router_bias_in_gates", legacy_gates)),
+                max_position_embeddings=int(shape.get("max_position_embeddings", 8192)),
+                rope_theta=float(shape.get("rope_theta", 10_000.0)),
+                rope_scaling=shape.get("rope_scaling"),
+                attn_mscale=float(shape.get("attn_mscale", 1.0)),
+                loop_sliding_window=shape.get("loop_sliding_window"),
+            )
         self._cfg = cfg
-        self.resolved_config = {"legacy_gates": legacy_gates, "fast": fast,
+        self.resolved_config = {"legacy_gates": bool(cfg.router_bias_in_gates),
+                                "fast": fast,
                                 "ckpt_path": ckpt_path,
                                 "tokenizer_path": tokenizer_path,
                                 "base_model": base_model, "max_length": max_length,
                                 "max_gen_toks": max_gen_toks, "gen_prefix": gen_prefix,
-                                "batch_size": batch_size}
+                                "batch_size": batch_size,
+                                "max_position_embeddings": cfg.max_position_embeddings}
         print("[lm_eval] Constructing OSRT_V7 model...", flush=True)
         model = OSRTForCausalLM(cfg).to(self._device)
 
-        print(f"[lm_eval] Loading weights from {ckpt_path}", flush=True)
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         state_dict = ckpt.get("model_state_dict", ckpt)
         # STRICT load — a key/shape mismatch must FAIL loudly, not silently
         # produce a garbage eval.
-        load_model_state_or_raise(model, state_dict, context=f"lm_eval {ckpt_path}")
+        load_model_state_or_raise(
+            model, state_dict, context=f"lm_eval {ckpt_path}",
+            allow_rope_recompute=True,
+        )
         del ckpt, state_dict
 
         model.train(False)  # disables MoE capacity drops, enables KV-cache path
