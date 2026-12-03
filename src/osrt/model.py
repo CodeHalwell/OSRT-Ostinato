@@ -459,7 +459,12 @@ class MoELayer(nn.Module):
             ),
             persistent=False,
         )
-        self.balance_accum_enabled = True
+        self.register_buffer(
+            "_balance_accum_scale",
+            torch.ones((), dtype=torch.float32),
+            persistent=False,
+        )
+        self._balance_accum_enabled: bool = True
 
         # When False, MoELayer.forward skips the ~21 .item()/.tolist()
         # calls in the telemetry block (one per stat × multiple stats).
@@ -552,6 +557,16 @@ class MoELayer(nn.Module):
                 expert, seed=self._moe_seed * 1000 + ei, gain=1.0,
             )
 
+    @property
+    def balance_accum_enabled(self) -> bool:
+        return self._balance_accum_enabled
+
+    @balance_accum_enabled.setter
+    def balance_accum_enabled(self, value: bool) -> None:
+        self._balance_accum_enabled = bool(value)
+        if not self._balance_accum_scale.is_meta:
+            self._balance_accum_scale.fill_(1.0 if value else 0.0)
+
     @torch.no_grad()
     def _accumulate_balance_counts(
         self, top_idx: Tensor, loop_idx: int, score: Tensor | None = None,
@@ -561,9 +576,16 @@ class MoELayer(nn.Module):
         `score` is the PRE-BIAS per-expert router score (N, E) and is required
         only by Quantile Balancing, which needs the distribution rather than
         just the realised counts.
+
+        Scaled by the 0-D `_balance_accum_scale` buffer (1.0 in forward, 0.0
+        during gradient-checkpoint recomputation or when disabled) instead of a
+        Python `if self.balance_accum_enabled:` guard so Dynamo compiles ONE
+        shared graph for both forward and checkpoint recompute (zero backward
+        recompilations and zero CheckpointError risk under `recompile_limit`).
         """
         if not self.bias_enabled:
             return
+        scale = self._balance_accum_scale
         flat = top_idx.reshape(-1)
         # scatter_add, not bincount: bincount's data-dependent output shape
         # was why this method sat behind torch._dynamo.disable, which broke
@@ -572,17 +594,17 @@ class MoELayer(nn.Module):
         counts = torch.zeros(
             self.num_routed, dtype=torch.float32, device=flat.device,
         ).scatter_add_(0, flat, torch.ones_like(flat, dtype=torch.float32))
-        self.balance_count_accum[loop_idx].add_(counts)
-        self.balance_total_accum[loop_idx].add_(counts.sum())
+        self.balance_count_accum[loop_idx].add_(counts * scale)
+        self.balance_total_accum[loop_idx].add_(counts.sum() * scale)
 
         if self.balance_mode == "quantile" and score is not None:
             width = (self.qb_hi - self.qb_lo) / self.qb_bins
             idx = ((score.detach().float() - self.qb_lo) / width).long()
             idx = idx.clamp_(0, self.qb_bins - 1).t()          # (E, N)
             self.qb_hist[loop_idx].scatter_add_(
-                1, idx, torch.ones_like(idx, dtype=torch.float32),
+                1, idx, torch.ones_like(idx, dtype=torch.float32) * scale,
             )
-            self.qb_token_count[loop_idx].add_(float(score.shape[0]))
+            self.qb_token_count[loop_idx].add_(scale * float(score.shape[0]))
 
     @torch.no_grad()
     def _apply_quantile_balance(self) -> None:
@@ -1201,7 +1223,7 @@ class MoELayer(nn.Module):
             prebias_raw_top_probs, raw_balance_top_idx = raw_router_probs.topk(
                 self.top_k, dim=-1,
             )
-        if self.training and self.balance_accum_enabled:
+        if self.training:
             prebias_score = (
                 affinity if affinity_mode == "sqrt_softplus" else router_logits
             )

@@ -2231,7 +2231,10 @@ def test_compiled_blocks_under_gradient_checkpointing():
     cm = torch.compile(model, backend=_counting_aot)
     model.set_moe_telemetry(False)
     out = cm(ids0, labels=ids0.clone())
+    after_fwd = len(compiled_calls)
     out.loss.backward()
+    # Zero recompilations during gradient-checkpoint backward recompute
+    assert len(compiled_calls) == after_fwd
     assert torch.allclose(out.loss, ref_out.loss, atol=1e-5, rtol=1e-5)
     for k, g_ref in ref_grads.items():
         p = dict(model.named_parameters())[k]
