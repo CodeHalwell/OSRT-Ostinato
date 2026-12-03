@@ -28,8 +28,9 @@ image = (
     .pip_install(
         "transformers==5.3.0", "datasets==4.6.1", "triton~=3.9.0",
         "tokenizers==0.22.2", "safetensors==0.7.0", "huggingface_hub>=0.35", "numpy",
-        "lm-eval>=0.4.11", "wandb==0.25.1",
+        "lm-eval>=0.4.11", "wandb==0.25.1", "langdetect", "immutabledict", "nltk",
     )
+    .run_commands("python -c \"import nltk; nltk.download('punkt'); nltk.download('punkt_tab')\"")
     .add_local_dir(str(Path(__file__).resolve().parent.parent / "src"), "/root/src")
     .add_local_dir(
         str(Path(__file__).resolve().parent.parent / "tokenizer"), "/root/tokenizer")
@@ -109,11 +110,22 @@ def evaluate(ckpt: str, tasks: str, limit: int, tag: str, num_fewshot: int | Non
                    "samples": samples, "secs": time.time() - t0}, f, indent=1,
                   default=str)
     vol.commit()
+    if hf_repo:
+        from huggingface_hub import HfApi
+        HfApi().upload_file(
+            path_or_fileobj=out,
+            path_in_repo=f"evals/{os.path.basename(out)}",
+            repo_id=hf_repo,
+            repo_type="model",
+            commit_message=f"Add lm-eval {tag} for {ckpt}",
+        )
     lines = [f"{ckpt} | limit={limit or 'full'} | fewshot={num_fewshot} | "
              f"{time.time() - t0:.0f}s | -> {out}"]
     for task, r in results.items():
         keep = {k: v for k, v in r.items()
-                if any(k.startswith(m) for m in ("acc", "exact_match", "pass@"))
+                if any(k.startswith(m) for m in (
+                    "acc", "exact_match", "pass@", "prompt_level_", "inst_level_",
+                ))
                 and "stderr" not in k}
         cells = [f"{k}={v:.4f}" for k, v in keep.items() if isinstance(v, (int, float))]
         lines.append(f"  {task:22s} " + "  ".join(cells))
