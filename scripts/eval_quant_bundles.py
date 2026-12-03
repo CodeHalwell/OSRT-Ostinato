@@ -137,7 +137,7 @@ def eval_bundles(
             model, "/root/tokenizer", eval_seq_len, eval_batch_size,
             eval_steps, device,
         )
-        fw_loss = float(m["eval_loss"])
+        fw_loss = float(m["eval/loss"])
         report["results"]["bf16"] = {
             "total_mb": round(
                 sum(t.numel() * 2 for t in base_ck["model_state_dict"].values()) / (1024 ** 2), 2,
@@ -186,7 +186,7 @@ def eval_bundles(
             model, "/root/tokenizer", eval_seq_len, eval_batch_size,
             eval_steps, device,
         )
-        fw_loss = float(fw["eval_loss"])
+        fw_loss = float(fw["eval/loss"])
         del model
         torch.cuda.empty_cache()
 
