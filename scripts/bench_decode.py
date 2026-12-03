@@ -64,7 +64,8 @@ CHAT_PROMPTS = [
 @app.function(gpu="H100", timeout=3600, volumes={"/vol": vol},
               secrets=[modal.Secret.from_name("hf-secret")])
 def bench(ckpt: str, hf_subdir: str, hf_repo: str, chat: bool,
-          max_new_tokens: int, legacy_gates: bool, skip_graphs: bool) -> str:
+          max_new_tokens: int, legacy_gates: bool, skip_graphs: bool,
+          fast_latent_only: bool = False) -> str:
     import os
     import time
 
@@ -168,26 +169,28 @@ def bench(ckpt: str, hf_subdir: str, hf_repo: str, chat: bool,
         return r
 
     results = {}
-    results["eager"] = run_mode("eager")
-    base_outs = results["eager"]["outs"]
-    for name, o in zip(prompts, base_outs):
-        s = f"    eager> {name[:40]!r}: {tok.decode(o)[:120]!r}"
-        lines.append(s)
-        print(s, flush=True)
+    base_outs = None
+    if not fast_latent_only:
+        results["eager"] = run_mode("eager")
+        base_outs = results["eager"]["outs"]
+        for name, o in zip(prompts, base_outs):
+            s = f"    eager> {name[:40]!r}: {tok.decode(o)[:120]!r}"
+            lines.append(s)
+            print(s, flush=True)
 
-    # batch-8 throughput, eager (identical rows -> no padding needed)
-    ids8 = prompt_ids[1].repeat(8, 1)
-    model.generate(ids8, max_new_tokens=8, temperature=0.0, stop_token_ids=stop_ids)
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    out8 = model.generate(ids8, max_new_tokens=max_new_tokens, temperature=0.0,
-                          stop_token_ids=stop_ids)
-    torch.cuda.synchronize()
-    dt = time.perf_counter() - t0
-    n8 = (out8.shape[1] - ids8.shape[1]) * 8
-    line = f"  {'eager-b8':10} {n8 / dt:7.1f} tok/s  ({n8} tok in {dt:.1f}s; 8 rows)"
-    lines.append(line)
-    print(line, flush=True)
+        # batch-8 throughput, eager (identical rows -> no padding needed)
+        ids8 = prompt_ids[1].repeat(8, 1)
+        model.generate(ids8, max_new_tokens=8, temperature=0.0, stop_token_ids=stop_ids)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        out8 = model.generate(ids8, max_new_tokens=max_new_tokens, temperature=0.0,
+                              stop_token_ids=stop_ids)
+        torch.cuda.synchronize()
+        dt = time.perf_counter() - t0
+        n8 = (out8.shape[1] - ids8.shape[1]) * 8
+        line = f"  {'eager-b8':10} {n8 / dt:7.1f} tok/s  ({n8} tok in {dt:.1f}s; 8 rows)"
+        lines.append(line)
+        print(line, flush=True)
 
     import torch._dynamo as _dynamo
     _dynamo.config.cache_size_limit = max(
@@ -252,12 +255,26 @@ def bench(ckpt: str, hf_subdir: str, hf_repo: str, chat: bool,
         assert fp8_err < 5e-2, f"Triton FP8 parity failed: {fp8_err}"
 
     model.optimize_for_inference(compile_model=True, reduce_overhead=not skip_graphs)
-    results["compiled"] = run_mode("compiled")
+    from osrt.model import StaticKVCache, StaticLatentCache
+    n_layers = cfg.num_blocks * cfg.recursive_loops
+    if not fast_latent_only:
+        results["compiled"] = run_mode("compiled")
     if not skip_graphs:
+        b1_cap = 2048
         for gname, gkw in (
-            ("graphs", {"cache_impl": "static"}),
-            ("lat-b1", {"cache_impl": "static_latent"}),
-            ("lat-fp8-b1", {"cache_impl": "static_latent", "kv_quant": "fp8"}),
+            ("graphs", {
+                "cache_impl": "static",
+                "static_cache": StaticKVCache(n_layers, 1, cfg.num_kv_heads, cfg.head_dim, b1_cap, torch.device("cuda"), torch.bfloat16),
+            }),
+            ("lat-b1", {
+                "cache_impl": "static_latent",
+                "static_cache": StaticLatentCache(n_layers, 1, cfg.num_kv_heads, cfg.head_dim, b1_cap, torch.device("cuda"), torch.bfloat16),
+            }),
+            ("lat-fp8-b1", {
+                "cache_impl": "static_latent",
+                "kv_quant": "fp8",
+                "static_cache": StaticLatentCache(n_layers, 1, cfg.num_kv_heads, cfg.head_dim, b1_cap, torch.device("cuda"), torch.bfloat16, kv_quant="fp8"),
+            }),
         ):
             try:
                 results[gname] = run_mode(gname, **gkw)
@@ -265,14 +282,13 @@ def bench(ckpt: str, hf_subdir: str, hf_repo: str, chat: bool,
                 line = f"  {gname:10} FAILED: {type(exc).__name__}: {str(exc)[:300]}"
                 lines.append(line)
                 print(line, flush=True)
+        if base_outs is None and "graphs" in results:
+            base_outs = results["graphs"]["outs"]
 
     # RLVR rollout throughput: batch=32 (4 prompts x 8 group) on fixed max_len=2048 cache
     ids32 = prompt_ids[1].repeat(32, 1)
-    from osrt.model import StaticKVCache, StaticLatentCache
-    n_layers = cfg.num_blocks * cfg.recursive_loops
     rlvr_cap = max(2048, ids32.shape[1] + max_new_tokens + 16)
-    for bname, bkw in (
-        ("comp-b32", {}),
+    b32_modes = (
         ("graph-b32", {
             "cache_impl": "static",
             "static_cache": StaticKVCache(n_layers, 32, cfg.num_kv_heads, cfg.head_dim, rlvr_cap, torch.device("cuda"), torch.bfloat16),
@@ -286,7 +302,11 @@ def bench(ckpt: str, hf_subdir: str, hf_repo: str, chat: bool,
             "kv_quant": "fp8",
             "static_cache": StaticLatentCache(n_layers, 32, cfg.num_kv_heads, cfg.head_dim, rlvr_cap, torch.device("cuda"), torch.bfloat16, kv_quant="fp8"),
         }),
-    ):
+    )
+    if not fast_latent_only:
+        b32_modes = (("comp-b32", {}),) + b32_modes
+    b32_outs = {}
+    for bname, bkw in b32_modes:
         if bname != "comp-b32" and skip_graphs:
             continue
         try:
@@ -301,6 +321,7 @@ def bench(ckpt: str, hf_subdir: str, hf_repo: str, chat: bool,
             torch.cuda.synchronize()
             dt = time.perf_counter() - t0
             n32 = (out32.shape[1] - ids32.shape[1]) * 32
+            b32_outs[bname] = to_stop(out32[0, ids32.shape[1]:].tolist())
             sc_obj = bkw.get("static_cache")
             if isinstance(sc_obj, StaticLatentCache):
                 c_mb = sum(t.numel() * t.element_size() for t in sc_obj.c) / 1e6
@@ -319,26 +340,39 @@ def bench(ckpt: str, hf_subdir: str, hf_repo: str, chat: bool,
             lines.append(line)
             print(line, flush=True)
 
-    try:
-        results["mtp-spec"] = run_mode("mtp-spec", speculative=True,
-                                       spec_drafter="mtp")
-    except Exception as exc:  # noqa: BLE001
-        line = f"  mtp-spec   FAILED: {type(exc).__name__}: {str(exc)[:300]}"
-        lines.append(line)
-        print(line, flush=True)
+    if "graph-b32" in b32_outs:
+        ref32 = b32_outs["graph-b32"]
+        for k, v in b32_outs.items():
+            if k == "graph-b32":
+                continue
+            d = next((i for i in range(min(len(v), len(ref32))) if v[i] != ref32[i]), -1)
+            line = f"  {k:10} vs graph-b32 exact={v == ref32} | first_div={d} (len {len(v)} vs {len(ref32)})"
+            lines.append(line)
+            print(line, flush=True)
 
-    for name, r in results.items():
-        if name == "eager":
-            continue
-        same = sum(int(a == b) for a, b in zip(r["outs"], base_outs))
-        first_div = []
-        for a, b in zip(r["outs"], base_outs):
-            d = next((i for i in range(min(len(a), len(b))) if a[i] != b[i]), -1)
-            first_div.append(d)
-        line = (f"  {name:10} identical_to_stop vs eager {same}/{len(base_outs)} "
-                f"| first divergence {first_div}")
-        lines.append(line)
-        print(line, flush=True)
+    if not fast_latent_only:
+        try:
+            results["mtp-spec"] = run_mode("mtp-spec", speculative=True,
+                                           spec_drafter="mtp")
+        except Exception as exc:  # noqa: BLE001
+            line = f"  mtp-spec   FAILED: {type(exc).__name__}: {str(exc)[:300]}"
+            lines.append(line)
+            print(line, flush=True)
+
+    ref_label = "eager" if not fast_latent_only else "graphs"
+    if base_outs is not None:
+        for name, r in results.items():
+            if name == ref_label:
+                continue
+            same = sum(int(a == b) for a, b in zip(r["outs"], base_outs))
+            first_div = []
+            for a, b in zip(r["outs"], base_outs):
+                d = next((i for i in range(min(len(a), len(b))) if a[i] != b[i]), -1)
+                first_div.append(d)
+            line = (f"  {name:10} identical_to_stop vs {ref_label} {same}/{len(base_outs)} "
+                    f"| first divergence {first_div}")
+            lines.append(line)
+            print(line, flush=True)
     summary = " | ".join(f"{k} {v['tps']:.1f}" for k, v in results.items())
     lines.append(f"TOTAL tok/s: {summary}")
     print(lines[-1], flush=True)
@@ -354,6 +388,6 @@ def bench(ckpt: str, hf_subdir: str, hf_repo: str, chat: bool,
 def main(ckpt: str = "osrt_soup_17000_17500_18000.pt", hf_subdir: str = "trunk",
          hf_repo: str = "HallD/OSRT-Ostinato-trunk", chat: bool = False,
          max_new_tokens: int = 128, legacy_gates: bool = True,
-         skip_graphs: bool = False):
+         skip_graphs: bool = False, fast_latent_only: bool = False):
     print(bench.remote(ckpt, hf_subdir, hf_repo, chat, max_new_tokens,
-                       legacy_gates, skip_graphs))
+                       legacy_gates, skip_graphs, fast_latent_only))
