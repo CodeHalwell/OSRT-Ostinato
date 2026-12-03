@@ -591,20 +591,25 @@ class MoELayer(nn.Module):
         # was why this method sat behind torch._dynamo.disable, which broke
         # the compiled graph at every MoE layer (18x per micro-batch; profiled
         # 2026-11-02 at half the step's GPU time in eager glue).
+        acc_dtype = self.balance_count_accum.dtype
         counts = torch.zeros(
-            self.num_routed, dtype=torch.float32, device=flat.device,
-        ).scatter_add_(0, flat, torch.ones_like(flat, dtype=torch.float32))
-        self.balance_count_accum[loop_idx].add_(counts * scale)
-        self.balance_total_accum[loop_idx].add_(counts.sum() * scale)
+            self.num_routed, dtype=acc_dtype, device=flat.device,
+        ).scatter_add_(0, flat, torch.ones_like(flat, dtype=acc_dtype))
+        s_acc = scale.to(dtype=acc_dtype)
+        self.balance_count_accum[loop_idx].add_(counts * s_acc)
+        self.balance_total_accum[loop_idx].add_(counts.sum() * s_acc)
 
         if self.balance_mode == "quantile" and score is not None:
             width = (self.qb_hi - self.qb_lo) / self.qb_bins
             idx = ((score.detach().float() - self.qb_lo) / width).long()
             idx = idx.clamp_(0, self.qb_bins - 1).t()          # (E, N)
+            qb_dtype = self.qb_hist.dtype
             self.qb_hist[loop_idx].scatter_add_(
-                1, idx, torch.ones_like(idx, dtype=torch.float32) * scale,
+                1, idx, torch.ones_like(idx, dtype=qb_dtype) * scale.to(dtype=qb_dtype),
             )
-            self.qb_token_count[loop_idx].add_(scale * float(score.shape[0]))
+            self.qb_token_count[loop_idx].add_(
+                scale.to(dtype=self.qb_token_count.dtype) * float(score.shape[0]),
+            )
 
     @torch.no_grad()
     def _apply_quantile_balance(self) -> None:

@@ -433,6 +433,10 @@ def main(argv: list[str] | None = None) -> None:
         )
 
     model.train()
+    if cfg.freeze_vision_encoder:
+        model.vision_encoder.eval()
+    if cfg.freeze_lm:
+        model.language_model.eval()
     t0 = time.time()
     for step in range(start_step + 1, cfg.total_steps + 1):
         for g in optimizer.param_groups:
