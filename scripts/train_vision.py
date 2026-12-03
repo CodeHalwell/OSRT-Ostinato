@@ -199,14 +199,31 @@ class StreamingVisionDataset(IterableDataset):
                         split=spec.get("split", "train"), streaming=True,
                     ))
                     continue
+                except Exception as exc:  # noqa: BLE001
+                    spec = self.mm_specs[idx]
+                    print(
+                        f"[vision-data] {spec['name']} stream error "
+                        f"({type(exc).__name__}: {str(exc)[:100]}) — reconnecting",
+                        flush=True,
+                    )
+                    mm_iters[idx] = iter(load_dataset(
+                        spec["hf_id"], spec.get("hf_config"),
+                        split=spec.get("split", "train"), streaming=True,
+                    ))
+                    continue
                 parsed = _row_to_vision_messages(row)
                 if not parsed:
                     continue
                 msgs, images = parsed
-                ex = build_vision_sft_example(
-                    msgs, images, self.tok, self.image_processor,
-                    self.n_vis_tokens, max_seq_len=self.seq_len,
-                )
+                if len(images) > 4:
+                    continue
+                try:
+                    ex = build_vision_sft_example(
+                        msgs, images, self.tok, self.image_processor,
+                        self.n_vis_tokens, max_seq_len=self.seq_len,
+                    )
+                except Exception:  # noqa: BLE001 — skip corrupt PIL/image rows
+                    continue
                 if ex is not None:
                     yield ex
 

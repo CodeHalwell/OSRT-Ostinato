@@ -92,7 +92,11 @@ def build_vision_sft_example(
     if img_list:
         if image_processor is None:
             raise ValueError("image_processor is required when images are provided")
-        processed = image_processor(images=img_list, return_tensors="pt")
+        rgb_imgs = [
+            im.convert("RGB") if hasattr(im, "convert") else im
+            for im in img_list
+        ]
+        processed = image_processor(images=rgb_imgs, return_tensors="pt")
         pixel_values = (
             processed["pixel_values"]
             if isinstance(processed, dict) or hasattr(processed, "__getitem__")

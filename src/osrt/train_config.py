@@ -1081,10 +1081,16 @@ class VisionSFTConfig:
     wandb_run_name: str = "osrt-v7-vision-sft"
     multimodal_datasets: tuple[dict, ...] = (
         dict(
+            name="docmatix-images",
+            hf_id="HuggingFaceM4/Docmatix",
+            hf_config="images",
+            weight=0.18,
+        ),
+        dict(
             name="cauldron-docvqa",
             hf_id="HuggingFaceM4/the_cauldron",
             hf_config="docvqa",
-            weight=0.14,
+            weight=0.12,
         ),
         dict(
             name="cauldron-chartqa",
@@ -1102,7 +1108,7 @@ class VisionSFTConfig:
             name="cauldron-tatqa",
             hf_id="HuggingFaceM4/the_cauldron",
             hf_config="tat_qa",
-            weight=0.10,
+            weight=0.08,
         ),
         dict(
             name="cauldron-infovqa",
@@ -1120,27 +1126,31 @@ class VisionSFTConfig:
             name="pixmo-docs-tables",
             hf_id="allenai/pixmo-docs",
             hf_config="tables",
-            weight=0.07,
-        ),
-        dict(
-            name="nvidia-synthetic-charts-v1",
-            hf_id="nvidia/Synthetic-Charts-V1",
-            weight=0.10,
-        ),
-        dict(
-            name="nvidia-synthetic-tables-v1",
-            hf_id="nvidia/Synthetic-Tables-V1",
-            weight=0.10,
-        ),
-        dict(
-            name="nvidia-ocr-multilingual-v2",
-            hf_id="nvidia/OCR-Synthetic-Multilingual-v2",
             weight=0.08,
         ),
         dict(
-            name="nvidia-nemotron-image-v3.5",
-            hf_id="nvidia/Nemotron-Image-Training-v3.5",
-            weight=0.07,
+            name="cauldron-rendered-text",
+            hf_id="HuggingFaceM4/the_cauldron",
+            hf_config="rendered_text",
+            weight=0.06,
+        ),
+        dict(
+            name="cauldron-st-vqa",
+            hf_id="HuggingFaceM4/the_cauldron",
+            hf_config="st_vqa",
+            weight=0.05,
+        ),
+        dict(
+            name="cauldron-plotqa",
+            hf_id="HuggingFaceM4/the_cauldron",
+            hf_config="plotqa",
+            weight=0.05,
+        ),
+        dict(
+            name="cauldron-screen2words",
+            hf_id="HuggingFaceM4/the_cauldron",
+            hf_config="screen2words",
+            weight=0.04,
         ),
     )
     text_replay_weight: float = 0.50
