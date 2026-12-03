@@ -39,6 +39,10 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from osrt.config import OSRTConfig
 from osrt.fused_ce import fused_linear_cross_entropy
+from osrt.triton_latent_attn import (
+    can_use_triton_latent_decode,
+    fused_static_latent_decode,
+)
 
 # ── RoPE ────────────────────────────────────────────────────────────────
 
@@ -2635,39 +2639,72 @@ class RecursiveBlock(nn.Module):
             q_rot = apply_rope(self.norm_q(q), cos_q, sin_q).transpose(1, 2)
             if view.kv_quant is None:
                 view.c.index_copy_(1, pos, c_new)
-                c_all = view.c
+                c_storage = view.c
+                c_scale_buf = None
             else:
                 q_c, s_c = _quantize_latent(c_new, view.kv_quant)
                 view.c.index_copy_(1, pos, q_c)
                 assert view.c_scale is not None
                 view.c_scale.index_copy_(1, pos, s_c)
-                c_all = _dequantize_latent(view.c, view.c_scale, cdtype)
-            c_view = c_all.view(B, view.max_len, self.kv_heads, self.head_dim)
-            k_all = apply_rope(
-                self.norm_k(c_view).to(cdtype),
-                rope_cos[:, : view.max_len].to(cdtype),
-                rope_sin[:, : view.max_len].to(cdtype),
-            ).transpose(1, 2)
+                c_storage = view.c
+                c_scale_buf = view.c_scale
+
             q_g = q_rot.to(cdtype).view(
                 B, self.kv_heads, self.group_size, self.head_dim
             )
-            k_t = k_all.transpose(-1, -2)
-            scores = torch.matmul(q_g, k_t) * scale
-            valid = view.kpos <= pos
-            if window is not None:
-                valid = valid & (view.kpos > (pos - window))
-            valid = valid.view(1, 1, 1, view.max_len)
-            if view.key_valid is not None:
-                valid = valid & view.key_valid
-            scores = scores.float().masked_fill(~valid, float("-inf"))
-            probs = (
-                F.softmax(scores, dim=-1)
-                .to(cdtype)
-                .view(B, self.heads, view.max_len)
-            )
-            bar_c = torch.bmm(probs, c_all).view(
-                B, self.kv_heads, self.group_size, self.kv_dim
-            )
+            nk_weight = getattr(self.norm_k, "weight", None)
+            if (
+                can_use_triton_latent_decode(q_g, c_storage)
+                and nk_weight is not None
+                and view.key_valid is not None
+            ):
+                rms_eps = (
+                    float(self.norm_k.eps)
+                    if getattr(self.norm_k, "eps", None) is not None
+                    else float(torch.finfo(cdtype).eps)
+                )
+                bar_c = fused_static_latent_decode(
+                    q_g,
+                    c_storage,
+                    c_scale_buf,
+                    nk_weight,
+                    rope_cos[0, : view.max_len, 0, :],
+                    rope_sin[0, : view.max_len, 0, :],
+                    pos,
+                    view.key_valid.view(B, view.max_len),
+                    scale=scale,
+                    rms_eps=rms_eps,
+                    window=window,
+                )
+            else:
+                c_all = (
+                    c_storage
+                    if c_scale_buf is None
+                    else _dequantize_latent(c_storage, c_scale_buf, cdtype)
+                )
+                c_view = c_all.view(B, view.max_len, self.kv_heads, self.head_dim)
+                k_all = apply_rope(
+                    self.norm_k(c_view).to(cdtype),
+                    rope_cos[:, : view.max_len].to(cdtype),
+                    rope_sin[:, : view.max_len].to(cdtype),
+                ).transpose(1, 2)
+                k_t = k_all.transpose(-1, -2)
+                scores = torch.matmul(q_g, k_t) * scale
+                valid = view.kpos <= pos
+                if window is not None:
+                    valid = valid & (view.kpos > (pos - window))
+                valid = valid.view(1, 1, 1, view.max_len)
+                if view.key_valid is not None:
+                    valid = valid & view.key_valid
+                scores = scores.float().masked_fill(~valid, float("-inf"))
+                probs = (
+                    F.softmax(scores, dim=-1)
+                    .to(cdtype)
+                    .view(B, self.heads, view.max_len)
+                )
+                bar_c = torch.bmm(probs, c_all).view(
+                    B, self.kv_heads, self.group_size, self.kv_dim
+                )
             attn_v = torch.einsum("bgrm,gmk->bgrk", bar_c, w_vk_t)
             if b_vk is not None:
                 attn_v = attn_v + b_vk
@@ -3599,6 +3636,7 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
         max_len: int,
         *,
         cache_impl: str = "static_latent",
+        kv_quant: str | None = None,
         compile_model: bool = True,
         reduce_overhead: bool = True,
         num_loops: int | None = None,
@@ -3606,9 +3644,9 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
         """Set up reusable CUDA-graph static cache + static-address expert packs.
 
         Supports both `cache_impl="static_latent"` (OSRT's true single-buffer
-        `c_kv` latent cache, 50% VRAM, `v_from_k` commuted to O(1)) and
-        `cache_impl="static"` (materialised post-RoPE K/V decode scratchpad,
-        7,783 tok/s at `B=32` on H100). Allocates ONE persistent cache reused
+        `c_kv` latent cache, 50% VRAM, fused Triton Flash-Decoding + optional
+        `kv_quant='fp8'|'int8'`) and `cache_impl="static"` (materialised
+        post-RoPE K/V decode scratchpad). Allocates ONE persistent cache reused
         across every turn and step so CUDA graphs capture ONCE and replay with
         zero re-captures after optimizer updates.
         """
@@ -3649,6 +3687,7 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
                 device=dev,
                 dtype=cache_dtype,
                 grow_slabs=False,
+                kv_quant=kv_quant,
                 last_loop_kv=use_last_loop,
             )
         return StaticKVCache(

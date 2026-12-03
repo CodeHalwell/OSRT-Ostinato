@@ -1006,6 +1006,7 @@ def run_rlvr(
     use_vllm: bool = False,
     vllm_gpu_util: float = 0.35,
     rollout_backend: str = "static_latent",
+    kv_quant: str = "",
     task_mix: str = "full",
     dynamic_sampling: bool = True,
     kl_coeff: float = 0.02,
@@ -1052,6 +1053,8 @@ def run_rlvr(
         "--weights-only-final",
         "--keep-remote", "1",
     ]
+    if kv_quant:
+        cmd.extend(["--kv-quant", kv_quant])
     if dynamic_sampling:
         cmd.append("--dynamic-sampling")
     if use_vllm:
@@ -1287,7 +1290,8 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          rlvr_run: bool = False, rlvr_steps: int = 1000,
          rlvr_group_size: int = 8, rlvr_prompts: int = 4,
          rlvr_use_vllm: bool = False, rlvr_vllm_gpu_util: float = 0.35,
-         rlvr_backend: str = "static_latent", rlvr_task_mix: str = "full",
+         rlvr_backend: str = "static_latent", rlvr_kv_quant: str = "",
+         rlvr_task_mix: str = "full",
          rlvr_dynamic_sampling: bool = True, rlvr_kl_coeff: float = 0.02,
          rlvr_max_turn_tokens: int = 384, rlvr_max_total_tokens: int = 2048,
          rlvr_ckpt_interval: int = 250, rlvr_log_interval: int = 10,
@@ -1325,7 +1329,7 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
             init_hf_repo, init_hf_file, target_repo,
             rlvr_steps, rlvr_group_size, rlvr_prompts,
             5e-6, rlvr_use_vllm, rlvr_vllm_gpu_util,
-            rlvr_backend, rlvr_task_mix, rlvr_dynamic_sampling,
+            rlvr_backend, rlvr_kv_quant, rlvr_task_mix, rlvr_dynamic_sampling,
             rlvr_kl_coeff, rlvr_max_turn_tokens, rlvr_max_total_tokens,
             rlvr_ckpt_interval, rlvr_log_interval,
         )

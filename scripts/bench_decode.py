@@ -189,35 +189,129 @@ def bench(ckpt: str, hf_subdir: str, hf_repo: str, chat: bool,
     lines.append(line)
     print(line, flush=True)
 
+    import torch._dynamo as _dynamo
+    _dynamo.config.cache_size_limit = max(
+        int(getattr(_dynamo.config, "cache_size_limit", 8)), 32,
+    )
+
+    # Exact Triton vs PyTorch single-latent parity check before compiling
+    from osrt.triton_latent_attn import TRITON_AVAILABLE, fused_static_latent_decode
+    if TRITON_AVAILABLE:
+        blk0 = model.model.blocks[0]
+        B_t, L_t, H_kv, G_t, D_h = 4, 256, cfg.num_kv_heads, cfg.heads // cfg.num_kv_heads, cfg.head_dim
+        kv_d = H_kv * D_h
+        q_t = torch.randn(B_t, H_kv, G_t, D_h, device="cuda", dtype=torch.bfloat16)
+        c_t = torch.randn(B_t, L_t, kv_d, device="cuda", dtype=torch.bfloat16)
+        cos_t, sin_t = model.model._get_rope(L_t, torch.device("cuda"))
+        cos_2d = cos_t[0, :L_t, 0, :].contiguous()
+        sin_2d = sin_t[0, :L_t, 0, :].contiguous()
+        cur_t = torch.tensor([140], dtype=torch.long, device="cuda")
+        kval_t = torch.ones(B_t, L_t, dtype=torch.bool, device="cuda")
+        kval_t[0, :70] = False  # exercises all-masked tile guard + left-padding!
+        kval_t[2, :15] = False
+        rms_eps = float(blk0.norm_k.eps) if blk0.norm_k.eps is not None else float(torch.finfo(torch.bfloat16).eps)
+        sc_attn = 1.0 / (D_h ** 0.5)
+        for win in (None, 64):
+            tri_out = fused_static_latent_decode(
+                q_t, c_t, None, blk0.norm_k.weight, cos_2d, sin_2d, cur_t, kval_t,
+                scale=sc_attn, rms_eps=rms_eps, window=win,
+            )
+            # Reference PyTorch math
+            k_ref = blk0.norm_k(c_t.view(B_t, L_t, H_kv, D_h)).to(torch.bfloat16)
+            from osrt.model import apply_rope as _apply_rope
+            k_ref = _apply_rope(k_ref, cos_t[:, :L_t].to(torch.bfloat16), sin_t[:, :L_t].to(torch.bfloat16)).transpose(1, 2)
+            scores = torch.matmul(q_t, k_ref.transpose(-1, -2)) * sc_attn
+            kpos = torch.arange(L_t, device="cuda")
+            valid = (kpos <= cur_t) & (kpos > (cur_t - win) if win is not None else True)
+            valid = valid.view(1, 1, 1, L_t) & kval_t.view(B_t, 1, 1, L_t)
+            probs = torch.softmax(scores.float().masked_fill(~valid, float("-inf")), dim=-1).to(torch.bfloat16)
+            ref_out = torch.bmm(probs.view(B_t, H_kv * G_t, L_t), c_t).view(B_t, H_kv, G_t, kv_d)
+            max_err = float((tri_out.float() - ref_out.float()).abs().max().item())
+            p_line = f"  triton-lat-parity (win={win}): max|Δ|={max_err:.5f}"
+            lines.append(p_line)
+            print(p_line, flush=True)
+            assert max_err < 5e-2, f"Triton single-latent parity failed: {max_err}"
+
+        # Also verify FP8 fused dequant path
+        from osrt.model import _dequantize_latent, _quantize_latent
+        c_fp8, s_fp8 = _quantize_latent(c_t, "fp8")
+        tri_fp8 = fused_static_latent_decode(
+            q_t, c_fp8, s_fp8, blk0.norm_k.weight, cos_2d, sin_2d, cur_t, kval_t,
+            scale=sc_attn, rms_eps=rms_eps, window=64,
+        )
+        c_deq = _dequantize_latent(c_fp8, s_fp8, torch.bfloat16)
+        k_fp8 = _apply_rope(blk0.norm_k(c_deq.view(B_t, L_t, H_kv, D_h)).to(torch.bfloat16), cos_t[:, :L_t].to(torch.bfloat16), sin_t[:, :L_t].to(torch.bfloat16)).transpose(1, 2)
+        sc_fp8 = torch.matmul(q_t, k_fp8.transpose(-1, -2)) * sc_attn
+        valid64 = ((kpos <= cur_t) & (kpos > (cur_t - 64))).view(1, 1, 1, L_t) & kval_t.view(B_t, 1, 1, L_t)
+        pr_fp8 = torch.softmax(sc_fp8.float().masked_fill(~valid64, float("-inf")), dim=-1).to(torch.bfloat16)
+        ref_fp8 = torch.bmm(pr_fp8.view(B_t, H_kv * G_t, L_t), c_deq).view(B_t, H_kv, G_t, kv_d)
+        fp8_err = float((tri_fp8.float() - ref_fp8.float()).abs().max().item())
+        p_line = f"  triton-fp8-parity (win=64):   max|Δ|={fp8_err:.5f}"
+        lines.append(p_line)
+        print(p_line, flush=True)
+        assert fp8_err < 5e-2, f"Triton FP8 parity failed: {fp8_err}"
+
     model.optimize_for_inference(compile_model=True, reduce_overhead=not skip_graphs)
     results["compiled"] = run_mode("compiled")
     if not skip_graphs:
-        try:
-            results["graphs"] = run_mode("graphs", cache_impl="static")
-        except Exception as exc:  # noqa: BLE001
-            line = f"  graphs     FAILED: {type(exc).__name__}: {str(exc)[:300]}"
-            lines.append(line)
-            print(line, flush=True)
+        for gname, gkw in (
+            ("graphs", {"cache_impl": "static"}),
+            ("lat-b1", {"cache_impl": "static_latent"}),
+            ("lat-fp8-b1", {"cache_impl": "static_latent", "kv_quant": "fp8"}),
+        ):
+            try:
+                results[gname] = run_mode(gname, **gkw)
+            except Exception as exc:  # noqa: BLE001
+                line = f"  {gname:10} FAILED: {type(exc).__name__}: {str(exc)[:300]}"
+                lines.append(line)
+                print(line, flush=True)
 
-    # RLVR rollout throughput: batch=32 (4 prompts x 8 group) compiled & static-graph
+    # RLVR rollout throughput: batch=32 (4 prompts x 8 group) on fixed max_len=2048 cache
     ids32 = prompt_ids[1].repeat(32, 1)
+    from osrt.model import StaticKVCache, StaticLatentCache
+    n_layers = cfg.num_blocks * cfg.recursive_loops
+    rlvr_cap = max(2048, ids32.shape[1] + max_new_tokens + 16)
     for bname, bkw in (
         ("comp-b32", {}),
-        ("graph-b32", {"cache_impl": "static"}),
+        ("graph-b32", {
+            "cache_impl": "static",
+            "static_cache": StaticKVCache(n_layers, 32, cfg.num_kv_heads, cfg.head_dim, rlvr_cap, torch.device("cuda"), torch.bfloat16),
+        }),
+        ("lat-b32", {
+            "cache_impl": "static_latent",
+            "static_cache": StaticLatentCache(n_layers, 32, cfg.num_kv_heads, cfg.head_dim, rlvr_cap, torch.device("cuda"), torch.bfloat16),
+        }),
+        ("lat-fp8-32", {
+            "cache_impl": "static_latent",
+            "kv_quant": "fp8",
+            "static_cache": StaticLatentCache(n_layers, 32, cfg.num_kv_heads, cfg.head_dim, rlvr_cap, torch.device("cuda"), torch.bfloat16, kv_quant="fp8"),
+        }),
     ):
-        if bname == "graph-b32" and skip_graphs:
+        if bname != "comp-b32" and skip_graphs:
             continue
         try:
-            model.generate(ids32, max_new_tokens=8, temperature=0.0,
+            t_w = time.perf_counter()
+            model.generate(ids32, max_new_tokens=16, temperature=0.0,
                            stop_token_ids=stop_ids, **bkw)
             torch.cuda.synchronize()
+            warm_s = time.perf_counter() - t_w
             t0 = time.perf_counter()
             out32 = model.generate(ids32, max_new_tokens=max_new_tokens, temperature=0.0,
                                    stop_token_ids=stop_ids, **bkw)
             torch.cuda.synchronize()
             dt = time.perf_counter() - t0
             n32 = (out32.shape[1] - ids32.shape[1]) * 32
-            line = f"  {bname:10} {n32 / dt:7.1f} tok/s  ({n32} tok in {dt:.2f}s; 32 rows)"
+            sc_obj = bkw.get("static_cache")
+            if isinstance(sc_obj, StaticLatentCache):
+                c_mb = sum(t.numel() * t.element_size() for t in sc_obj.c) / 1e6
+            elif isinstance(sc_obj, StaticKVCache):
+                c_mb = sum(t.numel() * t.element_size() for t in (*sc_obj.k, *sc_obj.v)) / 1e6
+            else:
+                c_mb = 0.0
+            line = (
+                f"  {bname:10} {n32 / dt:7.1f} tok/s  ({n32} tok in {dt:.2f}s; "
+                f"32 rows; warm {warm_s:.0f}s; cache {c_mb:.0f}MB)"
+            )
             lines.append(line)
             print(line, flush=True)
         except Exception as exc:  # noqa: BLE001

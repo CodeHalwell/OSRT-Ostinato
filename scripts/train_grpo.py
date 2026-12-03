@@ -862,6 +862,13 @@ def _parse_rlvr_args(argv: list[str] | None = None):
         choices=("static_latent", "static", "vllm", "eager"),
         help="Rollout decode engine: native CUDA-graph static_latent (default, single c_kv), static, vllm, or eager",
     )
+    p.add_argument(
+        "--kv-quant",
+        type=str,
+        default=None,
+        choices=(None, "fp8", "int8"),
+        help="Optional per-token latent quantisation for static_latent cache (fp8 or int8)",
+    )
     p.add_argument("--no-compile-rollout", action="store_true", help="Disable torch.compile on static rollout backend")
     p.add_argument("--check-stop-every", type=int, default=8, help="GPU->CPU finished-mask sync cadence during decode")
     p.add_argument(
@@ -1085,12 +1092,14 @@ def main(argv: list[str] | None = None) -> None:
             batch_size=rollout_batch_size,
             max_len=args.max_total_tokens,
             cache_impl=backend,
+            kv_quant=args.kv_quant,
             compile_model=(device.type == "cuda" and not args.no_compile_rollout),
             reduce_overhead=(device.type == "cuda" and not args.no_compile_rollout),
         )
         print(
             f"[rlvr] native {backend} rollout engine ready "
             f"(B={rollout_batch_size}, max_len={args.max_total_tokens}, "
+            f"kv_quant={args.kv_quant}, "
             f"compiled={device.type == 'cuda' and not args.no_compile_rollout}, "
             f"task_mix={args.task_mix}, dynamic_sampling={args.dynamic_sampling})",
             flush=True,

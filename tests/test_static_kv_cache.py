@@ -155,6 +155,53 @@ def test_rlvr_inplace_expert_prepack_keeps_static_addresses():
     assert not torch.equal(before_val, moe._packed_w_gate)
 
 
+def test_triton_latent_guard_and_fake_op_and_int8_left_pad():
+    from osrt.triton_latent_attn import (
+        can_use_triton_latent_decode,
+        fused_static_latent_decode,
+    )
+
+    # CPU tensors must cleanly fall back (never launch Triton on CPU)
+    q_cpu = torch.randn(2, 4, 6, 64, dtype=torch.bfloat16)
+    c_cpu = torch.randn(2, 128, 256, dtype=torch.bfloat16)
+    assert can_use_triton_latent_decode(q_cpu, c_cpu) is False
+
+    # FakeTensor shape registration must work under torch.compile/meta tracing
+    with torch.device("meta"):
+        q_m = torch.empty(2, 4, 6, 64, dtype=torch.bfloat16)
+        c_m = torch.empty(2, 128, 256, dtype=torch.bfloat16)
+        nk_m = torch.empty(64, dtype=torch.bfloat16)
+        cos_m = torch.empty(128, 64, dtype=torch.bfloat16)
+        sin_m = torch.empty(128, 64, dtype=torch.bfloat16)
+        cur_m = torch.empty(1, dtype=torch.long)
+        kv_m = torch.empty(2, 128, dtype=torch.bool)
+        out_m = fused_static_latent_decode(
+            q_m, c_m, None, nk_m, cos_m, sin_m, cur_m, kv_m,
+            scale=0.125, rms_eps=1e-5, window=64,
+        )
+    assert out_m.shape == (2, 4, 6, 256)
+    assert out_m.dtype == torch.bfloat16
+
+    # Quantised StaticLatentCache (int8) must work with left-padded batches + prepare_for_rlvr_rollouts
+    model = _model()
+    g = torch.Generator().manual_seed(13)
+    ids = torch.randint(1, 512, (2, 8), generator=g)
+    ids[0, :3] = 0
+    mask = torch.ones(2, 8, dtype=torch.long)
+    mask[0, :3] = 0
+    cache_q = model.prepare_for_rlvr_rollouts(
+        batch_size=2, max_len=24, cache_impl="static_latent",
+        kv_quant="int8", compile_model=False,
+    )
+    with torch.no_grad():
+        out_q = model.generate(
+            ids, max_new_tokens=6, attention_mask=mask,
+            temperature=0.0, cache_impl="static_latent",
+            kv_quant="int8", static_cache=cache_q,
+        )
+    assert out_q.shape == (2, 14)
+
+
 def test_bmm_dispatch_matches_grouped():
     """The capture-safe small-N bmm dispatch must match _dispatch_grouped
     (same experts, same gates) — it replaces it at inference decode because
