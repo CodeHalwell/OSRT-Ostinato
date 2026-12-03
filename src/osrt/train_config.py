@@ -1074,8 +1074,8 @@ class VisionSFTConfig:
     min_lr_ratio: float = 0.1
     weight_decay: float = 0.01
     seq_len: int = 4096
-    batch_size: int = 2
-    grad_accum_steps: int = 32
+    batch_size: int = 4
+    grad_accum_steps: int = 16
     ckpt_interval: int = 500
     log_interval: int = 25
     wandb_run_name: str = "osrt-v7-vision-sft"
