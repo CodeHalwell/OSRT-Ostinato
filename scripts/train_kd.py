@@ -31,8 +31,10 @@ import argparse
 import copy
 import math
 import os
+import queue
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -50,7 +52,6 @@ from osrt.data import make_loader  # noqa: E402
 from osrt.fused_ce import fused_linear_cross_entropy  # noqa: E402
 from osrt.model import (  # noqa: E402
     OSRTForCausalLM,
-    compute_packed_doc_ids_and_positions,
 )
 from osrt.muon import HybridMuonAdamW, Muon, build_param_groups  # noqa: E402
 from osrt.sft_data import make_sft_loader  # noqa: E402
@@ -113,12 +114,71 @@ def default_knowledge_datasets() -> list[dict]:
     ]
 
 
+_FAST_REPLAY_NAMES = {
+    "dolci-instruct": 0.14,
+    "nemotron-if-chat-v4-len": 0.08,
+    "nemotron-if-chat-v4-mt": 0.08,
+    "opencodeinstruct": 0.14,
+    "openmathinstruct-2": 0.12,
+    "when2call-sft": 0.08,
+    "nemotron-agentic-v4-tools": 0.10,
+    "legal-rag-grounded": 0.07,
+    "nemotron-finance-doc-grounded": 0.07,
+    "nemotron-qa-abstention": 0.05,
+    "anti-sycophancy": 0.04,
+    "longwriter-6k": 0.03,
+}
+
+
 def default_replay_datasets(seq_len: int) -> list[dict]:
-    """FullSFTV2 replay streams capped cleanly to `seq_len` for 4K packed batches."""
-    return [
-        {**d, "max_tokens": min(int(d.get("max_tokens", seq_len)), seq_len)}
-        for d in FullSFTV2Config._phase_spec["sft"]["datasets"]
-    ]
+    """Curated 12-stream FullSFTV2 replay mix covering IF, code, math, tools,
+    legal, finance, abstention, anti-sycophancy, and long writing."""
+    out = []
+    for d in FullSFTV2Config._phase_spec["sft"]["datasets"]:
+        w = _FAST_REPLAY_NAMES.get(d["name"])
+        if w is not None:
+            out.append(
+                {
+                    **d,
+                    "weight": w,
+                    "max_tokens": min(int(d.get("max_tokens", seq_len)), seq_len),
+                }
+            )
+    return out
+
+
+class _AsyncPrefetch:
+    """Background thread prefetcher overlapping HF streaming/BPE with GPU compute."""
+
+    def __init__(self, loader, maxsize: int = 6) -> None:
+        self.loader = loader
+        self._q: queue.Queue = queue.Queue(maxsize=maxsize)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            it = iter(self.loader)
+            while not self._stop.is_set():
+                item = next(it)
+                while not self._stop.is_set():
+                    try:
+                        self._q.put(("ok", item), timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as exc:  # noqa: BLE001
+            self._q.put(("err", exc))
+
+    def __next__(self):
+        kind, payload = self._q.get()
+        if kind == "err":
+            raise payload
+        return payload
+
+    def close(self) -> None:
+        self._stop.set()
 
 
 def prepare_smol_teacher_inputs(
@@ -278,16 +338,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--weight-decay", type=float, default=0.05)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--seq-len", type=int, default=4096)
-    p.add_argument("--batch-size", type=int, default=4)
-    p.add_argument("--know-micros", type=int, default=5)
-    p.add_argument("--replay-micros", type=int, default=3)
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--know-micros", type=int, default=3)
+    p.add_argument("--replay-micros", type=int, default=1)
     p.add_argument("--know-alpha-ce", type=float, default=0.35)
     p.add_argument("--know-alpha-kl", type=float, default=0.65)
     p.add_argument("--replay-alpha-ce", type=float, default=0.25)
     p.add_argument("--replay-alpha-kl", type=float, default=0.75)
     p.add_argument("--temperature", type=float, default=2.0)
-    p.add_argument("--chunk-size", type=int, default=1024)
-    p.add_argument("--aux-loop-scale", type=float, default=0.15)
+    p.add_argument("--chunk-size", type=int, default=2048)
+    p.add_argument("--aux-loop-scale", type=float, default=0.0)
+    p.add_argument("--no-compile", action="store_true")
     p.add_argument("--log-interval", type=int, default=10)
     p.add_argument("--eval-interval", type=int, default=250)
     p.add_argument("--eval-steps", type=int, default=20)
@@ -329,9 +390,13 @@ def main(argv: list[str] | None = None) -> None:
         raise RuntimeError(f"Checkpoint {args.ckpt} missing saved config dict")
     cfg = OSRTConfig.from_dict(saved_cfg)
     cfg.mtp_loss_weight = 0.0
-    cfg.per_loop_aux_weights = _exp_loop_weights(
-        max(1, cfg.recursive_loops - 1), 3.0,
-    )
+    if args.aux_loop_scale <= 0.0:
+        cfg.aux_loop_loss_weight = 0.0
+        cfg.loop_improvement_loss_weight = 0.0
+    else:
+        cfg.per_loop_aux_weights = _exp_loop_weights(
+            max(1, cfg.recursive_loops - 1), 3.0,
+        )
     cfg.fused_cross_entropy_chunks = max(4, args.seq_len // args.chunk_size)
     last_shape = ckpt.get("model_shape")
 
@@ -359,6 +424,7 @@ def main(argv: list[str] | None = None) -> None:
 
     # Knowledge teacher: frozen SmolLM2-1.7B (or dummy self-teacher on CPU smoke)
     know_teacher = None
+    know_teacher_backbone = None
     know_teacher_lm_w: Tensor | None = None
     know_base_vocab = SMOLLM2_BASE_VOCAB
     if args.know_micros > 0:
@@ -366,6 +432,7 @@ def main(argv: list[str] | None = None) -> None:
             know_teacher = copy.deepcopy(student).to(device=device, dtype=t_dtype).eval()
             for param in know_teacher.parameters():
                 param.requires_grad_(False)
+            know_teacher_backbone = know_teacher.model
             know_teacher_lm_w = know_teacher.model.embedding.weight
             know_base_vocab = min(SMOLLM2_BASE_VOCAB, cfg.real_vocab_size)
         else:
@@ -379,6 +446,7 @@ def main(argv: list[str] | None = None) -> None:
             ).to(device=device).eval()
             for param in know_teacher.parameters():
                 param.requires_grad_(False)
+            know_teacher_backbone = know_teacher.model
             know_teacher_lm_w = know_teacher.lm_head.weight
             know_base_vocab = int(know_teacher.config.vocab_size)
             assert know_base_vocab <= cfg.real_vocab_size, (
@@ -390,6 +458,32 @@ def main(argv: list[str] | None = None) -> None:
                 f"max_pos={know_teacher.config.max_position_embeddings}",
                 flush=True,
             )
+
+    if use_amp and not args.no_compile:
+        import torch._dynamo as _dynamo
+
+        _min_cache = max(64, cfg.recursive_loops * 12)
+        if hasattr(_dynamo.config, "recompile_limit"):
+            _dynamo.config.recompile_limit = max(_dynamo.config.recompile_limit, _min_cache)
+        if hasattr(_dynamo.config, "cache_size_limit"):
+            _dynamo.config.cache_size_limit = max(_dynamo.config.cache_size_limit, _min_cache)
+        if hasattr(_dynamo.config, "accumulated_recompile_limit"):
+            _dynamo.config.accumulated_recompile_limit = max(
+                _dynamo.config.accumulated_recompile_limit, _min_cache * 8,
+            )
+        if getattr(cfg, "moe_grouped_gemm", False):
+            _dynamo.config.capture_scalar_outputs = True
+            _dynamo.config.capture_dynamic_output_shape_ops = True
+        student.model._compiled_blocks = [
+            torch.compile(blk) for blk in student.model.blocks
+        ]
+        if anchor is not None:
+            anchor.model._compiled_blocks = [
+                torch.compile(blk) for blk in anchor.model.blocks
+            ]
+        if know_teacher_backbone is not None and not args.dummy_teacher:
+            know_teacher_backbone = torch.compile(know_teacher_backbone)
+        print("[kd] torch.compile enabled on student, anchor, and knowledge teacher", flush=True)
 
     # Hybrid Muon + AdamW optimiser matching OSRT midtrain/SFT
     muon_params, adamw_groups = build_param_groups(
@@ -466,7 +560,7 @@ def main(argv: list[str] | None = None) -> None:
                 num_workers=0,
                 resume_state=know_resume_state,
             )
-        know_it = iter(know_loader)
+        know_it = _AsyncPrefetch(know_loader) if not args.local_jsonl else iter(know_loader)
 
     replay_loader = None
     replay_it = None
@@ -488,7 +582,7 @@ def main(argv: list[str] | None = None) -> None:
             r_ds, args.seq_len, args.tokenizer_path, args.batch_size,
             seed=137, resume_state=replay_resume_state,
         )
-        replay_it = iter(replay_loader)
+        replay_it = _AsyncPrefetch(replay_loader) if not args.local_jsonl else iter(replay_loader)
 
     wb = None
     if not args.no_wandb and os.environ.get("WANDB_API_KEY"):
@@ -594,6 +688,7 @@ def main(argv: list[str] | None = None) -> None:
 
         optimizer.zero_grad(set_to_none=True)
         k_ce_sum = k_kl_sum = r_ce_sum = r_kl_sum = aux_sum = total_sum = 0.0
+        data_s = 0.0
 
         # Build interleaved schedule: knowledge microbatches + replay microbatches
         schedule = [("know", i) for i in range(args.know_micros)] + [
@@ -602,9 +697,11 @@ def main(argv: list[str] | None = None) -> None:
 
         for kind, _ in schedule:
             if kind == "know":
-                assert know_it is not None and know_teacher is not None
+                assert know_it is not None and know_teacher_backbone is not None
                 assert know_teacher_lm_w is not None
+                td0 = time.time()
                 input_ids, labels = next(know_it)
+                data_s += time.time() - td0
                 input_ids = input_ids.to(device, non_blocking=True)
                 labels = labels.to(device, non_blocking=True)
                 t_ids, shift_labels, kl_mask = prepare_smol_teacher_inputs(
@@ -614,9 +711,9 @@ def main(argv: list[str] | None = None) -> None:
                     "cuda", dtype=torch.bfloat16, enabled=use_amp,
                 ):
                     if args.dummy_teacher:
-                        t_hidden, *_ = know_teacher.model(input_ids)
+                        t_hidden, *_ = know_teacher_backbone(input_ids)
                     else:
-                        t_hidden = know_teacher.model(
+                        t_hidden = know_teacher_backbone(
                             input_ids=t_ids, use_cache=False,
                         ).last_hidden_state
 
@@ -666,12 +763,11 @@ def main(argv: list[str] | None = None) -> None:
                 total_sum += float((kd_loss + aux_loss).detach().item()) / grad_accum
             else:
                 assert replay_it is not None
+                td0 = time.time()
                 input_ids, labels = next(replay_it)
+                data_s += time.time() - td0
                 input_ids = input_ids.to(device, non_blocking=True)
                 labels = labels.to(device, non_blocking=True)
-                doc_ids, pos_ids = compute_packed_doc_ids_and_positions(
-                    input_ids, cfg.eos_token_id,
-                )
                 shift_labels = labels[:, 1:].contiguous()
                 eos_boundary = input_ids[:, :-1] == cfg.eos_token_id
                 shift_labels = shift_labels.masked_fill(eos_boundary, -100)
@@ -682,16 +778,12 @@ def main(argv: list[str] | None = None) -> None:
                     with torch.no_grad(), torch.amp.autocast(
                         "cuda", dtype=torch.bfloat16, enabled=use_amp,
                     ):
-                        a_hidden, *_ = anchor.model(
-                            input_ids, position_ids=pos_ids, doc_ids=doc_ids,
-                        )
+                        a_hidden, *_ = anchor.model(input_ids)
 
                 with torch.amp.autocast(
                     "cuda", dtype=torch.bfloat16, enabled=use_amp,
                 ):
-                    s_hidden, loop_rms, bal, z_l, seq_bal, _ = student.model(
-                        input_ids, position_ids=pos_ids, doc_ids=doc_ids,
-                    )
+                    s_hidden, loop_rms, bal, z_l, seq_bal, _ = student.model(input_ids)
                     if anchor is not None and a_hidden is not None:
                         kd_loss, ce_v, kl_v = chunked_linear_ce_kl(
                             s_hidden[:, :-1, :],
@@ -756,7 +848,8 @@ def main(argv: list[str] | None = None) -> None:
                 f"k_ce {k_ce_sum:.4f} k_kl {k_kl_sum:.4f} | "
                 f"r_ce {r_ce_sum:.4f} r_kl {r_kl_sum:.4f} | aux {aux_sum:.4f} | "
                 f"gn {float(grad_norm):.2f} | lr {cur_adam_lr:.2e}/{cur_muon_lr:.2e} | "
-                f"{tok_s:,.0f} tok/s | vram {vram_gb:.1f}GB | {time.time() - t_start:.0f}s",
+                f"{tok_s:,.0f} tok/s (data {data_s:.1f}s/{dt:.1f}s) | "
+                f"vram {vram_gb:.1f}GB | {time.time() - t_start:.0f}s",
                 flush=True,
             )
             if wb is not None:
