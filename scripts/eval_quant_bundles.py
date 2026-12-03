@@ -72,7 +72,7 @@ def build_dequant_eval_checkpoint(
     packed = load_file(str(weight_path), device="cpu")
     deq_sd = dequantise_exported_state_dict(packed, manifest)
     eval_cfg = dict(base_config)
-    eval_cfg["num_mtp_heads"] = 0
+    eval_cfg["mtp_heads"] = 0
     payload = {
         "step": 0,
         "mode": manifest.get("mode"),

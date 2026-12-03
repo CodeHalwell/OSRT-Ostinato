@@ -195,7 +195,7 @@ def test_build_dequant_eval_checkpoint_strict_loads_without_mtp(tmp_path) -> Non
     from scripts.eval_quant_bundles import build_dequant_eval_checkpoint
 
     cfg = _tiny_cfg()
-    cfg.num_mtp_heads = 2
+    cfg.mtp_heads = 2
     model = OSRTForCausalLM(cfg).eval()
     packed, man = export_quantised_state_dict(model.state_dict(), mode="q4", group_size=64)
     w_path = tmp_path / "osrt_v7_q4.safetensors"
@@ -207,7 +207,7 @@ def test_build_dequant_eval_checkpoint_strict_loads_without_mtp(tmp_path) -> Non
     build_dequant_eval_checkpoint(w_path, m_path, cfg.to_dict(), out_pt)
     ck = torch.load(out_pt, map_location="cpu", weights_only=False)
     eval_cfg = OSRTConfig.from_dict(ck["config"])
-    assert eval_cfg.num_mtp_heads == 0
+    assert eval_cfg.mtp_heads == 0
     eval_model = OSRTForCausalLM(eval_cfg)
     load_model_state_or_raise(
         eval_model, ck["model_state_dict"], context="dequant strict test",

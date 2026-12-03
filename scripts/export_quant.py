@@ -184,8 +184,8 @@ def main() -> None:
         deq_cfg = dict(ckpt["config"]) if isinstance(ckpt.get("config"), dict) else None
         if deq_cfg is not None:
             # Export drops training-only `mtp_heads.*` tensors; zero
-            # `num_mtp_heads` so strict inference loaders match cleanly.
-            deq_cfg["num_mtp_heads"] = 0
+            # `mtp_heads` so strict inference loaders match cleanly.
+            deq_cfg["mtp_heads"] = 0
         deq_payload = {
             "step": ckpt.get("step", 0),
             "mode": args.mode,
