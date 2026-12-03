@@ -74,29 +74,40 @@ def bench(ckpt: str, hf_subdir: str, hf_repo: str, chat: bool,
     from transformers import AutoTokenizer
 
     from osrt.chat_format import END_TURN, render_chat
+    from osrt.config import OSRTConfig
     from osrt.model import OSRTForCausalLM
     from osrt.presets import OSRT_V7, build_config
+    from osrt.train import load_model_state_or_raise
 
     vol.reload()
-    path = f"/vol/{hf_subdir}/{ckpt}"
+    sub = hf_subdir.strip("/")
+    rel = f"{sub}/{ckpt}" if sub else ckpt
+    path = f"/vol/{rel}"
     if not os.path.exists(path):
         from huggingface_hub import hf_hub_download
-        print(f"[bench] pulling {hf_subdir}/{ckpt} from {hf_repo}", flush=True)
-        path = hf_hub_download(hf_repo, f"{hf_subdir}/{ckpt}", local_dir="/root/ckpt")
+        print(f"[bench] pulling {rel} from {hf_repo}", flush=True)
+        path = hf_hub_download(hf_repo, rel, local_dir="/root/ckpt")
 
     tok = AutoTokenizer.from_pretrained("/root/tokenizer")
     real = len(tok)
     padded = ((real + 127) // 128) * 128
     assert real == OSRT_V7["real_vocab_size"], real
-    cfg = build_config(
-        vocab_size=padded, real_vocab_size=real,
-        bos_token_id=tok.bos_token_id, eos_token_id=tok.eos_token_id,
-        pad_token_id=tok.pad_token_id, router_bias_in_gates=legacy_gates,
-    )
-    model = OSRTForCausalLM(cfg)
     ck = torch.load(path, map_location="cpu", weights_only=False)
     sd = ck.get("model_state_dict", ck)
-    missing, unexpected = model.load_state_dict(sd, strict=False)
+    saved_cfg = ck.get("config")
+    if isinstance(saved_cfg, dict) and saved_cfg:
+        cfg = OSRTConfig.from_dict(saved_cfg)
+    else:
+        cfg = build_config(
+            vocab_size=padded, real_vocab_size=real,
+            bos_token_id=tok.bos_token_id, eos_token_id=tok.eos_token_id,
+            pad_token_id=tok.pad_token_id, router_bias_in_gates=legacy_gates,
+        )
+    model = OSRTForCausalLM(cfg)
+    load_model_state_or_raise(
+        model, sd, context=f"bench {ckpt}", allow_rope_recompute=True,
+    )
+    missing, unexpected = [], []
     del ck, sd
     model = model.to("cuda", dtype=torch.bfloat16).eval()
     n_params = sum(p.numel() for p in model.parameters())
@@ -187,6 +198,33 @@ def bench(ckpt: str, hf_subdir: str, hf_repo: str, chat: bool,
             line = f"  graphs     FAILED: {type(exc).__name__}: {str(exc)[:300]}"
             lines.append(line)
             print(line, flush=True)
+
+    # RLVR rollout throughput: batch=32 (4 prompts x 8 group) compiled & static-graph
+    ids32 = prompt_ids[1].repeat(32, 1)
+    for bname, bkw in (
+        ("comp-b32", {}),
+        ("graph-b32", {"cache_impl": "static"}),
+    ):
+        if bname == "graph-b32" and skip_graphs:
+            continue
+        try:
+            model.generate(ids32, max_new_tokens=8, temperature=0.0,
+                           stop_token_ids=stop_ids, **bkw)
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            out32 = model.generate(ids32, max_new_tokens=max_new_tokens, temperature=0.0,
+                                   stop_token_ids=stop_ids, **bkw)
+            torch.cuda.synchronize()
+            dt = time.perf_counter() - t0
+            n32 = (out32.shape[1] - ids32.shape[1]) * 32
+            line = f"  {bname:10} {n32 / dt:7.1f} tok/s  ({n32} tok in {dt:.2f}s; 32 rows)"
+            lines.append(line)
+            print(line, flush=True)
+        except Exception as exc:  # noqa: BLE001
+            line = f"  {bname:10} FAILED: {type(exc).__name__}: {str(exc)[:240]}"
+            lines.append(line)
+            print(line, flush=True)
+
     try:
         results["mtp-spec"] = run_mode("mtp-spec", speculative=True,
                                        spec_drafter="mtp")
