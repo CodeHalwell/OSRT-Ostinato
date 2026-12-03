@@ -858,9 +858,9 @@ def _parse_rlvr_args(argv: list[str] | None = None):
     p.add_argument(
         "--rollout-backend",
         type=str,
-        default="static",
-        choices=("static", "static_latent", "vllm", "eager"),
-        help="Rollout decode engine: native CUDA-graph static / static_latent, vllm, or eager",
+        default="static_latent",
+        choices=("static_latent", "static", "vllm", "eager"),
+        help="Rollout decode engine: native CUDA-graph static_latent (default, single c_kv), static, vllm, or eager",
     )
     p.add_argument("--no-compile-rollout", action="store_true", help="Disable torch.compile on static rollout backend")
     p.add_argument("--check-stop-every", type=int, default=8, help="GPU->CPU finished-mask sync cadence during decode")

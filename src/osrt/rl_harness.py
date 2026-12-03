@@ -1009,7 +1009,7 @@ def collect_agentic_rollouts_batched(
         "and give your final answer inside `<|answer|>...<|/answer|>`."
     ),
     static_cache: Any = None,
-    cache_impl: str = "static",
+    cache_impl: str = "static_latent",
     max_turns: int = 6,
     max_turn_tokens: int = 512,
     max_total_tokens: int = 4096,

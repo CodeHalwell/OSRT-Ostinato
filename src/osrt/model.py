@@ -2644,14 +2644,14 @@ class RecursiveBlock(nn.Module):
                 c_all = _dequantize_latent(view.c, view.c_scale, cdtype)
             c_view = c_all.view(B, view.max_len, self.kv_heads, self.head_dim)
             k_all = apply_rope(
-                self.norm_k(c_view),
-                rope_cos[:, : view.max_len],
-                rope_sin[:, : view.max_len],
+                self.norm_k(c_view).to(cdtype),
+                rope_cos[:, : view.max_len].to(cdtype),
+                rope_sin[:, : view.max_len].to(cdtype),
             ).transpose(1, 2)
             q_g = q_rot.to(cdtype).view(
                 B, self.kv_heads, self.group_size, self.head_dim
             )
-            k_t = k_all.to(cdtype).transpose(-1, -2)
+            k_t = k_all.transpose(-1, -2)
             scores = torch.matmul(q_g, k_t) * scale
             valid = view.kpos <= pos
             if window is not None:
@@ -3598,7 +3598,7 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
         batch_size: int,
         max_len: int,
         *,
-        cache_impl: str = "static",
+        cache_impl: str = "static_latent",
         compile_model: bool = True,
         reduce_overhead: bool = True,
         num_loops: int | None = None,
