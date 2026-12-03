@@ -201,3 +201,53 @@ def test_max_epochs_retires_small_source_and_state_dict_persists_resume(tmp_path
     next(it2)
     sd2 = stream2.state_dict()
     assert [s for s in sd2["streams"] if s["name"] == "tiny"][0]["cycles"] == 2
+
+
+def test_when2call_string_tools_unescaped_and_longblocks_and_unused_tools():
+    import json
+
+    from osrt.sft_data import format_sft, format_sft_longblocks, format_sft_unused_tools
+    from osrt.train_config import LongRAGRefreshConfig
+
+    # 1. When2Call stores `tools` as list[str] of JSON-encoded schemas
+    w2c_row = {
+        "tools": [json.dumps({"name": "get_weather", "parameters": {"type": "object"}})],
+        "messages": [
+            {"role": "user", "content": "What is trending today?"},
+            {"role": "assistant", "content": "I cannot fetch live trends."},
+        ],
+    }
+    rendered = format_sft(w2c_row)
+    assert 'Available tools:\n[{"name": "get_weather"' in rendered
+    assert '\\"name\\"' not in rendered
+
+    # 2. LongBlocks keeps full document+Q+A and drops copyright-stripped doc=None rows
+    assert format_sft_longblocks({"document": None, "question": "Q?", "answer": "A."}) == ""
+    lb_row = {
+        "document": "Clause 1: " + ("The parties agree to confidentiality. " * 10),
+        "question": "What do the parties agree to?",
+        "answer": "Confidentiality.",
+    }
+    lb_txt = format_sft_longblocks(lb_row)
+    assert "Clause 1:" in lb_txt and "Confidentiality." in lb_txt
+
+    # 3. Unused distractor tools render cleanly without <|tool_call|>
+    plain_row = {
+        "messages": [
+            {"role": "user", "content": "Explain the difference between TCP and UDP."},
+            {"role": "assistant", "content": "TCP is connection-oriented; UDP is connectionless."},
+        ]
+    }
+    ut_txt = format_sft_unused_tools(plain_row)
+    assert "Available tools:\n[{" in ut_txt
+    assert "<|tool_call|>" not in ut_txt
+    assert "TCP is connection-oriented" in ut_txt
+    # Rows already declaring tools or think traces are skipped
+    assert format_sft_unused_tools(w2c_row) == ""
+
+    # 4. LongRAGRefreshConfig weights sum to 1.0 and uses 128K packed boundaries
+    cfg = LongRAGRefreshConfig()
+    phase = cfg.phases["sft"]
+    assert phase["seq_len"] == 131_072
+    assert cfg.pack_doc_boundaries is True
+    assert abs(sum(d["weight"] for d in phase["datasets"]) - 1.0) < 1e-6

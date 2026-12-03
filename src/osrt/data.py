@@ -1132,8 +1132,13 @@ class TokenStream(IterableDataset):
             """
             while True:
                 if st["shuffled"] is None:
+                    buf_sz = int(
+                        self.dataset_configs[st["idx"]].get(
+                            "shuffle_buffer_size", SHUFFLE_BUFFER_SIZE,
+                        )
+                    )
                     st["shuffled"] = st["base"].shuffle(
-                        buffer_size=SHUFFLE_BUFFER_SIZE, seed=st["shuffle_seed"]
+                        buffer_size=buf_sz, seed=st["shuffle_seed"]
                     )
                     pending = st.pop("pending_ds_state", None)
                     if pending is not None:

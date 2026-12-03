@@ -709,6 +709,7 @@ def run_stage(
     v5_lineage = {
         "midtrain_v5", "long_ctx_32k", "long_ctx_128k",
         "long_ctx_256k", "full_sft_v2", "full_sft_long",
+        "long_rag_refresh",
     }
     pretrain_v5 = {"midtrain_v5", "long_ctx_32k", "long_ctx_128k", "long_ctx_256k"}
     cfg = _build_model_config(

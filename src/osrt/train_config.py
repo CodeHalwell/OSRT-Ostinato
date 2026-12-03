@@ -1670,3 +1670,225 @@ class FullSFTLongConfig(FullSFTV2Config):
             ],
         },
     }
+
+
+class LongRAGRefreshConfig(FullSFTV2Config):
+    """Targeted 300-step 128K Long-RAG + Tool-Restraint SFT refresh.
+
+    Addresses the two post-`full_sft_v2` gaps identified by the eval matrix:
+      1. `64K–128K` RULER drop caused by 90%+ short packed docs during 64K SFT:
+         52% genuine `16K–128K` grounded multi-doc RAG / citation / long-output
+         SFT (`LongBlocks`, `LongCite-45k`, `LongAlign-10k`, `PG19-Trans`,
+         `LongWriter-6k`) packed intact at `seq_len=131,072` (`bs=1, ga=2`,
+         `262,144` tok/step) under the model's `256K` YaRN calibration.
+      2. Compulsive tool calling & over-refusal: 20% tool restraint + accurate
+         multi-tool selection (`sft_unused_tools` direct answers with unused
+         `Available tools:`, fixed `When2Call`, `Nemotron-SFT-Agentic-v4` tools,
+         `Nemotron-RL-QA-Abstention-v1`, `Anti-Sycophancy-DPO`), plus 28%
+         concise no-think IF/code/math/SWE anti-forgetting replay.
+    """
+
+    _total_steps: int = 300
+    warmup_steps: int = 25
+    lr_schedule: str = "cosine"
+    peak_lr: float = 8e-6
+    min_lr: float = 1e-6
+    muon_lr: float = 2.4e-4
+    muon_min_lr: float = 3e-5
+    eval_at_start: bool = True
+    eval_interval: int = 150
+    ckpt_interval: int = 150
+    log_interval: int = 10
+    eval_seq_len: int = 8192
+    eval_batch_size: int = 2
+    sft_eval_seq_len: int = 65_536
+    sft_eval_batch_size: int = 1
+    sft_eval_steps: int = 4
+    gradient_checkpointing: bool = True
+    pack_doc_boundaries: bool = True
+    max_position_embeddings: int = 262_144
+    rope_theta: float = 10_000.0
+    rope_scaling: dict | None = {  # noqa: RUF012
+        "type": "yarn",
+        "factor": 32.0,
+        "original_max_position_embeddings": 8192,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "mscale": 1.0,
+    }
+    attn_mscale: float = 1.0
+    fused_cross_entropy_chunks: int = 64
+    loop_sliding_window: int | None = 8192
+    wandb_run_name: str = "osrt-v7-long-rag-refresh-128k"
+
+    _phase_spec: dict = {  # noqa: RUF012
+        "sft": {
+            "frac": 1.0,
+            "seq_len": 131_072,
+            "batch_size": 1,
+            "grad_accum_steps": 2,
+            "datasets": [
+                # 1. Genuine 16K–128K Long-RAG, Citation, Alignment & Long Output (0.52)
+                dict(
+                    name="longblocks-128k",
+                    hf_id="utter-project/LongBlocks",
+                    format="sft_longblocks",
+                    weight=0.18,
+                    min_tokens=16_384,
+                    max_tokens=131_072,
+                    no_split_pack=True,
+                    shuffle_buffer_size=128,
+                    skip=200,
+                ),
+                dict(
+                    name="longcite-45k-128k",
+                    hf_id="zai-org/LongCite-45k",
+                    jsonl_files="long.jsonl",
+                    format="sft",
+                    weight=0.14,
+                    min_tokens=16_384,
+                    max_tokens=131_072,
+                    no_split_pack=True,
+                    shuffle_buffer_size=128,
+                    skip=200,
+                ),
+                dict(
+                    name="longalign-10k-128k",
+                    hf_id="zai-org/LongAlign-10k",
+                    jsonl_files="long.jsonl",
+                    format="sft",
+                    weight=0.08,
+                    min_tokens=16_384,
+                    max_tokens=131_072,
+                    no_split_pack=True,
+                    shuffle_buffer_size=128,
+                    skip=200,
+                ),
+                dict(
+                    name="nemotron-long-pg19-128k",
+                    hf_id="nvidia/Nemotron-SFT-Long-Context-Translation-PG19-v1",
+                    jsonl_files="data/train.jsonl",
+                    format="sft",
+                    weight=0.06,
+                    min_tokens=32_768,
+                    max_tokens=131_072,
+                    no_split_pack=True,
+                    shuffle_buffer_size=128,
+                    skip=200,
+                ),
+                dict(
+                    name="longwriter-6k",
+                    hf_id="zai-org/LongWriter-6k",
+                    format="sft",
+                    weight=0.06,
+                    max_tokens=32_768,
+                    no_split_pack=True,
+                    shuffle_buffer_size=256,
+                    skip=200,
+                ),
+                # 2. Tool Restraint, Multi-Tool Selection & Epistemic Abstention (0.20)
+                dict(
+                    name="dolci-unused-tools",
+                    hf_id="allenai/Dolci-Instruct-SFT",
+                    format="sft_unused_tools",
+                    weight=0.06,
+                    max_tokens=8192,
+                    skip=500,
+                ),
+                dict(
+                    name="when2call-sft",
+                    hf_id="nvidia/When2Call",
+                    hf_config="train_sft",
+                    format="sft",
+                    weight=0.04,
+                    max_tokens=4096,
+                    skip=200,
+                ),
+                dict(
+                    name="nemotron-agentic-v4-tools",
+                    hf_id="nvidia/Nemotron-SFT-Agentic-v4",
+                    jsonl_files="data/tool_calling.jsonl",
+                    format="sft",
+                    weight=0.06,
+                    max_tokens=16_384,
+                    skip=500,
+                ),
+                dict(
+                    name="nemotron-qa-abstention",
+                    hf_id="nvidia/Nemotron-RL-QA-Abstention-v1",
+                    format="sft_qa_abstention",
+                    weight=0.025,
+                    max_tokens=4096,
+                    skip=150,
+                    max_epochs=4,
+                ),
+                dict(
+                    name="anti-sycophancy",
+                    hf_id="DataCreatorAI/Anti-Sycophancy-DPO",
+                    format="sft",
+                    weight=0.015,
+                    max_tokens=4096,
+                    skip=100,
+                    max_epochs=4,
+                ),
+                # 3. Concise No-Think IF, Code, Math & Agentic Replay (0.28)
+                dict(
+                    name="dolci-instruct",
+                    hf_id="allenai/Dolci-Instruct-SFT",
+                    format="sft",
+                    weight=0.06,
+                    max_tokens=8192,
+                    skip=500,
+                ),
+                dict(
+                    name="nemotron-if-chat-v4-len",
+                    hf_id="nvidia/Nemotron-SFT-Instruction-Following-Chat-v4",
+                    jsonl_files="data/instruction_following_for_response_length_control.jsonl",
+                    format="sft",
+                    weight=0.04,
+                    max_tokens=8192,
+                    skip=200,
+                ),
+                dict(
+                    name="nemotron-if-chat-v4-mt",
+                    hf_id="nvidia/Nemotron-SFT-Instruction-Following-Chat-v4",
+                    jsonl_files="data/multi_turn_instruction_following.jsonl",
+                    format="sft",
+                    weight=0.04,
+                    max_tokens=8192,
+                    skip=200,
+                ),
+                dict(
+                    name="opencodeinstruct",
+                    hf_id="nvidia/OpenCodeInstruct",
+                    format="sft",
+                    weight=0.06,
+                    max_tokens=4096,
+                    skip=500,
+                    filter={"average_test_score": ["1.0", "1", "1.00", 1.0, 1]},
+                ),
+                dict(
+                    name="openmathinstruct-2",
+                    hf_id="nvidia/OpenMathInstruct-2",
+                    format="sft",
+                    weight=0.05,
+                    max_tokens=4096,
+                    skip=500,
+                ),
+                dict(
+                    name="open-swe-traces",
+                    hf_id="nvidia/Open-SWE-Traces",
+                    data_files=[
+                        "data/claudecode/qwen38_flash_next/swe-rebench-v2/thinking-low/*.parquet",
+                        "data/opencode/qwen38_flash_next/swe-rebench-v2/thinking-low/*.parquet",
+                    ],
+                    format="sft",
+                    weight=0.03,
+                    max_tokens=131_072,
+                    no_split_pack=True,
+                    max_think_tokens=2048,
+                    skip=200,
+                ),
+            ],
+        },
+    }

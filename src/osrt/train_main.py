@@ -51,6 +51,7 @@ from osrt.train_config import (
     LongContext32KConfig,
     LongContext128KConfig,
     LongContext256KConfig,
+    LongRAGRefreshConfig,
     MidtrainConfig,
     MidtrainV5Config,
     PretrainConfig,
@@ -66,6 +67,7 @@ CONFIGS = {
     "full_sft": FullSFTConfig,
     "full_sft_v2": FullSFTV2Config,
     "full_sft_long": FullSFTLongConfig,
+    "long_rag_refresh": LongRAGRefreshConfig,
 }
 
 
@@ -417,6 +419,7 @@ def main(argv: list[str] | None = None) -> None:
         "long_ctx_256k",
         "full_sft_v2",
         "full_sft_long",
+        "long_rag_refresh",
     }
     legacy_lineage = {"midtrain", "full_sft", *v5_lineage}
     is_v5_lineage = args.config in v5_lineage

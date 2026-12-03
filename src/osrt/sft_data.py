@@ -119,7 +119,15 @@ def _parse_json_maybe(val: object) -> object:
 def _as_messages(example: dict) -> tuple[list[dict], list[dict] | str | None] | None:
     """Row of any supported layout -> (messages, optional tools), or None."""
     top_tools = _parse_json_maybe(example.get("tools")) if "tools" in example else None
-    if not isinstance(top_tools, (list, str)):
+    if isinstance(top_tools, list):
+        # Some HF datasets (e.g. nvidia/When2Call) store `tools` as list[str]
+        # where each element is a JSON-encoded schema string; decode them so
+        # `Available tools:` renders clean JSON objects matching other tool sets.
+        top_tools = [
+            _parse_json_maybe(t) if isinstance(t, str) else t
+            for t in top_tools
+        ]
+    elif not isinstance(top_tools, str):
         top_tools = None
 
     for key in ("messages", "conversations"):
@@ -393,11 +401,266 @@ def format_sft_qa_abstention(example: dict, state: dict | None = None) -> str:
     return render_chat(parsed[0], tools=parsed[1]) if parsed else ""
 
 
+def parse_sft_longblocks(
+    example: dict, state: dict | None = None,
+) -> tuple[list[dict], None] | None:
+    """`utter-project/LongBlocks`: keep ONLY rows with full `document` + Q/A.
+
+    Drops copyright-stripped rows where `document` is None/empty (e.g.
+    `Institutional-Books-1.0`) so the model never trains on context-free
+    questions referencing a missing document.
+    """
+    doc = example.get("document")
+    q = example.get("question")
+    ans = example.get("answer")
+    if not (
+        isinstance(doc, str) and len(doc.strip()) >= 100
+        and isinstance(q, str) and q.strip()
+        and isinstance(ans, str) and ans.strip()
+    ):
+        return None
+    user = f"Document:\n{doc.strip()}\n\nQuestion:\n{q.strip()}"
+    answer = normalise_python_indent(_rewrite_reasoning_tags(ans.strip()))
+    return [
+        {"role": "user", "content": user},
+        {"role": "assistant", "content": answer},
+    ], None
+
+
+def format_sft_longblocks(example: dict, state: dict | None = None) -> str:
+    parsed = parse_sft_longblocks(example, state)
+    return render_chat(parsed[0]) if parsed else ""
+
+
+_UNUSED_TOOLS_POOL: tuple[dict, ...] = (
+    {
+        "name": "get_weather",
+        "description": "Fetch live weather conditions and forecast for a city.",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}, "units": {"type": "string"}},
+            "required": ["city"],
+        },
+    },
+    {
+        "name": "create_calendar_event",
+        "description": "Schedule a calendar event on the user's calendar.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "start_iso": {"type": "string"},
+                "duration_minutes": {"type": "integer"},
+            },
+            "required": ["title", "start_iso"],
+        },
+    },
+    {
+        "name": "get_stock_quote",
+        "description": "Retrieve the current market price for a ticker symbol.",
+        "parameters": {
+            "type": "object",
+            "properties": {"symbol": {"type": "string"}},
+            "required": ["symbol"],
+        },
+    },
+    {
+        "name": "convert_currency",
+        "description": "Convert an amount using live foreign-exchange rates.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "amount": {"type": "number"},
+                "from_currency": {"type": "string"},
+                "to_currency": {"type": "string"},
+            },
+            "required": ["amount", "from_currency", "to_currency"],
+        },
+    },
+    {
+        "name": "search_flights",
+        "description": "Search available flights between two airport IATA codes.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "origin": {"type": "string"},
+                "destination": {"type": "string"},
+                "date": {"type": "string"},
+            },
+            "required": ["origin", "destination", "date"],
+        },
+    },
+    {
+        "name": "web_search",
+        "description": "Query a live web search engine for recent news or pages.",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "top_k": {"type": "integer"}},
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "track_package",
+        "description": "Look up real-time courier tracking status by tracking ID.",
+        "parameters": {
+            "type": "object",
+            "properties": {"carrier": {"type": "string"}, "tracking_id": {"type": "string"}},
+            "required": ["tracking_id"],
+        },
+    },
+    {
+        "name": "run_sql_query",
+        "description": "Execute a read-only SQL query against the analytics warehouse.",
+        "parameters": {
+            "type": "object",
+            "properties": {"sql": {"type": "string"}, "database": {"type": "string"}},
+            "required": ["sql"],
+        },
+    },
+    {
+        "name": "send_email",
+        "description": "Send an email message to one or more recipients.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string"},
+                "subject": {"type": "string"},
+                "body": {"type": "string"},
+            },
+            "required": ["to", "subject", "body"],
+        },
+    },
+    {
+        "name": "lookup_dns",
+        "description": "Resolve live DNS records for a hostname.",
+        "parameters": {
+            "type": "object",
+            "properties": {"hostname": {"type": "string"}, "record_type": {"type": "string"}},
+            "required": ["hostname"],
+        },
+    },
+    {
+        "name": "create_issue_ticket",
+        "description": "Open a new bug or task ticket in the issue tracker.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "summary": {"type": "string"},
+                "priority": {"type": "string"},
+            },
+            "required": ["project", "summary"],
+        },
+    },
+    {
+        "name": "get_train_departures",
+        "description": "Fetch live train departures from a railway station.",
+        "parameters": {
+            "type": "object",
+            "properties": {"station_code": {"type": "string"}},
+            "required": ["station_code"],
+        },
+    },
+    {
+        "name": "set_reminder",
+        "description": "Create a timed notification reminder for the user.",
+        "parameters": {
+            "type": "object",
+            "properties": {"message": {"type": "string"}, "due_iso": {"type": "string"}},
+            "required": ["message", "due_iso"],
+        },
+    },
+    {
+        "name": "get_github_pr",
+        "description": "Fetch metadata and diff summary for a GitHub pull request.",
+        "parameters": {
+            "type": "object",
+            "properties": {"repo": {"type": "string"}, "pr_number": {"type": "integer"}},
+            "required": ["repo", "pr_number"],
+        },
+    },
+    {
+        "name": "search_contacts",
+        "description": "Look up a person's email address or phone number in contacts.",
+        "parameters": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "get_account_balance",
+        "description": "Check the current balance of a linked financial account.",
+        "parameters": {
+            "type": "object",
+            "properties": {"account_id": {"type": "string"}},
+            "required": ["account_id"],
+        },
+    },
+)
+
+
+def parse_sft_unused_tools(
+    example: dict, state: dict | None = None,
+) -> tuple[list[dict], list[dict]] | None:
+    """Attach 2-4 unrelated API tool schemas to a plain non-tool chat row.
+
+    Teaches tool restraint without apology/refusal bias: when `Available tools:`
+    is declared in `<|system|>` but none of the tools apply to the user's
+    question, answer directly in natural language instead of compulsively
+    emitting `<|tool_call|>`.
+    """
+    import hashlib
+
+    parsed = parse_sft(example, state)
+    if not parsed:
+        return None
+    msgs, existing_tools = parsed
+    if existing_tools:
+        return None
+    for m in msgs:
+        if m.get("tool_calls"):
+            return None
+        content = m.get("content")
+        if isinstance(content, str) and (
+            TOOL_CALL in content or "<|think|>" in content
+        ):
+            return None
+    first_user = next(
+        (str(m.get("content") or "") for m in msgs if m.get("role") in ("user", "human")),
+        "",
+    )
+    if not first_user.strip():
+        return None
+    digest = hashlib.blake2b(first_user.encode("utf-8"), digest_size=8).digest()
+    seed_val = int.from_bytes(digest, "little")
+    n_tools = 2 + (seed_val % 3)  # 2, 3, or 4 distractor schemas
+    pool_n = len(_UNUSED_TOOLS_POOL)
+    chosen: list[dict] = []
+    seen: set[int] = set()
+    cur = seed_val >> 3
+    while len(chosen) < n_tools:
+        idx = cur % pool_n
+        cur = (cur * 6364136223846793005 + 1442695040888963407) & ((1 << 64) - 1)
+        if idx in seen:
+            continue
+        seen.add(idx)
+        chosen.append(_UNUSED_TOOLS_POOL[idx])
+    return msgs, chosen
+
+
+def format_sft_unused_tools(example: dict, state: dict | None = None) -> str:
+    parsed = parse_sft_unused_tools(example, state)
+    return render_chat(parsed[0], tools=parsed[1]) if parsed else ""
+
+
 FORMAT_FN_PRETRAIN["sft"] = format_sft
 FORMAT_FN_PRETRAIN["sft_opencodereasoning2"] = format_sft_opencodereasoning2
 FORMAT_FN_PRETRAIN["sft_countdown_backtrack"] = format_sft_countdown_backtrack
 FORMAT_FN_PRETRAIN["sft_legal_rag_grounded"] = format_sft_legal_rag_grounded
 FORMAT_FN_PRETRAIN["sft_qa_abstention"] = format_sft_qa_abstention
+FORMAT_FN_PRETRAIN["sft_longblocks"] = format_sft_longblocks
+FORMAT_FN_PRETRAIN["sft_unused_tools"] = format_sft_unused_tools
 
 from osrt.data import FORMAT_MSG_SFT  # noqa: E402
 
@@ -406,6 +669,8 @@ FORMAT_MSG_SFT["sft_opencodereasoning2"] = parse_sft_opencodereasoning2
 FORMAT_MSG_SFT["sft_countdown_backtrack"] = parse_sft_countdown_backtrack
 FORMAT_MSG_SFT["sft_legal_rag_grounded"] = parse_sft_legal_rag_grounded
 FORMAT_MSG_SFT["sft_qa_abstention"] = parse_sft_qa_abstention
+FORMAT_MSG_SFT["sft_longblocks"] = parse_sft_longblocks
+FORMAT_MSG_SFT["sft_unused_tools"] = parse_sft_unused_tools
 
 
 def assistant_labels(
