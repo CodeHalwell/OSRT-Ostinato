@@ -30,7 +30,10 @@ image = (
         "tokenizers==0.22.2", "safetensors==0.7.0", "huggingface_hub>=0.35", "numpy",
         "lm-eval>=0.4.11", "wandb==0.25.1", "langdetect", "immutabledict", "nltk",
     )
-    .run_commands("python -c \"import nltk; nltk.download('punkt'); nltk.download('punkt_tab')\"")
+    .run_commands(
+        "python -c \"import nltk; nltk.download('punkt'); "
+        "nltk.download('punkt_tab')\""
+    )
     .add_local_dir(str(Path(__file__).resolve().parent.parent / "src"), "/root/src")
     .add_local_dir(
         str(Path(__file__).resolve().parent.parent / "tokenizer"), "/root/tokenizer")
@@ -172,22 +175,28 @@ def main(ckpt: str = "osrt_final.pt",
          batch_size: int = 8, max_gen_toks: int = 256,
          hf_repo: str = "HallD/OSRT-Ostinato-trunk", log_samples: bool = True,
          gen_prefix: str = "", legacy_gates: bool = True, keep_text: bool = False,
-         hf_subdir: str = "trunk", chat: bool = False, fast: bool = False):
+         hf_subdir: str = "trunk", chat: bool = False, fast: bool = False,
+         spawn: bool = False):
     """--chat: v7 chat mode (render_chat wrap, <|end_turn|> stop, boxed/code
     extraction) for SFT'd checkpoints; --hf-subdir sft pulls `sft/<ckpt>`.
     --fast: compiled forward (8x decode; inductor cache on the volume).
+    --spawn: use `evaluate.spawn(...)` and exit immediately without `.get()`.
 
-    Run generation tasks with `modal run --detach`: the function is `.remote()`,
-    and a client that dies (shell timeout, laptop sleep) cancels the input a
-    few seconds later — a 45-minute GSM8K run was lost that way on 2026-10-03.
-    The JSON lands on /vol/evals either way; only the client needs to live."""
+    Run detached generation tasks with `modal run --detach ... --spawn`: under
+    Modal 1.3.5, `--detach` does not detach `.remote()` calls inside a
+    `local_entrypoint`, so a disconnected client cancels `.remote()` inputs."""
     src_dir = str(Path(__file__).resolve().parent.parent / "src")
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
     from osrt.eval_provenance import resolve_git_sha
 
-    print(evaluate.remote(ckpt, tasks, limit, tag,
-                          None if num_fewshot < 0 else num_fewshot,
-                          batch_size, max_gen_toks, hf_repo, log_samples,
-                          gen_prefix, legacy_gates, keep_text, hf_subdir, chat,
-                          fast, resolve_git_sha()))
+    args = (ckpt, tasks, limit, tag,
+            None if num_fewshot < 0 else num_fewshot,
+            batch_size, max_gen_toks, hf_repo, log_samples,
+            gen_prefix, legacy_gates, keep_text, hf_subdir, chat,
+            fast, resolve_git_sha())
+    if spawn:
+        call = evaluate.spawn(*args)
+        print(f"Spawned detached Modal FunctionCall: {call.object_id}")
+        return
+    print(evaluate.remote(*args))
