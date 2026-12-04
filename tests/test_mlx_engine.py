@@ -1,0 +1,230 @@
+"""Exact numerical parity & kernel tests for OSRT Apple Silicon MLX single-latent engine."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+mx = pytest.importorskip("mlx.core")
+
+from osrt.config import OSRTConfig  # noqa: E402
+from osrt.mlx_engine import OSRTMLXEngine  # noqa: E402
+from osrt.model import OSRTForCausalLM  # noqa: E402
+
+
+def _make_cfg(*, sliding_window: int | None = None, max_pos: int = 512) -> OSRTConfig:
+    return OSRTConfig(
+        dim=64,
+        heads=4,
+        head_dim=16,
+        num_kv_heads=2,
+        vocab_size=256,
+        real_vocab_size=240,
+        num_blocks=2,
+        recursive_loops=3,
+        num_routed_experts=4,
+        top_k_experts=2,
+        expert_hidden=64,
+        shared_expert_hidden=64,
+        max_position_embeddings=max_pos,
+        loop_sliding_window=sliding_window,
+        use_hra=False,
+        situ_glu=True,
+        moe_grouped_gemm=False,
+        router_affinity="sqrt_softplus",
+        router_bias_in_gates=True,
+        mtp_loss_weight=0.0,
+        bos_token_id=1,
+        eos_token_id=2,
+        pad_token_id=0,
+    )
+
+
+def test_mlx_single_latent_exact_parity_with_pytorch_prefill_and_decode() -> None:
+    torch.manual_seed(42)
+    cfg = _make_cfg(sliding_window=8)
+    pt_model = OSRTForCausalLM(cfg).eval()
+    pt_model.set_moe_telemetry(False)
+
+    # Give non-zero router balance bias so loop-specific bias math is tested too
+    with torch.no_grad():
+        for blk in pt_model.model.blocks:
+            blk.moe.router_balance_bias.uniform_(-0.2, 0.2)
+
+    mlx_engine = OSRTMLXEngine.from_torch_state_dict(
+        cfg, pt_model.state_dict(), dtype=mx.float32, quant_bits=0, max_rope_len=128,
+    )
+
+    prompt = [5, 19, 3, 44, 71, 12, 88, 9, 101, 22, 64, 15]
+    # 1. PyTorch reference: prefill + 6 greedy decode steps
+    pt_ids = torch.tensor([prompt], dtype=torch.long)
+    with torch.no_grad():
+        out = pt_model(pt_ids, use_cache=True)
+        pt_logits_list = [out.logits[0, -1, : cfg.real_vocab_size].clone()]
+        past = out.past_key_values
+        cur = int(pt_logits_list[-1].argmax().item())
+        pt_tokens = [cur]
+        for _ in range(5):
+            out = pt_model(torch.tensor([[cur]], dtype=torch.long), past_key_values=past, use_cache=True)
+            pt_logits_list.append(out.logits[0, -1, : cfg.real_vocab_size].clone())
+            past = out.past_key_values
+            cur = int(pt_logits_list[-1].argmax().item())
+            pt_tokens.append(cur)
+
+    # 2. MLX single-latent KDV Metal kernel: prefill + 6 greedy decode steps
+    cache = mlx_engine.make_cache(batch_size=1)
+    lg = mlx_engine.step(mx.array([prompt], dtype=mx.int32), cache)
+    mx.eval(lg)
+    mlx_logits_list = [torch.from_numpy(lg[0].tolist() and __import__("numpy").array(lg[0], dtype="float32"))]
+    cur_m = int(mx.argmax(lg[0]).item())
+    mlx_tokens = [cur_m]
+    for _ in range(5):
+        lg = mlx_engine.step(mx.array([[cur_m]], dtype=mx.int32), cache)
+        mx.eval(lg)
+        mlx_logits_list.append(torch.from_numpy(__import__("numpy").array(lg[0], dtype="float32")))
+        cur_m = int(mx.argmax(lg[0]).item())
+        mlx_tokens.append(cur_m)
+
+    assert mlx_tokens == pt_tokens, f"Token mismatch: {mlx_tokens} vs {pt_tokens}"
+    for i, (pt_l, mx_l) in enumerate(zip(pt_logits_list, mlx_logits_list, strict=True)):
+        max_diff = float((pt_l - mx_l).abs().max().item())
+        assert max_diff < 2e-3, f"Step {i} max logit diff={max_diff:.5f}"
+
+
+def test_mlx_splitk_long_decode_and_int8_latent_cache_parity() -> None:
+    """Verify Split-K Metal path (L=280 > 256) and INT8 latent quantisation."""
+    torch.manual_seed(7)
+    cfg = _make_cfg(sliding_window=None, max_pos=512)
+    pt_model = OSRTForCausalLM(cfg).eval()
+    pt_model.set_moe_telemetry(False)
+
+    prompt = [int((i * 17 + 3) % 200) + 3 for i in range(280)]
+    with torch.no_grad():
+        out = pt_model(torch.tensor([prompt], dtype=torch.long), use_cache=True)
+        tok0 = int(out.logits[0, -1, : cfg.real_vocab_size].argmax().item())
+        out2 = pt_model(torch.tensor([[tok0]], dtype=torch.long), past_key_values=out.past_key_values, use_cache=True)
+        pt_dec_logits = out2.logits[0, -1, : cfg.real_vocab_size]
+
+    engine = OSRTMLXEngine.from_torch_state_dict(
+        cfg, pt_model.state_dict(), dtype=mx.float32, quant_bits=0, max_rope_len=512,
+    )
+    # Full precision Split-K
+    c_fp = engine.make_cache(batch_size=1, kv_quant=None, step_alloc=64)
+    lg0 = engine.step(mx.array([prompt], dtype=mx.int32), c_fp)
+    lg1 = engine.step(mx.array([[tok0]], dtype=mx.int32), c_fp)
+    mx.eval(lg0, lg1)
+    mx_dec = torch.from_numpy(__import__("numpy").array(lg1[0], dtype="float32"))
+    assert float((pt_dec_logits - mx_dec).abs().max().item()) < 2e-3
+
+    # INT8 latent cache Split-K
+    c_i8 = engine.make_cache(batch_size=1, kv_quant="int8", step_alloc=64)
+    _ = engine.step(mx.array([prompt], dtype=mx.int32), c_i8)
+    lg1_i8 = engine.step(mx.array([[tok0]], dtype=mx.int32), c_i8)
+    mx.eval(lg1_i8)
+    mx_dec_i8 = torch.from_numpy(__import__("numpy").array(lg1_i8[0], dtype="float32"))
+    cos_sim = float(torch.nn.functional.cosine_similarity(pt_dec_logits.unsqueeze(0), mx_dec_i8.unsqueeze(0)).item())
+    assert cos_sim > 0.995, f"INT8 latent cosine similarity too low: {cos_sim:.5f}"
+
+
+def test_mlx_q4_quantized_moe_and_streaming_generate() -> None:
+    torch.manual_seed(11)
+    cfg = _make_cfg(sliding_window=8)
+    pt_model = OSRTForCausalLM(cfg).eval()
+    pt_model.set_moe_telemetry(False)
+
+    engine_q4 = OSRTMLXEngine.from_torch_state_dict(
+        cfg, pt_model.state_dict(), dtype=mx.bfloat16, quant_bits=4, group_size=64, max_rope_len=128,
+    )
+    stats: dict = {}
+    out_ids = list(
+        engine_q4.generate_stream(
+            [5, 11, 23, 37],
+            max_new_tokens=12,
+            temperature=0.0,
+            stop_ids={999999},
+            stats_out=stats,
+        )
+    )
+    assert len(out_ids) == 12
+    assert stats["stats"].generated_tokens == 12
+    assert stats["stats"].decode_tok_s > 0
+
+
+def test_unified_openai_server_mlx_and_parsing(tmp_path) -> None:
+    from fastapi.testclient import TestClient
+    from transformers import AutoTokenizer
+
+    from osrt.serving import (
+        OSRTUnifiedEngine,
+        create_openai_app,
+        parse_osrt_assistant_output,
+    )
+
+    parsed = parse_osrt_assistant_output(
+        '<|think|>Need calendar.<|/think|><|tool_call|>{"name": "get_weather", "arguments": {"city": "London"}}<|/tool_call|><|end_turn|>'
+    )
+    assert parsed["reasoning_content"] == "Need calendar."
+    assert parsed["tool_calls"][0]["function"]["name"] == "get_weather"
+
+    parsed_ans = parse_osrt_assistant_output(
+        "<|think|>6 * 7 = 42.<|/think|><|answer|>42<|/answer|><|end_turn|>"
+    )
+    assert parsed_ans["content"] == "42"
+    assert parsed_ans["reasoning_content"] == "6 * 7 = 42."
+
+    tok = AutoTokenizer.from_pretrained("tokenizer")
+    real = len(tok)
+    cfg = OSRTConfig(
+        dim=64,
+        heads=4,
+        head_dim=16,
+        num_kv_heads=2,
+        vocab_size=((real + 127) // 128) * 128,
+        real_vocab_size=real,
+        num_blocks=1,
+        recursive_loops=2,
+        num_routed_experts=4,
+        top_k_experts=2,
+        expert_hidden=64,
+        shared_expert_hidden=64,
+        max_position_embeddings=256,
+        use_hra=False,
+        situ_glu=True,
+        moe_grouped_gemm=False,
+        router_bias_in_gates=True,
+        mtp_loss_weight=0.0,
+        bos_token_id=tok.bos_token_id,
+        eos_token_id=tok.eos_token_id,
+        pad_token_id=tok.pad_token_id,
+    )
+    model = OSRTForCausalLM(cfg).eval()
+    ckpt_p = tmp_path / "tiny.pt"
+    torch.save({"config": cfg.to_dict(), "model_state_dict": model.state_dict()}, ckpt_p)
+
+    engine = OSRTUnifiedEngine(
+        ckpt_path=ckpt_p,
+        tokenizer_path="tokenizer",
+        backend="mlx",
+        quant_bits=4,
+        kv_quant="int8",
+        max_len=256,
+    )
+    client = TestClient(create_openai_app(engine))
+    assert client.get("/health").json()["kv_cache"] == "single_latent_kdv"
+    assert client.get("/v1/models").json()["data"][0]["id"] == "osrt-ostinato-v7"
+
+    resp = client.post(
+        "/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8, "temperature": 0.0},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["osrt_stats"]["backend"] == "mlx"
+    assert body["usage"]["completion_tokens"] >= 1
+
+    stream_resp = client.post(
+        "/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 6, "stream": True},
+    )
+    assert stream_resp.status_code == 200
+    assert "data: [DONE]" in stream_resp.text
