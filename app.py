@@ -55,6 +55,7 @@ base_image = (
             "PYTHONUNBUFFERED": "1",
             "TOKENIZERS_PARALLELISM": "false",
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "HF_HUB_DISABLE_XET": "1",
         }
     )
     .pip_install(
@@ -915,10 +916,9 @@ def run_eval_long_ctx(
     import subprocess
     import sys
 
-    from huggingface_hub import HfApi, hf_hub_download
-
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     os.environ["HF_HUB_DISABLE_XET"] = "1"
+    from huggingface_hub import HfApi, hf_hub_download
     ckpt_path = hf_hub_download(
         init_hf_repo, init_hf_file, local_dir="/root/eval_ckpt",
     )
@@ -1193,10 +1193,9 @@ def run_qat(
     import subprocess
     import sys
 
-    from huggingface_hub import HfApi, hf_hub_download
-
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     os.environ["HF_HUB_DISABLE_XET"] = "1"
+    from huggingface_hub import HfApi, hf_hub_download
     vol.reload()
     eff_group = group_size if group_size > 0 else (16 if mode == "nvfp4" else 64)
     target_repo = hf_repo or f"HallD/OSRT-Ostinato-v7-qat-{mode}"
@@ -1954,11 +1953,10 @@ def run_eval_agent_harness(
     import os
     import subprocess
 
-    from huggingface_hub import HfApi, hf_hub_download
-
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     os.environ["HF_HUB_DISABLE_XET"] = "1"
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = "/vol/inductor_cache"
+    from huggingface_hub import HfApi, hf_hub_download
     vol.reload()
 
     target_repo = "" if hf_repo.lower() == "none" else (hf_repo or init_hf_repo)
@@ -2039,11 +2037,10 @@ def run_star_agent(
     import os
     import subprocess
 
-    from huggingface_hub import HfApi, hf_hub_download
-
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     os.environ["HF_HUB_DISABLE_XET"] = "1"
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = "/vol/inductor_cache"
+    from huggingface_hub import HfApi, hf_hub_download
     vol.reload()
 
     hf_repo = "" if hf_repo.lower() == "none" else hf_repo
@@ -2062,9 +2059,11 @@ def run_star_agent(
     env = {**os.environ, "PYTHONPATH": "/root/src:/root"}
 
     try:
+        print(f"[star] downloading {init_hf_repo}/{init_hf_file}...", flush=True)
         base_ckpt = hf_hub_download(
             init_hf_repo, init_hf_file, local_dir="/root/base_star",
         )
+        print(f"[star] downloaded -> {base_ckpt}", flush=True)
         baseline = _evaluate_star_candidate(
             ckpt_path=base_ckpt,
             label="",
