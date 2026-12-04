@@ -1179,7 +1179,8 @@ def main(argv: list[str] | None = None) -> None:
     wandb_run = None
     if not args.no_wandb and os.environ.get("WANDB_API_KEY"):
         import wandb
-        wandb_run = wandb.init(project="osrt", name="osrt-v7-rlvr-gspo", config=vars(args))
+        wb_name = Path(args.out_dir).name if args.out_dir else "osrt-v7-rlvr-gspo"
+        wandb_run = wandb.init(project="osrt", name=wb_name, config=vars(args))
 
     t0 = time.time()
     for step in range(start_step + 1, args.steps + 1):
