@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Download, Trash2 } from 'lucide-react';
+import { Download, RotateCcw, Trash2 } from 'lucide-react';
 import type {
   ChatMessage,
   ChatThread,
@@ -10,7 +10,7 @@ import type {
 } from '../types';
 import { abortActiveStream, streamSse } from '../api';
 import { applyChatSseEvent } from '../streamReducers';
-import { CHAT_PROBE_PRESETS } from '../presets';
+import { CHAT_PROBE_PRESETS, DEFAULT_CHAT_SYSTEM_PROMPT } from '../presets';
 import { deriveThreadTitle } from '../storage';
 import { formatModelBadge } from '../format';
 import { ChatComposer } from '../components/ChatComposer';
@@ -37,6 +37,54 @@ function buildApiMessages(systemPrompt: string, messages: ChatMessage[]): Array<
     }
   }
   return payload;
+}
+
+function InlineSystemPromptEditor({
+  value,
+  rows,
+  compact = false,
+  onChange,
+}: {
+  value: string;
+  rows: number;
+  compact?: boolean;
+  onChange: (next: string) => void;
+}) {
+  const isCustom = value !== DEFAULT_CHAT_SYSTEM_PROMPT;
+  return (
+    <div
+      className={`${compact ? 'rounded-xl' : 'rounded-2xl'} border border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] p-3`}
+    >
+      <div className="mb-1.5 flex items-center justify-between gap-2">
+        <span
+          className={
+            compact
+              ? 'text-[11px] font-medium text-[var(--text-muted)] uppercase'
+              : 'text-xs font-medium text-[var(--text-secondary)]'
+          }
+        >
+          System prompt
+        </span>
+        {isCustom ? (
+          <button
+            type="button"
+            onClick={() => onChange(DEFAULT_CHAT_SYSTEM_PROMPT)}
+            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+          >
+            <RotateCcw className="h-3 w-3" />
+            <span>Reset default</span>
+          </button>
+        ) : null}
+      </div>
+      <textarea
+        rows={rows}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="Optional system instruction for Chat…"
+        className="w-full resize-y bg-transparent text-xs leading-relaxed text-[var(--text-primary)] outline-none"
+      />
+    </div>
+  );
 }
 
 export function ChatView({
@@ -221,19 +269,13 @@ export function ChatView({
           </div>
 
           {systemOpen ? (
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] p-3">
-              <div className="mb-1.5 text-xs font-medium text-[var(--text-secondary)]">
-                System prompt
-              </div>
-              <textarea
-                rows={3}
-                value={thread.system_prompt}
-                onChange={(e) =>
-                  onUpdateThread((prev) => ({ ...prev, system_prompt: e.target.value }))
-                }
-                className="w-full resize-none bg-transparent text-xs leading-relaxed text-[var(--text-primary)] outline-none"
-              />
-            </div>
+            <InlineSystemPromptEditor
+              value={thread.system_prompt}
+              rows={5}
+              onChange={(system_prompt) =>
+                onUpdateThread((prev) => ({ ...prev, system_prompt }))
+              }
+            />
           ) : null}
 
           <ChatComposer
@@ -297,19 +339,14 @@ export function ChatView({
 
       {systemOpen ? (
         <div className="mx-auto w-full max-w-3xl px-4 pb-2">
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] p-3">
-            <div className="mb-1 text-[11px] font-medium text-[var(--text-muted)] uppercase">
-              System prompt
-            </div>
-            <textarea
-              rows={2}
-              value={thread.system_prompt}
-              onChange={(e) =>
-                onUpdateThread((prev) => ({ ...prev, system_prompt: e.target.value }))
-              }
-              className="w-full resize-y bg-transparent text-xs leading-relaxed text-[var(--text-primary)] outline-none"
-            />
-          </div>
+          <InlineSystemPromptEditor
+            value={thread.system_prompt}
+            rows={4}
+            compact
+            onChange={(system_prompt) =>
+              onUpdateThread((prev) => ({ ...prev, system_prompt }))
+            }
+          />
         </div>
       ) : null}
 

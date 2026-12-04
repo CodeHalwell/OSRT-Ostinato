@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
-import { Loader2, Pin, Play, Square, Trash2 } from 'lucide-react';
+import { Loader2, Pin, Play, RotateCcw, Square, Trash2 } from 'lucide-react';
 import type {
   CheckpointInfo,
   EngineTelemetry,
@@ -10,7 +10,7 @@ import type {
 } from '../types';
 import { abortActiveStream, streamSse } from '../api';
 import { applyLabDepthEvent } from '../streamReducers';
-import { LAB_PROMPT_PRESETS } from '../presets';
+import { DEFAULT_CHAT_SYSTEM_PROMPT, LAB_PROMPT_PRESETS } from '../presets';
 import { formatDurationMs, formatModelBadge, formatQuantLabel } from '../format';
 import { MarkdownView } from '../components/MarkdownView';
 import { ThinkingBlock } from '../components/ThinkingBlock';
@@ -66,6 +66,47 @@ function DepthResultCard({ run }: { run: LoopDepthRun }) {
   );
 }
 
+function formatSystemToggleLabel(showSystem: boolean, systemPrompt: string): string {
+  if (showSystem) return 'Hide system';
+  return systemPrompt.trim() ? 'System prompt' : '+ System prompt';
+}
+
+function LabSystemPromptPanel({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (next: string) => void;
+}) {
+  const isCustom = value !== DEFAULT_CHAT_SYSTEM_PROMPT;
+  return (
+    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] p-3">
+      <div className="mb-1.5 flex items-center justify-between gap-2">
+        <span className="text-[11px] font-medium text-[var(--text-muted)] uppercase">
+          System prompt
+        </span>
+        {isCustom ? (
+          <button
+            type="button"
+            onClick={() => onChange(DEFAULT_CHAT_SYSTEM_PROMPT)}
+            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+          >
+            <RotateCcw className="h-3 w-3" />
+            <span>Reset default</span>
+          </button>
+        ) : null}
+      </div>
+      <textarea
+        rows={5}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="Optional system prompt…"
+        className="w-full resize-y bg-transparent text-xs leading-relaxed text-[var(--text-primary)] outline-none"
+      />
+    </div>
+  );
+}
+
 export function LabAndEvalsView({
   status,
   checkpoints,
@@ -73,7 +114,7 @@ export function LabAndEvalsView({
   onUpdateTelemetry,
 }: LabAndEvalsViewProps) {
   const [prompt, setPrompt] = useState(LAB_PROMPT_PRESETS[0].prompt);
-  const [systemPrompt, setSystemPrompt] = useState('');
+  const [systemPrompt, setSystemPrompt] = useState(DEFAULT_CHAT_SYSTEM_PROMPT);
   const [showSystem, setShowSystem] = useState(false);
   const [selectedDepths, setSelectedDepths] = useState<number[]>([1, 2, 4, 6]);
   const [runs, setRuns] = useState<LoopDepthRun[]>([]);
@@ -241,13 +282,7 @@ export function LabAndEvalsView({
             />
 
             {showSystem ? (
-              <textarea
-                rows={2}
-                value={systemPrompt}
-                onChange={(e) => setSystemPrompt(e.target.value)}
-                placeholder="Optional system prompt…"
-                className="w-full resize-y rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-              />
+              <LabSystemPromptPanel value={systemPrompt} onChange={setSystemPrompt} />
             ) : null}
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-3">
@@ -274,9 +309,13 @@ export function LabAndEvalsView({
                 <button
                   type="button"
                   onClick={() => setShowSystem((v) => !v)}
-                  className="ml-1 rounded-lg px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                  className={`ml-1 rounded-lg px-2 py-1 text-xs transition-colors ${
+                    showSystem
+                      ? 'bg-[var(--bg-surface-hover)] text-[var(--text-primary)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
+                  }`}
                 >
-                  {showSystem ? 'Hide system' : '+ System prompt'}
+                  {formatSystemToggleLabel(showSystem, systemPrompt)}
                 </button>
               </div>
 

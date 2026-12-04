@@ -13,9 +13,14 @@ from typing import Any, Callable, Iterator
 
 from fastapi.testclient import TestClient
 
-from osrt.agent_harness_eval import BUCKETS
+from osrt.agent_harness_eval import (
+    BUCKETS,
+    DEFAULT_SYSTEM_PROMPT,
+    build_default_tasks,
+)
 from osrt.serving import GenerationResult
 from osrt.workbench_api import (
+    PRODUCTION_AGENT_SYSTEM_PROMPT,
     WorkbenchEngineManager,
     create_workbench_app,
 )
@@ -848,3 +853,60 @@ def test_stream_turn_runs_on_engine_executor_thread(tmp_path: Path) -> None:
     assert events[-1][0] == "done"
     assert created[0].calls[-1]["thread_name"].startswith("fake-osrt")
 
+
+def test_sandbox_presets_use_production_prompt_and_preserve_boundaries(
+    tmp_path: Path,
+) -> None:
+    client, _mgr, created = make_test_client(
+        tmp_path, lambda _m, _t, _l: ["<|answer|>ok<|/answer|>"]
+    )
+
+    presets = {
+        p["id"]: p for p in client.get("/api/sandbox/presets").json()["presets"]
+    }
+    expected_noisy = next(
+        t.system_prompt
+        for t in build_default_tasks()
+        if t.task_id == "noisy_03_read_pyproject_under_7k"
+    )
+    for preset_id, preset in presets.items():
+        if preset_id == "noisy_8k_distractor":
+            assert preset["system_prompt"] == expected_noisy
+            assert preset["system_prompt"] != PRODUCTION_AGENT_SYSTEM_PROMPT
+        else:
+            assert preset["system_prompt"] == PRODUCTION_AGENT_SYSTEM_PROMPT
+
+    blank_sess = client.post("/api/sandbox/sessions", json={}).json()
+    assert blank_sess["system_prompt"] == PRODUCTION_AGENT_SYSTEM_PROMPT
+    client.delete(f"/api/sandbox/sessions/{blank_sess['session_id']}")
+
+    noisy_sess = client.post(
+        "/api/sandbox/sessions", json={"preset_id": "noisy_8k_distractor"}
+    ).json()
+    assert noisy_sess["system_prompt"] == expected_noisy
+    client.delete(f"/api/sandbox/sessions/{noisy_sess['session_id']}")
+
+    assert DEFAULT_SYSTEM_PROMPT != PRODUCTION_AGENT_SYSTEM_PROMPT
+    assert DEFAULT_SYSTEM_PROMPT.startswith(
+        "You are a concise coding assistant operating inside a local repository "
+        "workspace."
+    )
+    assert build_default_tasks()[0].system_prompt == DEFAULT_SYSTEM_PROMPT
+
+    chat_resp = client.post(
+        "/api/chat/stream",
+        json={"messages": [{"role": "user", "content": "ping"}]},
+    )
+    assert chat_resp.status_code == 200
+    assert created[0].calls[-1]["messages"] == [{"role": "user", "content": "ping"}]
+
+    oai_resp = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "osrt-ostinato-v7",
+            "messages": [{"role": "user", "content": "ping"}],
+            "stream": False,
+        },
+    )
+    assert oai_resp.status_code == 200
+    assert created[0].calls[-1]["messages"] == [{"role": "user", "content": "ping"}]

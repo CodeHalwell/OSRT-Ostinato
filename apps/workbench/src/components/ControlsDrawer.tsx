@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import { Cpu, ShieldAlert, Trash2, X } from 'lucide-react';
+import { Cpu, RotateCcw, ShieldAlert, Trash2, X } from 'lucide-react';
 import type { EngineTelemetry, InferenceSettings, StatusResponse } from '../types';
 import { formatContextLabel, formatKvLabel, formatQuantLabel } from '../format';
+import { DEFAULT_CHAT_SYSTEM_PROMPT } from '../presets';
 
 interface ControlsDrawerProps {
   open: boolean;
@@ -244,11 +245,23 @@ export function ControlsDrawer({
         </section>
 
         <section className="space-y-1.5 border-t border-[var(--border-subtle)] pt-4">
-          <label className="block text-xs font-medium text-[var(--text-secondary)]">
-            Chat System Prompt
-          </label>
+          <div className="flex items-center justify-between gap-2">
+            <label className="block text-xs font-medium text-[var(--text-secondary)]">
+              Chat System Prompt
+            </label>
+            {systemPrompt !== DEFAULT_CHAT_SYSTEM_PROMPT ? (
+              <button
+                type="button"
+                onClick={() => onChangeSystemPrompt(DEFAULT_CHAT_SYSTEM_PROMPT)}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>Reset default</span>
+              </button>
+            ) : null}
+          </div>
           <textarea
-            rows={4}
+            rows={6}
             value={systemPrompt}
             onChange={(e) => onChangeSystemPrompt(e.target.value)}
             placeholder="Optional system instruction for Chat…"

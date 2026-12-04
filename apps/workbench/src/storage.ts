@@ -1,5 +1,12 @@
 import type { ChatThread, InferenceSettings, ThemeMode } from './types';
-import { DEFAULT_CHAT_SYSTEM_PROMPT } from './presets';
+import { DEFAULT_CHAT_SYSTEM_PROMPT, LEGACY_CHAT_SYSTEM_PROMPTS } from './presets';
+
+const LEGACY_SYSTEM_PROMPT_SET = new Set(LEGACY_CHAT_SYSTEM_PROMPTS);
+
+function upgradeLegacySystemPrompt(value: unknown): string {
+  if (typeof value !== 'string') return DEFAULT_CHAT_SYSTEM_PROMPT;
+  return LEGACY_SYSTEM_PROMPT_SET.has(value.trim()) ? DEFAULT_CHAT_SYSTEM_PROMPT : value;
+}
 
 const KEYS = {
   theme: 'osrt_workbench_theme',
@@ -55,7 +62,11 @@ export function loadChatThreads(): ChatThread[] {
     const raw = localStorage.getItem(KEYS.threads);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as ChatThread[];
-    return Array.isArray(parsed) ? parsed.slice(0, 40) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.slice(0, 40).map((thread) => ({
+      ...thread,
+      system_prompt: upgradeLegacySystemPrompt(thread.system_prompt),
+    }));
   } catch {
     return [];
   }
