@@ -892,12 +892,9 @@ class OSRTMLXEngine:
         """Convert an in-memory PyTorch OSRT state_dict directly to MLX arrays."""
         import torch
 
-        # PyTorch nn.RMSNorm(eps=None) uses finfo(dtype).eps
-        rms_eps = (
-            float(torch.finfo(torch.bfloat16).eps)
-            if dtype == mx.bfloat16
-            else (float(torch.finfo(torch.float16).eps) if dtype == mx.float16 else float(torch.finfo(torch.float32).eps))
-        )
+        # PyTorch nn.RMSNorm(eps=None) under amp autocast runs in fp32 (eps ~ 1e-7..1e-6);
+        # using finfo(bfloat16).eps (= 0.0078) severely distorts 18 recursive norms!
+        rms_eps = 1e-6
 
         def _t(key: str, target_dtype: mx.Dtype = dtype) -> mx.array:
             ten = state_dict[key].detach().cpu()

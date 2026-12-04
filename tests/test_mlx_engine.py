@@ -90,6 +90,16 @@ def test_mlx_single_latent_exact_parity_with_pytorch_prefill_and_decode() -> Non
         max_diff = float((pt_l - mx_l).abs().max().item())
         assert max_diff < 2e-3, f"Step {i} max logit diff={max_diff:.5f}"
 
+    # Also verify bfloat16 matches PyTorch top-1 without rms_eps distortion
+    mlx_bf16 = OSRTMLXEngine.from_torch_state_dict(
+        cfg, pt_model.state_dict(), dtype=mx.bfloat16, quant_bits=0, max_rope_len=128,
+    )
+    assert mlx_bf16.rms_eps <= 1e-5
+    c_bf = mlx_bf16.make_cache(batch_size=1)
+    lg_bf = mlx_bf16.step(mx.array([prompt], dtype=mx.int32), c_bf)
+    mx.eval(lg_bf)
+    assert int(mx.argmax(lg_bf[0]).item()) == pt_tokens[0]
+
 
 def test_mlx_splitk_long_decode_and_int8_latent_cache_parity() -> None:
     """Verify Split-K Metal path (L=280 > 256) and INT8 latent quantisation."""

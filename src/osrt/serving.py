@@ -150,6 +150,9 @@ class OSRTUnifiedEngine:
             int(self.tokenizer.eos_token_id),
             int(self.tokenizer.convert_tokens_to_ids(END_TURN)),
         }
+        eot_base = self.tokenizer.convert_tokens_to_ids("<|endoftext|>")
+        if isinstance(eot_base, int) and eot_base >= 0:
+            self.stop_ids.add(eot_base)
 
         self._mlx_engine = None
         self._pt_model = None
