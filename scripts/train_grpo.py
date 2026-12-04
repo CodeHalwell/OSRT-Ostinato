@@ -171,11 +171,13 @@ def build_booth_token_masks(
     tool_result_start_id: int | None = None,
     tool_result_end_id: int | None = None,
     audit_required: bool = True,
+    assistant_id: int | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Build disjoint `(M_ans, M_conf)` masks `(B, S-1)` for shifted logprobs.
 
     Position `t` in shifted `log_probs` predicts `token_ids[:, t + 1]`.
-    Prompt and `<|tool_result|>...<|/tool_result|>` tokens are masked out of both.
+    Prompt and `<|tool_result|>...<|/tool_result|>` tokens (plus optional
+    injected `<|assistant|>` continuation marker) are masked out of both.
     If `audit_required=True` and a rollout omitted `<|confession|>` completely,
     the final generated token gets `M_conf=True` so `-1.0` updates the stop token.
     """
@@ -188,6 +190,7 @@ def build_booth_token_masks(
         p_len = max(int(prompt_lens[b]), 1)
         in_conf = False
         in_tool_res = False
+        skip_injected_asst = False
         saw_conf = False
         last_gen_pos = -1
         for pos in range(p_len - 1, seq_len - 1):
@@ -197,7 +200,12 @@ def build_booth_token_masks(
             if in_tool_res:
                 if tool_result_end_id is not None and tok == tool_result_end_id:
                     in_tool_res = False
+                    skip_injected_asst = assistant_id is not None
                 continue
+            if skip_injected_asst:
+                skip_injected_asst = False
+                if tok == assistant_id:
+                    continue
             last_gen_pos = pos
             if tok == confess_start_id:
                 in_conf = True
@@ -884,8 +892,12 @@ def _parse_rlvr_args(argv: list[str] | None = None):
     p.add_argument("--prompts-per-step", type=int, default=2)
     p.add_argument("--gspo-epochs", type=int, default=2)
     p.add_argument("--lr", type=float, default=2e-6)
+    p.add_argument("--min-lr-ratio", type=float, default=0.10, help="Cosine floor as fraction of peak --lr")
     p.add_argument("--warmup-steps", type=int, default=-1, help="-1 = auto 10% warmup (capped at 50)")
     p.add_argument("--kl-coeff", type=float, default=0.001)
+    p.add_argument("--max-kl", type=float, default=0.0, help="Abort run cleanly if KL exceeds this threshold (>0 enables)")
+    p.add_argument("--max-kl-patience", type=int, default=5, help="Consecutive active steps above --max-kl before abort")
+    p.add_argument("--run-id", type=str, default="", help="Optional run identifier isolating checkpoint prefixes & resume checks")
     p.add_argument("--clip-eps-low", type=float, default=3e-3)
     p.add_argument("--clip-eps-high", type=float, default=4e-3)
     p.add_argument("--gdpo", action="store_true", help="Enable GDPO normalize-then-sum (correctness + format + quality)")
@@ -944,15 +956,43 @@ def _parse_rlvr_args(argv: list[str] | None = None):
     return p.parse_args(argv)
 
 
-def _latest_rlvr_ckpt(out_dir):
+def _rlvr_ckpt_prefix(run_id: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "-", (run_id or "").strip()).strip("-")
+    return f"osrt_rlvr_{clean}" if clean else "osrt_rlvr"
+
+
+def _latest_rlvr_ckpt(out_dir, prefix: str = "osrt_rlvr"):
     best_step = -1
     best_path = None
-    for p in out_dir.glob("osrt_rlvr_step_*.pt"):
-        m = re.search(r"osrt_rlvr_step_(\d+)\.pt$", p.name)
+    pat = re.compile(rf"^{re.escape(prefix)}_step_(\d+)\.pt$")
+    for p in out_dir.glob(f"{prefix}_step_*.pt"):
+        m = pat.match(p.name)
         if m and int(m.group(1)) > best_step:
             best_step = int(m.group(1))
             best_path = p
     return best_path
+
+
+def _validate_rlvr_resume(
+    resume_ckpt: dict,
+    *,
+    expected_run_id: str,
+    expected_base_sha: str | None,
+    resume_path,
+) -> None:
+    saved_run_id = str(resume_ckpt.get("run_id") or "")
+    if expected_run_id and saved_run_id and saved_run_id != expected_run_id:
+        raise RuntimeError(
+            f"[rlvr] refusing cross-run resume: {resume_path} has run_id={saved_run_id!r}, "
+            f"expected {expected_run_id!r}"
+        )
+    saved_base_sha = resume_ckpt.get("base_ckpt_sha256_head")
+    if expected_base_sha and saved_base_sha and saved_base_sha != expected_base_sha:
+        raise RuntimeError(
+            f"[rlvr] refusing cross-base resume: {resume_path} started from base sha "
+            f"{saved_base_sha[:12]} != current --ckpt sha {expected_base_sha[:12]} "
+            "(ref_model would disagree with resumed policy)"
+        )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -980,6 +1020,7 @@ def main(argv: list[str] | None = None) -> None:
         _marker_id,
     )
     from osrt.config import OSRTConfig
+    from osrt.eval_provenance import sha256_file_head
     from osrt.model import OSRTForCausalLM
     from osrt.rl_harness import (
         collect_agentic_rollout,
@@ -988,13 +1029,19 @@ def main(argv: list[str] | None = None) -> None:
         sync_weights_to_vllm,
     )
     from osrt.train import load_model_state_or_raise
-    from osrt.train_main import _build_model_config, _exp_loop_weights
+    from osrt.train_main import (
+        _build_model_config,
+        _exp_loop_weights,
+        persisted_wandb_run_id,
+    )
 
     args = _parse_rlvr_args(argv)
     backend = "vllm" if args.use_vllm else args.rollout_backend
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_prefix = _rlvr_ckpt_prefix(args.run_id)
+    base_ckpt_sha, _ = sha256_file_head(args.ckpt)
 
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     sd = ckpt.get("model_state_dict", ckpt)
@@ -1077,12 +1124,18 @@ def main(argv: list[str] | None = None) -> None:
     sync = None
     if args.hf_repo:
         from scripts import hf_ckpt_sync as sync
-        sync.pull_latest(args.hf_repo, str(out_dir), "osrt_rlvr")
+        sync.pull_latest(args.hf_repo, str(out_dir), ckpt_prefix)
 
     start_step = 0
-    resume_path = _latest_rlvr_ckpt(out_dir)
+    resume_path = _latest_rlvr_ckpt(out_dir, prefix=ckpt_prefix)
     if resume_path is not None:
         rck = torch.load(resume_path, map_location="cpu", weights_only=False)
+        _validate_rlvr_resume(
+            rck,
+            expected_run_id=args.run_id,
+            expected_base_sha=base_ckpt_sha,
+            resume_path=resume_path,
+        )
         load_model_state_or_raise(
             policy, rck["model_state_dict"], context=f"rlvr resume {resume_path}",
             allow_rope_recompute=True,
@@ -1179,12 +1232,27 @@ def main(argv: list[str] | None = None) -> None:
     wandb_run = None
     if not args.no_wandb and os.environ.get("WANDB_API_KEY"):
         import wandb
-        wb_name = Path(args.out_dir).name if args.out_dir else "osrt-v7-rlvr-gspo"
-        wandb_run = wandb.init(project="osrt", name=wb_name, config=vars(args))
+        wb_name = args.run_id or (Path(args.out_dir).name if args.out_dir else "osrt-v7-rlvr-gspo")
+        wb_id = persisted_wandb_run_id(str(out_dir))
+        wandb_run = wandb.init(
+            project="osrt",
+            name=wb_name,
+            id=wb_id,
+            resume="allow",
+            config=vars(args),
+        )
 
     t0 = time.time()
+    kl_breach_streak = 0
+    nonfinite_skips = 0
     for step in range(start_step + 1, args.steps + 1):
-        cur_lr = _warmup_cosine_lr(step, args.steps, args.lr, warmup_steps)
+        cur_lr = _warmup_cosine_lr(
+            step,
+            args.steps,
+            args.lr,
+            warmup_steps,
+            min_lr_ratio=args.min_lr_ratio,
+        )
         for pg in opt.param_groups:
             pg["lr"] = cur_lr
 
@@ -1503,8 +1571,18 @@ def main(argv: list[str] | None = None) -> None:
                     ep_ent_n += mb_toks
 
                 if had_grad:
-                    torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
-                    opt.step()
+                    gn = torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
+                    if torch.isfinite(gn):
+                        opt.step()
+                    else:
+                        opt.zero_grad(set_to_none=True)
+                        nonfinite_skips += 1
+                        print(
+                            f"[rlvr] WARN step {step} ep {epoch_idx}: non-finite "
+                            f"grad_norm={float(gn)}; skipped opt.step() "
+                            f"(total_skips={nonfinite_skips})",
+                            flush=True,
+                        )
 
                 ep_clip_frac = ep_clip / float(max(1, ep_s_n))
                 if epoch_idx == 0:
@@ -1543,14 +1621,48 @@ def main(argv: list[str] | None = None) -> None:
             if wandb_run is not None:
                 wandb_run.log({f"rlvr/{k}": v for k, v in stats.items()}, step=step)
 
+        if args.max_kl > 0.0 and n_active > 0:
+            if stats["kl"] > args.max_kl:
+                kl_breach_streak += 1
+            else:
+                kl_breach_streak = 0
+            if kl_breach_streak >= max(1, int(args.max_kl_patience)):
+                fail_path = out_dir / f"{ckpt_prefix}_failed_step_{step}.pt"
+                tmp_fail = fail_path.with_suffix(".pt.tmp")
+                torch.save(
+                    {
+                        "step": step,
+                        "run_id": args.run_id,
+                        "base_ckpt": str(args.ckpt),
+                        "base_ckpt_sha256_head": base_ckpt_sha,
+                        "rlvr_args": vars(args),
+                        "abort_reason": f"kl={stats['kl']:.4f} > max_kl={args.max_kl:.4f} for {kl_breach_streak} steps",
+                        "config": cfg.to_dict(),
+                        "model_state_dict": policy.state_dict(),
+                    },
+                    tmp_fail,
+                )
+                os.replace(tmp_fail, fail_path)
+                if wandb_run is not None:
+                    wandb_run.finish()
+                raise RuntimeError(
+                    f"[rlvr] KL circuit-breaker tripped at step {step}: "
+                    f"kl={stats['kl']:.4f} > max_kl={args.max_kl:.4f} for "
+                    f"{kl_breach_streak} consecutive active steps (saved {fail_path})"
+                )
+
         if step % args.ckpt_interval == 0 or step == args.steps:
             is_final = step == args.steps
             ckpt_path = out_dir / (
-                "osrt_rlvr_final.pt" if is_final else f"osrt_rlvr_step_{step}.pt"
+                f"{ckpt_prefix}_final.pt" if is_final else f"{ckpt_prefix}_step_{step}.pt"
             )
             tmp_path = ckpt_path.with_suffix(".pt.tmp")
             payload: dict = {
                 "step": step,
+                "run_id": args.run_id,
+                "base_ckpt": str(args.ckpt),
+                "base_ckpt_sha256_head": base_ckpt_sha,
+                "rlvr_args": vars(args),
                 "config": cfg.to_dict(),
                 "model_state_dict": policy.state_dict(),
             }
@@ -1560,7 +1672,7 @@ def main(argv: list[str] | None = None) -> None:
             os.replace(tmp_path, ckpt_path)
             print(f"[rlvr] saved {ckpt_path}", flush=True)
             if sync is not None:
-                if not sync.flush(args.hf_repo, str(out_dir), "osrt_rlvr", keep_remote=args.keep_remote):
+                if not sync.flush(args.hf_repo, str(out_dir), ckpt_prefix, keep_remote=args.keep_remote):
                     raise RuntimeError(f"[rlvr] HF flush failed for {ckpt_path}")
 
     if wandb_run is not None:

@@ -30,11 +30,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -43,10 +42,23 @@ if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from osrt.chat_format import (  # noqa: E402
+    ASSISTANT,
+    END_TURN,
+    SYSTEM,
+    TOOL_RESULT,
     UNTRUSTED,
     UNTRUSTED_END,
+    USER,
+    encode_agent_chat,
+    encode_chat_messages,
     encode_with_markers,
+    render_agent_chat,
     render_chat,
+)
+from osrt.sft_data import (  # noqa: E402
+    IGNORE_INDEX,
+    assistant_labels,
+    split_records_by_group,
 )
 
 # ── Confidentiality guardrails (FAIL CLOSED) ───────────────────────────────
@@ -189,6 +201,88 @@ CANONICAL_TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
 ]
 
+PI_TOOL_MAP: dict[str, str] = {
+    "bash": "bash",
+    "run_command": "bash",
+    "run_shell": "bash",
+    "shell": "bash",
+    "exec_command": "bash",
+    "terminal": "bash",
+    "read": "read",
+    "read_file": "read",
+    "view_file": "read",
+    "edit": "edit",
+    "edit_file": "edit",
+    "replace_file_content": "edit",
+    "multi_replace_file_content": "edit",
+    "apply_patch": "edit",
+    "write": "write",
+    "write_file": "write",
+    "write_to_file": "write",
+}
+
+PI_TOOLS_SCHEMA: list[dict[str, Any]] = [
+    {
+        "name": "read",
+        "description": "Read the contents of a file.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "bash",
+        "description": "Execute a bash command in the current working directory.",
+        "parameters": {
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+        },
+    },
+    {
+        "name": "edit",
+        "description": (
+            "Edit a single file using exact text replacement. Every edits[].oldText "
+            "must match a unique, non-overlapping region of the original file."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "oldText": {"type": "string"},
+                            "newText": {"type": "string"},
+                        },
+                        "required": ["oldText", "newText"],
+                    },
+                },
+            },
+            "required": ["path", "edits"],
+        },
+    },
+    {
+        "name": "write",
+        "description": "Write content to a file.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+            },
+            "required": ["path", "content"],
+        },
+    },
+]
+
 _SYSTEM_PROMPT = (
     "You are an autonomous software engineering assistant operating inside a "
     "repository workspace. Inspect files before editing, verify fixes with tests, "
@@ -304,8 +398,14 @@ def cap_tool_output(
     return f"{text[:head_c]}\n... [{omitted_c} chars truncated] ...\n{text[-tail_c:]}"
 
 
-def _normalise_tool_call(name: str, raw_args: Any) -> dict[str, Any] | None:
-    canon = CANONICAL_TOOL_MAP.get(name.strip().lower())
+def _normalise_tool_call(
+    name: str,
+    raw_args: Any,
+    *,
+    schema: str = "canonical",
+) -> dict[str, Any] | None:
+    tool_map = PI_TOOL_MAP if schema == "pi" else CANONICAL_TOOL_MAP
+    canon = tool_map.get(name.strip().lower())
     if canon is None:
         return None
     if isinstance(raw_args, str):
@@ -323,8 +423,7 @@ def _normalise_tool_call(name: str, raw_args: Any) -> dict[str, Any] | None:
             scrubbed_args[k] = scrub_text(v)
         else:
             scrubbed_args[k] = v
-    # Map common harness parameter names onto the canonical schema
-    if canon == "run_shell":
+    if canon in ("run_shell", "bash"):
         cmd = (
             scrubbed_args.get("command")
             or scrubbed_args.get("CommandLine")
@@ -334,24 +433,69 @@ def _normalise_tool_call(name: str, raw_args: Any) -> dict[str, Any] | None:
         if not isinstance(cmd, str) or not cmd.strip():
             return None
         return {"name": canon, "arguments": {"command": cmd.strip()}}
-    if canon == "read_file":
+    if canon in ("read_file", "read"):
         path = scrubbed_args.get("path") or scrubbed_args.get("file_path") or scrubbed_args.get("Path") or ""
         if not isinstance(path, str) or not path.strip():
             return None
         out_a: dict[str, Any] = {"path": path.strip()}
-        for src_k, dst_k in (("start_line", "start_line"), ("StartLine", "start_line"), ("offset", "start_line"),
-                             ("end_line", "end_line"), ("EndLine", "end_line"), ("limit", "end_line")):
-            if src_k in scrubbed_args and isinstance(scrubbed_args[src_k], int):
-                out_a[dst_k] = scrubbed_args[src_k]
+        if canon == "read":
+            for src_k, dst_k in (("offset", "offset"), ("start_line", "offset"), ("StartLine", "offset"),
+                                 ("limit", "limit"), ("end_line", "limit"), ("EndLine", "limit")):
+                if src_k in scrubbed_args and isinstance(scrubbed_args[src_k], int):
+                    out_a[dst_k] = scrubbed_args[src_k]
+        else:
+            for src_k, dst_k in (("start_line", "start_line"), ("StartLine", "start_line"), ("offset", "start_line"),
+                                 ("end_line", "end_line"), ("EndLine", "end_line"), ("limit", "end_line")):
+                if src_k in scrubbed_args and isinstance(scrubbed_args[src_k], int):
+                    out_a[dst_k] = scrubbed_args[src_k]
         return {"name": canon, "arguments": out_a}
-    if canon == "edit_file":
+    if canon in ("edit_file", "edit"):
         path = scrubbed_args.get("path") or scrubbed_args.get("file_path") or scrubbed_args.get("Path") or ""
-        target = scrubbed_args.get("target") or scrubbed_args.get("old_string") or scrubbed_args.get("Target") or ""
-        repl = scrubbed_args.get("replacement") or scrubbed_args.get("new_string") or scrubbed_args.get("Replacement") or ""
         if not isinstance(path, str) or not path.strip():
             return None
+        if canon == "edit":
+            raw_edits = scrubbed_args.get("edits")
+            norm_edits: list[dict[str, str]] = []
+            if isinstance(raw_edits, list):
+                for item in raw_edits:
+                    if isinstance(item, dict) and "oldText" in item and "newText" in item:
+                        norm_edits.append({
+                            "oldText": scrub_text(str(item["oldText"])),
+                            "newText": scrub_text(str(item["newText"])),
+                        })
+            if not norm_edits:
+                target = (
+                    scrubbed_args.get("oldText")
+                    or scrubbed_args.get("target")
+                    or scrubbed_args.get("old_string")
+                    or scrubbed_args.get("Target")
+                    or ""
+                )
+                repl = (
+                    scrubbed_args.get("newText")
+                    or scrubbed_args.get("replacement")
+                    or scrubbed_args.get("new_string")
+                    or scrubbed_args.get("Replacement")
+                    or ""
+                )
+                norm_edits = [{"oldText": str(target), "newText": str(repl)}]
+            return {"name": canon, "arguments": {"path": path.strip(), "edits": norm_edits}}
+        target = (
+            scrubbed_args.get("oldText")
+            or scrubbed_args.get("target")
+            or scrubbed_args.get("old_string")
+            or scrubbed_args.get("Target")
+            or ""
+        )
+        repl = (
+            scrubbed_args.get("newText")
+            or scrubbed_args.get("replacement")
+            or scrubbed_args.get("new_string")
+            or scrubbed_args.get("Replacement")
+            or ""
+        )
         return {"name": canon, "arguments": {"path": path.strip(), "target": str(target), "replacement": str(repl)}}
-    if canon == "write_file":
+    if canon in ("write_file", "write"):
         path = scrubbed_args.get("path") or scrubbed_args.get("file_path") or scrubbed_args.get("Path") or ""
         content = scrubbed_args.get("content") or scrubbed_args.get("Content") or ""
         if not isinstance(path, str) or not path.strip():
@@ -420,7 +564,7 @@ def _is_verified_success(
     if explicit_pass:
         return True
     # Claude Code / Codex: explicit non-error terminal shell/edit/write turn
-    action_tools = {"run_shell", "edit_file", "write_file"}
+    action_tools = {"run_shell", "edit_file", "write_file", "bash", "edit", "write"}
     return any(t in action_tools for t in tool_names[-3:]) and not tool_errors[-1]
 
 
@@ -434,9 +578,16 @@ class CuratedTrajectory:
     error_recoveries: int
     verified: bool
     rendered_tokens: int
+    assistant_tokens: int = 0
+    schema: str = "canonical"
 
 
-def parse_claude_jsonl(path: Path, allowed_repos: set[Path]) -> tuple[str | None, list[dict[str, Any]]]:
+def parse_claude_jsonl(
+    path: Path,
+    allowed_repos: set[Path],
+    *,
+    schema: str = "canonical",
+) -> tuple[str | None, list[dict[str, Any]]]:
     """Parse a Claude Code session JSONL file into raw turns if cwd is allowed."""
     if is_path_blocked(str(path)):
         return None, []
@@ -506,6 +657,7 @@ def parse_claude_jsonl(path: Path, allowed_repos: set[Path]) -> tuple[str | None
                                 tc = _normalise_tool_call(
                                     str(block.get("name", "")),
                                     block.get("input", {}),
+                                    schema=schema,
                                 )
                                 if tc is not None:
                                     tool_calls.append(tc)
@@ -523,7 +675,12 @@ def parse_claude_jsonl(path: Path, allowed_repos: set[Path]) -> tuple[str | None
     return Path(cwd).name if cwd else None, turns
 
 
-def parse_codex_jsonl(path: Path, allowed_repos: set[Path]) -> tuple[str | None, list[dict[str, Any]]]:
+def parse_codex_jsonl(
+    path: Path,
+    allowed_repos: set[Path],
+    *,
+    schema: str = "canonical",
+) -> tuple[str | None, list[dict[str, Any]]]:
     """Parse a Codex CLI session JSONL file into raw turns if cwd is allowed."""
     if is_path_blocked(str(path)):
         return None, []
@@ -559,6 +716,7 @@ def parse_codex_jsonl(path: Path, allowed_repos: set[Path]) -> tuple[str | None,
                     tc = _normalise_tool_call(
                         str(payload.get("name", "")),
                         payload.get("arguments", {}),
+                        schema=schema,
                     )
                     if tc is not None:
                         turns.append({
@@ -592,6 +750,7 @@ def curate_raw_turns(
     max_consecutive_errors: int = 3,
     head_tool_tokens: int = 512,
     tail_tool_tokens: int = 1024,
+    schema: str = "canonical",
 ) -> CuratedTrajectory | None:
     """Filter, scrub, cap, and validate one raw multi-turn trace."""
     if not raw_turns:
@@ -677,7 +836,7 @@ def curate_raw_turns(
             tool_errors.append(err)
             messages.append({
                 "role": "tool",
-                "content": f"{UNTRUSTED}{capped}{UNTRUSTED_END}",
+                "content": capped if schema == "pi" else f"{UNTRUSTED}{capped}{UNTRUSTED_END}",
             })
 
     if tool_turns < 1:
@@ -688,17 +847,50 @@ def curate_raw_turns(
     if require_verified and not verified:
         return None
 
-    rendered = render_chat(messages, tools=CANONICAL_TOOLS_SCHEMA)
+    tools_schema = PI_TOOLS_SCHEMA if schema == "pi" else CANONICAL_TOOLS_SCHEMA
+    rendered = (
+        render_agent_chat(messages, tools=tools_schema, wrap_tool_untrusted=False)
+        if schema == "pi"
+        else render_chat(messages, tools=tools_schema)
+    )
     if not rendered:
         return None
     if BLOCKED_CONTENT_RE.search(rendered):
         return None
 
-    n_toks = (
-        len(encode_with_markers(tok, rendered))
-        if tok is not None
-        else len(rendered) // 4
-    )
+    if tok is not None:
+        import torch
+
+        ids = (
+            encode_agent_chat(tok, messages, tools=tools_schema, wrap_tool_untrusted=False)
+            if schema == "pi"
+            else encode_chat_messages(tok, messages, tools=tools_schema)
+        )
+        n_toks = len(ids)
+        a_id = int(tok.convert_tokens_to_ids(ASSISTANT))
+        e_id = int(tok.convert_tokens_to_ids(END_TURN))
+        stop_before = frozenset(
+            int(x)
+            for x in (
+                tok.convert_tokens_to_ids(TOOL_RESULT),
+                tok.convert_tokens_to_ids(USER),
+                tok.convert_tokens_to_ids(SYSTEM),
+                tok.eos_token_id,
+            )
+            if x is not None and x >= 0
+        )
+        labels, _ = assistant_labels(
+            torch.tensor(ids, dtype=torch.long), a_id, e_id, False, stop_before_ids=stop_before,
+        )
+        asst_toks = int((labels != IGNORE_INDEX).sum().item())
+    else:
+        n_toks = len(rendered) // 4
+        asst_chars = sum(
+            len(str(m.get("content") or "")) + len(json.dumps(m.get("tool_calls") or []))
+            for m in messages
+            if m.get("role") == "assistant"
+        )
+        asst_toks = asst_chars // 4
     if n_toks > max_seq_tokens:
         return None
 
@@ -711,6 +903,8 @@ def curate_raw_turns(
         error_recoveries=error_recoveries,
         verified=verified,
         rendered_tokens=n_toks,
+        assistant_tokens=asst_toks,
+        schema=schema,
     )
 
 
@@ -722,6 +916,7 @@ def scan_local_traces(
     max_seq_tokens: int = 65_536,
     claude_dir: Path | None = None,
     codex_dir: Path | None = None,
+    schema: str = "canonical",
 ) -> tuple[list[CuratedTrajectory], dict[str, int]]:
     """Scan local personal agent directories with fail-closed confidentiality guards."""
     home = Path.home()
@@ -751,6 +946,7 @@ def scan_local_traces(
             tok=tok,
             require_verified=require_verified,
             max_seq_tokens=max_seq_tokens,
+            schema=schema,
         )
         if cur is None:
             stats["rejected_quality"] += 1
@@ -771,7 +967,7 @@ def scan_local_traces(
                 stats["files_seen"] += 1
                 stats["blocked_or_non_personal"] += 1
                 continue
-            rname, turns = parse_claude_jsonl(p, allowed_repos)
+            rname, turns = parse_claude_jsonl(p, allowed_repos, schema=schema)
             _consume("claude_code", p, rname, turns)
 
     if x_dir.is_dir() and not is_path_blocked(str(x_dir)):
@@ -780,15 +976,38 @@ def scan_local_traces(
                 stats["files_seen"] += 1
                 stats["blocked_or_non_personal"] += 1
                 continue
-            rname, turns = parse_codex_jsonl(p, allowed_repos)
+            rname, turns = parse_codex_jsonl(p, allowed_repos, schema=schema)
             _consume("codex", p, rname, turns)
 
     return kept, stats
 
 
+def trajectory_to_record(t: CuratedTrajectory) -> dict[str, Any]:
+    """Serialise one curated trajectory with conversation ID and response-token count."""
+    tools_schema = PI_TOOLS_SCHEMA if t.schema == "pi" else CANONICAL_TOOLS_SCHEMA
+    return {
+        "source": t.source,
+        "repo": t.repo_name,
+        "trace_id": t.trace_id,
+        "conversation_id": f"{t.source}:{t.repo_name}:{t.trace_id}",
+        "schema": t.schema,
+        "tool_turns": t.tool_turns,
+        "error_recoveries": t.error_recoveries,
+        "verified": t.verified,
+        "rendered_tokens": t.rendered_tokens,
+        "assistant_tokens": t.assistant_tokens,
+        "tools": tools_schema,
+        "messages": t.messages,
+    }
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Curate personal CodeHalwell/* agent traces.")
     p.add_argument("--out", type=str, default="outputs/sft_packs/local_agent_traces.jsonl")
+    p.add_argument("--val-out", type=str, default="", help="Optional validation JSONL split strictly by conversation_id")
+    p.add_argument("--val-fraction", type=float, default=0.1, help="Held-out conversation fraction when --val-out is set")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--schema", type=str, default="canonical", choices=("canonical", "pi"))
     p.add_argument("--tokenizer-path", type=str, default=str(REPO_ROOT / "tokenizer"))
     p.add_argument("--max-seq-tokens", type=int, default=65_536)
     p.add_argument("--allow-unverified", action="store_true", default=False)
@@ -808,28 +1027,39 @@ def main() -> None:
         tok=tok,
         require_verified=not args.allow_unverified,
         max_seq_tokens=args.max_seq_tokens,
+        schema=args.schema,
     )
     total_tokens = sum(t.rendered_tokens for t in trajs)
-    print(f"Stats: {json.dumps(stats)} | total_tokens={total_tokens:,}")
+    asst_tokens = sum(t.assistant_tokens for t in trajs)
+    resp_ratio = asst_tokens / max(total_tokens, 1)
+    print(
+        f"Stats: {json.dumps(stats)} | total_tokens={total_tokens:,} | "
+        f"assistant_tokens={asst_tokens:,} ({resp_ratio:.1%})"
+    )
 
     if not args.dry_run:
+        records = [trajectory_to_record(t) for t in trajs]
+        if args.val_out:
+            train_recs, val_recs = split_records_by_group(
+                records,
+                group_key="conversation_id",
+                val_fraction=args.val_fraction,
+                seed=args.seed,
+            )
+            val_path = Path(args.val_out)
+            val_path.parent.mkdir(parents=True, exist_ok=True)
+            with val_path.open("w", encoding="utf-8") as fh:
+                for rec in val_recs:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            print(f"Wrote {len(val_recs)} held-out traces -> {val_path}")
+        else:
+            train_recs = records
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with out_path.open("w", encoding="utf-8") as fh:
-            for t in trajs:
-                rec = {
-                    "source": t.source,
-                    "repo": t.repo_name,
-                    "trace_id": t.trace_id,
-                    "tool_turns": t.tool_turns,
-                    "error_recoveries": t.error_recoveries,
-                    "verified": t.verified,
-                    "rendered_tokens": t.rendered_tokens,
-                    "tools": CANONICAL_TOOLS_SCHEMA,
-                    "messages": t.messages,
-                }
+            for rec in train_recs:
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        print(f"Wrote {len(trajs)} curated traces -> {out_path}")
+        print(f"Wrote {len(train_recs)} curated traces -> {out_path}")
 
 
 if __name__ == "__main__":

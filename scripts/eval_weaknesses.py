@@ -44,11 +44,13 @@ from osrt.chat_format import (
     render_chat,
 )
 from osrt.config import OSRTConfig
+from osrt.eval_provenance import collect_eval_provenance
 from osrt.model import OSRTForCausalLM
 from osrt.presets import build_config
 from osrt.tokenizer_contract import validate_tokenizer_contract
 from osrt.train import load_model_state_or_raise
 
+EVAL_VERSION = "2.0"
 DEFAULT_HF_REPO = "HallD/OSRT-Ostinato-full-sft-40k"
 DEFAULT_CKPT_DIR = Path("./checkpoints/full_sft_40k")
 SLIM_FILENAME = "osrt_full_sft_40k_bf16.pt"
@@ -1116,7 +1118,23 @@ def run_suite(
         }
 
     runs = [_run_single_temp(t) for t in temps]
+    provenance = collect_eval_provenance(
+        ckpt_path,
+        "eval_weaknesses",
+        EVAL_VERSION,
+        settings={
+            "tokenizer_path": tokenizer_path,
+            "device": str(device),
+            "num_loops": num_loops,
+            "temperatures": temps,
+            "top_p": top_p,
+            "repetition_penalty": repetition_penalty,
+            "seed": seed,
+            "step": step,
+        },
+    )
     if len(runs) == 1:
+        runs[0]["provenance"] = provenance
         return runs[0]
 
     # Multi-temperature sampling robustness summary
@@ -1148,6 +1166,7 @@ def run_suite(
         "pass_all_temps": all_pass,
         "pass_any_temp": any_pass,
         "unstable_probes": flips,
+        "provenance": provenance,
         "runs": runs,
     }
 
@@ -1179,10 +1198,19 @@ def regrade_report(report_path: Path) -> dict[str, Any]:
         )
         return run_obj
 
+    regrade_prov = collect_eval_provenance(
+        data.get("checkpoint"),
+        "eval_weaknesses_regrade",
+        EVAL_VERSION,
+        settings={"source_report": str(report_path)},
+    )
     if "runs" in data:
         data["runs"] = [_regrade_single(r) for r in data["runs"]]
+        data["regraded_provenance"] = regrade_prov
         return data
-    return _regrade_single(data)
+    out = _regrade_single(data)
+    out["regraded_provenance"] = regrade_prov
+    return out
 
 
 def main() -> None:

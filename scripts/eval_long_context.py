@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import random
 import re
 import sys
@@ -36,9 +35,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from osrt.eval_provenance import collect_eval_provenance  # noqa: E402
 from osrt.model import OSRTForCausalLM  # noqa: E402
 from osrt.train import load_model_state_or_raise  # noqa: E402
 from osrt.train_main import _build_model_config, _exp_loop_weights  # noqa: E402
+
+EVAL_VERSION = "2.0"
 
 _FILLER_SENTENCES = (
     "The grass is green. The sky is blue. The sun is yellow. Here we go. There and back again.",
@@ -301,7 +303,32 @@ def main() -> None:
     depths = [float(x.strip()) for x in args.depths.split(",") if x.strip()]
     n_per = max(1, int(args.n_per_task))
 
-    summary: dict[str, Any] = {"ckpt": args.ckpt, "n_per_task": n_per, "lengths": {}}
+    summary: dict[str, Any] = {
+        "ckpt": args.ckpt,
+        "n_per_task": n_per,
+        "provenance": collect_eval_provenance(
+            args.ckpt,
+            "eval_long_context",
+            EVAL_VERSION,
+            settings={
+                "tokenizer_path": args.tokenizer_path,
+                "lengths": lengths,
+                "depths": depths,
+                "n_per_task": n_per,
+                "chat_format": bool(args.chat_format),
+                "max_pos": int(cfg.max_position_embeddings),
+                "rope_theta": float(cfg.rope_theta),
+                "rope_scaling": cfg.rope_scaling,
+                "loop_sliding_window": cfg.loop_sliding_window,
+                "kv_quant": args.kv_quant,
+                "last_loop_kv": bool(args.last_loop_kv),
+                "max_new_tokens": int(args.max_new_tokens),
+                "longwriter_tokens": int(args.longwriter_tokens),
+                "seed": int(args.seed),
+            },
+        ),
+        "lengths": {},
+    }
     for length in lengths:
         samples: list[RulerSample] = []
         if n_per == 1:
