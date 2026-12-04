@@ -828,6 +828,7 @@ def run_soup(
     import torch
 
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    os.environ["HF_HUB_DISABLE_XET"] = "1"
     local_dir = "/tmp/soup_work"
     os.makedirs(local_dir, exist_ok=True)
     cmd = [
@@ -911,6 +912,7 @@ def run_eval_long_ctx(
     from huggingface_hub import HfApi, hf_hub_download
 
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    os.environ["HF_HUB_DISABLE_XET"] = "1"
     ckpt_path = hf_hub_download(
         init_hf_repo, init_hf_file, local_dir="/root/eval_ckpt",
     )
@@ -1188,6 +1190,7 @@ def run_qat(
     from huggingface_hub import HfApi, hf_hub_download
 
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    os.environ["HF_HUB_DISABLE_XET"] = "1"
     vol.reload()
     eff_group = group_size if group_size > 0 else (16 if mode == "nvfp4" else 64)
     target_repo = hf_repo or f"HallD/OSRT-Ostinato-v7-qat-{mode}"

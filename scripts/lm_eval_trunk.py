@@ -51,6 +51,8 @@ def evaluate(ckpt: str, tasks: str, limit: int, tag: str, num_fewshot: int | Non
     import os
     import time
 
+    os.environ["HF_HUB_DISABLE_XET"] = "1"
+
     sys.path.insert(0, "/root/src")
     from lm_eval import simple_evaluate
 
