@@ -45,7 +45,7 @@ export function ModelPickerPopover({
   const defaultCkpt = loaded?.ckpt_id ?? checkpoints.find((c) => c.recommended)?.id ?? checkpoints[0]?.id ?? '';
 
   const [ckptId, setCkptId] = useState(defaultCkpt);
-  const [quantBits, setQuantBits] = useState(loaded?.quant_bits ?? 4);
+  const [quantBits, setQuantBits] = useState(loaded?.quant_bits ?? 0);
   const [kvQuant, setKvQuant] = useState(normaliseKv(loaded?.kv_quant));
   const [maxLen, setMaxLen] = useState(loaded?.max_len ?? 16384);
   const [submitting, setSubmitting] = useState(false);

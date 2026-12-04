@@ -53,7 +53,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--quant-bits",
         type=int,
-        default=4,
+        default=0,
         choices=(0, 4, 8),
         help="MLX weight quantisation (0=BF16, 4=Q4, 8=Q8)",
     )
@@ -132,9 +132,10 @@ def main(argv: list[str] | None = None) -> None:
         initial = resolve_initial_checkpoint(args.ckpt, REPO_ROOT, discovered)
         if initial is not None:
             ckpt_path, ckpt_id = initial
+            quant_label = "BF16" if args.quant_bits == 0 else f"Q{args.quant_bits}"
             print(
                 f"[osrt-workbench] background load queued -> {ckpt_id} "
-                f"(backend={args.backend}, Q{args.quant_bits}, "
+                f"(backend={args.backend}, {quant_label}, "
                 f"kv={args.kv_quant or 'bf16'}, max_len={args.max_len})",
                 flush=True,
             )

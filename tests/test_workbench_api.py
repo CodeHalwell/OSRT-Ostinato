@@ -84,7 +84,7 @@ class FakeEngine:
         ckpt_path: str,
         responder: ResponderFn,
         backend: str = "mlx",
-        quant_bits: int = 4,
+        quant_bits: int = 0,
         kv_quant: str | None = None,
         max_len: int = 16_384,
         max_loops: int = 6,
@@ -257,7 +257,7 @@ def make_test_client(
             ckpt_path=kwargs["ckpt_path"],
             responder=responder,
             backend=kwargs.get("backend", "mlx"),
-            quant_bits=kwargs.get("quant_bits", 4),
+            quant_bits=kwargs.get("quant_bits", 0),
             kv_quant=kwargs.get("kv_quant"),
             max_len=kwargs.get("max_len", 16_384),
             default_num_loops=kwargs.get("default_num_loops"),
@@ -365,6 +365,7 @@ def test_async_background_model_load_polls_to_ready(tmp_path: Path) -> None:
         final_state = client.get("/api/status").json()
     assert final_state["state"] == "ready"
     assert final_state["model"]["ckpt_id"] == "star_v1/r2_final.pt"
+    assert final_state["model"]["quant_bits"] == 0
 
 
 def test_chat_stream_channels_and_tool_call_parsing(tmp_path: Path) -> None:
@@ -823,7 +824,7 @@ def test_serve_workbench_cli_and_checkpoint_resolution(tmp_path: Path) -> None:
     args = mod.build_arg_parser().parse_args(["--no-autoload", "--port", "8011"])
     assert args.no_autoload is True
     assert args.port == 8011
-    assert args.quant_bits == 4
+    assert args.quant_bits == 0
     assert args.max_len == 16_384
 
     seed_fake_checkpoints(tmp_path)
@@ -887,6 +888,11 @@ def test_sandbox_presets_use_production_prompt_and_preserve_boundaries(
     client.delete(f"/api/sandbox/sessions/{noisy_sess['session_id']}")
 
     assert DEFAULT_SYSTEM_PROMPT != PRODUCTION_AGENT_SYSTEM_PROMPT
+    prompt_lower = PRODUCTION_AGENT_SYSTEM_PROMPT.lower()
+    for banned in ("concise", "brief"):
+        assert banned not in prompt_lower
+    for required in ("`read`", "`bash`", "`edit`", "`write`", "<|untrusted|>"):
+        assert required in PRODUCTION_AGENT_SYSTEM_PROMPT
     assert DEFAULT_SYSTEM_PROMPT.startswith(
         "You are a concise coding assistant operating inside a local repository "
         "workspace."

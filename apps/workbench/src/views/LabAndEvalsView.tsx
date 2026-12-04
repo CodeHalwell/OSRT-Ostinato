@@ -217,7 +217,7 @@ export function LabAndEvalsView({
       id: `pin-${Date.now()}`,
       checkpoint_label: formatModelBadge(model ?? null, labelMap),
       ckpt_id: model?.ckpt_id ?? 'unknown',
-      quant_bits: model?.quant_bits ?? 4,
+      quant_bits: model?.quant_bits ?? 0,
       prompt: prompt.trim(),
       pinned_at: new Date().toLocaleTimeString(),
       results: runs.map((r) => ({ ...r })),
