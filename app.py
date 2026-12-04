@@ -1028,6 +1028,7 @@ def run_rlvr(
     max_total_tokens: int = 2560,
     ckpt_interval: int = 250,
     log_interval: int = 10,
+    keep_remote: int = 4,
 ) -> dict:
     """Track R: Optimised Dual-Span GSPO + GDPO + DAPO 5-Domain RLVR on Modal GPU."""
     import os
@@ -1067,7 +1068,7 @@ def run_rlvr(
         "--rollout-backend", rollout_backend,
         "--task-mix", task_mix,
         "--weights-only-final",
-        "--keep-remote", "1",
+        "--keep-remote", str(keep_remote),
     ]
     if gdpo:
         cmd.append("--gdpo")
@@ -1378,6 +1379,86 @@ def run_kd(
     }
 
 
+@app.function(
+    gpu=KD_GPU,
+    timeout=6 * 3600,
+    volumes={"/vol": vol},
+    secrets=[modal.Secret.from_name("hf-secret"),
+             modal.Secret.from_name("wandb-secret")],
+)
+def run_kd_chat(
+    init_hf_repo: str,
+    init_hf_file: str,
+    hf_repo: str = "HallD/OSRT-Ostinato-kd-chat-v2",
+    teacher_model: str = "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+    steps: int = 600,
+    qa_batch_size: int = 16,
+    qa_max_len: int = 512,
+    qa_micros: int = 2,
+    replay_seq_len: int = 4096,
+    replay_batch_size: int = 4,
+    replay_micros: int = 2,
+    peak_lr: float = 1.2e-5,
+    muon_lr: float = 3.5e-4,
+    ckpt_interval: int = 300,
+    log_interval: int = 10,
+    wandb_run_name: str = "osrt-v7-kd-chat-v2",
+) -> dict:
+    """Privileged-Context Chat-Format Exact-Vocab KD (SmolLM2-1.7B-Instruct +
+    frozen OSRT self-anchor replay)."""
+    import os
+    import subprocess
+    import sys
+
+    from huggingface_hub import HfApi, hf_hub_download
+
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = "/vol/inductor_cache"
+    vol.reload()
+    if hf_repo:
+        HfApi().create_repo(hf_repo, private=True, exist_ok=True)
+    ckpt_path = hf_hub_download(
+        init_hf_repo, init_hf_file, local_dir="/root/base_kd_chat",
+    )
+    out_dir = f"/vol/{hf_repo.split('/')[-1]}" if hf_repo else "/tmp/kd_chat_smoke"
+    os.makedirs(out_dir, exist_ok=True)
+    cmd = [
+        sys.executable,
+        "/root/scripts/train_kd_chat.py",
+        "--ckpt", ckpt_path,
+        "--tokenizer-path", "/root/tokenizer",
+        "--teacher-model", teacher_model,
+        "--out-dir", out_dir,
+        "--steps", str(steps),
+        "--qa-batch-size", str(qa_batch_size),
+        "--qa-max-len", str(qa_max_len),
+        "--qa-micros", str(qa_micros),
+        "--replay-seq-len", str(replay_seq_len),
+        "--replay-batch-size", str(replay_batch_size),
+        "--replay-micros", str(replay_micros),
+        "--peak-lr", str(peak_lr),
+        "--min-lr", str(peak_lr * 0.1),
+        "--muon-lr", str(muon_lr),
+        "--muon-min-lr", str(muon_lr * 0.1),
+        "--ckpt-interval", str(ckpt_interval),
+        "--log-interval", str(log_interval),
+        "--wandb-run-name", wandb_run_name,
+    ]
+    if hf_repo:
+        cmd.extend(["--hf-repo", hf_repo])
+    env = {**os.environ, "PYTHONPATH": "/root/src:/root"}
+    try:
+        subprocess.run(cmd, env=env, check=True)
+    finally:
+        vol.commit()
+    return {
+        "hf_repo": hf_repo,
+        "teacher_model": teacher_model,
+        "steps": steps,
+        "out_dir": out_dir,
+    }
+
+
 @app.local_entrypoint()
 def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          spawn: bool = False, sanity: bool = False, sanity_steps: int = 30,
@@ -1408,6 +1489,7 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          rlvr_gdpo: bool = True,
          rlvr_max_turn_tokens: int = 512, rlvr_max_total_tokens: int = 2560,
          rlvr_ckpt_interval: int = 250, rlvr_log_interval: int = 10,
+         rlvr_keep_remote: int = 4,
          vision_stage: str = "", vision_steps: int = 0,
          vision_grad_accum: int = 0, vision_ckpt_interval: int = 0,
          init_proj_repo: str = "", init_proj_file: str = "",
@@ -1421,6 +1503,14 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          kd_wsd_decay_frac: float = 0.15, kd_ckpt_interval: int = 250,
          kd_eval_interval: int = 250, kd_eval_steps: int = 20,
          kd_log_interval: int = 10, kd_wandb_name: str = "osrt-v7-kd-v1",
+         kd_chat_run: bool = False,
+         kd_chat_teacher: str = "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+         kd_chat_steps: int = 600, kd_chat_qa_bs: int = 16,
+         kd_chat_qa_max_len: int = 512, kd_chat_qa_micros: int = 2,
+         kd_chat_replay_bs: int = 4, kd_chat_replay_micros: int = 2,
+         kd_chat_peak_lr: float = 1.2e-5, kd_chat_muon_lr: float = 3.5e-4,
+         kd_chat_ckpt_interval: int = 300,
+         kd_chat_wandb_name: str = "osrt-v7-kd-chat-v2",
          micro_batch_scale: float = 1.0, wandb_run_id: str = "") -> None:
     """Stages: --stage-config <name> (long_ctx_32k/128k/256k, full_sft_v2/long),
     --eval-long-ctx, --rlvr-run, --vision-stage align|sft, --qat-mode q4|q2,
@@ -1461,6 +1551,25 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
             f"steps={kd_steps}, stop={kd_stop_step}, gpu={KD_GPU})"
         )
         return
+    if kd_chat_run:
+        target_repo = (
+            ""
+            if hf_repo.lower() == "none"
+            else (hf_repo or "HallD/OSRT-Ostinato-kd-chat-v2")
+        )
+        call = run_kd_chat.spawn(
+            init_hf_repo, init_hf_file, target_repo,
+            kd_chat_teacher, kd_chat_steps, kd_chat_qa_bs, kd_chat_qa_max_len,
+            kd_chat_qa_micros, 4096, kd_chat_replay_bs, kd_chat_replay_micros,
+            kd_chat_peak_lr, kd_chat_muon_lr, kd_chat_ckpt_interval,
+            10, kd_chat_wandb_name,
+        )
+        print(
+            f"spawned kd-chat: {call.object_id} — mirrors to {target_repo} "
+            f"(init={init_hf_repo}/{init_hf_file}, teacher={kd_chat_teacher}, "
+            f"steps={kd_chat_steps}, gpu={KD_GPU})"
+        )
+        return
     if rlvr_run:
         target_repo = (
             ""
@@ -1474,7 +1583,7 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
             rlvr_backend, rlvr_kv_quant, rlvr_task_mix, rlvr_dynamic_sampling,
             rlvr_kl_coeff, rlvr_clip_eps_low, rlvr_clip_eps_high, rlvr_gdpo,
             rlvr_max_turn_tokens, rlvr_max_total_tokens,
-            rlvr_ckpt_interval, rlvr_log_interval,
+            rlvr_ckpt_interval, rlvr_log_interval, rlvr_keep_remote,
         )
         print(
             f"spawned rlvr: {call.object_id} — mirrors to {target_repo} "
