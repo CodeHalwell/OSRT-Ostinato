@@ -31,10 +31,10 @@ Live `pi` testing on `osrt_soup_v4b_wiseft.pt` exposed a real train/serve contra
 For multi-turn agent episodes (`render_agent_chat` / `encode_agent_chat` in `src/osrt/chat_format.py`):
 ```text
 <|system|>{system_prompt}
-Available tools:
-[{"name": "read", ...}, {"name": "bash", ...}, {"name": "edit", ...}, {"name": "write", ...}]
 
-When calling a tool, emit <|tool_call|>{"name": "<tool_name>", "arguments": {...}}<|/tool_call|>.<|user|>{user_prompt}<|assistant|><|think|>{reasoning}<|/think|><|tool_call|>{"name": "read", "arguments": {"path": "pyproject.toml"}}<|/tool_call|><|tool_result|>{tool_output}<|/tool_result|><|assistant|>{final_answer}<|end_turn|>
+When calling a tool, emit <|tool_call|>{"name": "<tool_name>", "arguments": {...}}<|/tool_call|>.
+Available tools:
+[{"name": "read", ...}, {"name": "bash", ...}, {"name": "edit", ...}, {"name": "write", ...}]<|user|>{user_prompt}<|assistant|><|think|>{reasoning}<|/think|><|tool_call|>{"name": "read", "arguments": {"path": "pyproject.toml"}}<|/tool_call|><|tool_result|>{tool_output}<|/tool_result|><|assistant|>{final_answer}<|end_turn|>
 ```
 
 Key contract rules:

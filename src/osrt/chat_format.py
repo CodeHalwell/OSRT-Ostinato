@@ -175,12 +175,18 @@ CHAT_TEMPLATE: str = "".join([
 ])
 
 
-def _format_tool_calls(tool_calls: object) -> str | None:
+def _format_tool_calls(
+    tool_calls: object,
+    *,
+    decode_json_arguments: bool = False,
+) -> str | None:
     """Serialize assistant `tool_calls` into `<|tool_call|>...<|/tool_call|>`.
 
     Accepts OpenAI (`{"type": "function", "function": {"name": ..., "arguments": ...}}`)
     and flat (`{"name": ..., "arguments": ...}`) shapes. Returns "" when
-    `tool_calls` is None/empty, or None when malformed.
+    `tool_calls` is None/empty, or None when malformed. When
+    `decode_json_arguments=True`, OpenAI JSON-encoded string `arguments` are
+    decoded to objects matching `osrt.serving._normalize_openai_messages`.
     """
     if tool_calls is None:
         return ""
@@ -195,13 +201,22 @@ def _format_tool_calls(tool_calls: object) -> str | None:
         if not isinstance(name, str) or not name.strip():
             return None
         args = fn.get("arguments", {})
+        if decode_json_arguments and isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                args = {"raw": args}
         payload = {"name": name.strip(), "arguments": args}
         dumped = json.dumps(payload, ensure_ascii=False)
         parts.append(f"{TOOL_CALL}{dumped}{TOOL_CALL_END}")
     return "".join(parts)
 
 
-def _normalise(messages: object) -> list[tuple[str, str]] | None:
+def _normalise(
+    messages: object,
+    *,
+    decode_json_arguments: bool = False,
+) -> list[tuple[str, str]] | None:
     """(role, content) turns, or None when any message makes the row unusable."""
     if not isinstance(messages, (list, tuple)):
         return None
@@ -217,7 +232,10 @@ def _normalise(messages: object) -> list[tuple[str, str]] | None:
         raw_content = m.get("content")
         tc_str = ""
         if role == "assistant" and "tool_calls" in m and m["tool_calls"] is not None:
-            formatted = _format_tool_calls(m["tool_calls"])
+            formatted = _format_tool_calls(
+                m["tool_calls"],
+                decode_json_arguments=decode_json_arguments,
+            )
             if formatted is None:
                 return None
             tc_str = formatted
@@ -276,8 +294,9 @@ def _prepare_chat_turns(
     add_generation_prompt: bool = False,
     normalise_tools: bool = False,
     include_tool_hint: bool = False,
+    decode_json_arguments: bool = False,
 ) -> tuple[str | None, list[tuple[str, str]]] | None:
-    turns = _normalise(messages)
+    turns = _normalise(messages, decode_json_arguments=decode_json_arguments)
     if turns is None:
         return None
     system: str | None = None
@@ -287,23 +306,21 @@ def _prepare_chat_turns(
     if any(role == "system" for role, _ in turns):
         return None
     resolved_tools = normalise_openai_tools(tools) if normalise_tools else tools
-    has_tools = False
+    tblock: str | None = None
     if resolved_tools is not None:
         if isinstance(resolved_tools, str) and resolved_tools.strip():
-            has_tools = True
             tblock = f"Available tools:\n{resolved_tools.strip()}"
-            system = f"{system}\n{tblock}" if system is not None else tblock
         elif isinstance(resolved_tools, (list, tuple)) and len(resolved_tools) > 0:
-            has_tools = True
             dumped = json.dumps(list(resolved_tools), ensure_ascii=False)
             tblock = f"Available tools:\n{dumped}"
-            system = f"{system}\n{tblock}" if system is not None else tblock
-    if include_tool_hint and has_tools and (system is None or TOOL_CALL not in system):
+    if include_tool_hint and tblock is not None and (system is None or TOOL_CALL not in system):
         system = (
             f"{system}\n\n{TOOL_CALL_INSTRUCTION}"
             if system is not None
             else TOOL_CALL_INSTRUCTION
         )
+    if tblock is not None:
+        system = f"{system}\n{tblock}" if system is not None else tblock
     if not add_generation_prompt and turns and turns[-1][0] in ("user", "tool"):
         turns = turns[:-1]
     if not add_generation_prompt:
@@ -521,6 +538,7 @@ def render_agent_chat(
         add_generation_prompt=add_generation_prompt,
         normalise_tools=True,
         include_tool_hint=include_tool_hint,
+        decode_json_arguments=True,
     )
     if prepared is None:
         return ""
@@ -558,6 +576,7 @@ def encode_agent_chat(
         add_generation_prompt=add_generation_prompt,
         normalise_tools=True,
         include_tool_hint=include_tool_hint,
+        decode_json_arguments=True,
     )
     if prepared is None:
         return []

@@ -246,15 +246,27 @@ PI_TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
     {
         "name": "edit",
-        "description": "Edit a file by replacing exact text.",
+        "description": (
+            "Edit a single file using exact text replacement. Every edits[].oldText "
+            "must match a unique, non-overlapping region of the original file."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
-                "oldText": {"type": "string"},
-                "newText": {"type": "string"},
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "oldText": {"type": "string"},
+                            "newText": {"type": "string"},
+                        },
+                        "required": ["oldText", "newText"],
+                    },
+                },
             },
-            "required": ["path", "oldText", "newText"],
+            "required": ["path", "edits"],
         },
     },
     {
@@ -439,6 +451,35 @@ def _normalise_tool_call(
         return {"name": canon, "arguments": out_a}
     if canon in ("edit_file", "edit"):
         path = scrubbed_args.get("path") or scrubbed_args.get("file_path") or scrubbed_args.get("Path") or ""
+        if not isinstance(path, str) or not path.strip():
+            return None
+        if canon == "edit":
+            raw_edits = scrubbed_args.get("edits")
+            norm_edits: list[dict[str, str]] = []
+            if isinstance(raw_edits, list):
+                for item in raw_edits:
+                    if isinstance(item, dict) and "oldText" in item and "newText" in item:
+                        norm_edits.append({
+                            "oldText": scrub_text(str(item["oldText"])),
+                            "newText": scrub_text(str(item["newText"])),
+                        })
+            if not norm_edits:
+                target = (
+                    scrubbed_args.get("oldText")
+                    or scrubbed_args.get("target")
+                    or scrubbed_args.get("old_string")
+                    or scrubbed_args.get("Target")
+                    or ""
+                )
+                repl = (
+                    scrubbed_args.get("newText")
+                    or scrubbed_args.get("replacement")
+                    or scrubbed_args.get("new_string")
+                    or scrubbed_args.get("Replacement")
+                    or ""
+                )
+                norm_edits = [{"oldText": str(target), "newText": str(repl)}]
+            return {"name": canon, "arguments": {"path": path.strip(), "edits": norm_edits}}
         target = (
             scrubbed_args.get("oldText")
             or scrubbed_args.get("target")
@@ -453,10 +494,6 @@ def _normalise_tool_call(
             or scrubbed_args.get("Replacement")
             or ""
         )
-        if not isinstance(path, str) or not path.strip():
-            return None
-        if canon == "edit":
-            return {"name": canon, "arguments": {"path": path.strip(), "oldText": str(target), "newText": str(repl)}}
         return {"name": canon, "arguments": {"path": path.strip(), "target": str(target), "replacement": str(repl)}}
     if canon in ("write_file", "write"):
         path = scrubbed_args.get("path") or scrubbed_args.get("file_path") or scrubbed_args.get("Path") or ""

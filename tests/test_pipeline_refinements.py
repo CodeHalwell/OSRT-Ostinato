@@ -524,12 +524,83 @@ def test_curate_local_agent_traces_pi_schema_and_response_tokens(tmp_path: Path,
     rec = trajectory_to_record(cur)
     assert rec["tools"] == PI_TOOLS_SCHEMA
     assert rec["conversation_id"] == "claude_code:osrt:pi1"
-    tool_names = [
-        tc["name"]
+    edit_schema = next(t for t in PI_TOOLS_SCHEMA if t["name"] == "edit")
+    assert edit_schema["parameters"]["required"] == ["path", "edits"]
+    tool_calls = [
+        tc
         for m in rec["messages"]
         for tc in (m.get("tool_calls") or [])
     ]
-    assert tool_names == ["read", "edit", "bash"]
+    assert [tc["name"] for tc in tool_calls] == ["read", "edit", "bash"]
+    assert tool_calls[1]["arguments"] == {
+        "path": "calc.py",
+        "edits": [{"oldText": "a - b", "newText": "a + b"}],
+    }
+
+
+def test_agent_chat_matches_serving_byte_and_token_parity_on_openai_string_args(tok) -> None:
+    from osrt.serving import _normalize_openai_messages, _normalize_openai_tools
+
+    openai_msgs = [
+        {"role": "system", "content": "You are a concise coding assistant."},
+        {"role": "user", "content": "Read pyproject.toml and edit calc.py."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "read",
+                        "arguments": '{"path": "pyproject.toml"}',
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": 'version = "0.7.0"'},
+    ]
+    # Exact serving.py encode_chat rendering pipeline
+    norm_tools = _normalize_openai_tools(PI_AGENT_TOOLS)
+    norm_msgs = _normalize_openai_messages(openai_msgs, has_tools=bool(norm_tools))
+    serving_rendered = render_chat(norm_msgs, tools=norm_tools, add_generation_prompt=True)
+    serving_rendered = serving_rendered.replace(
+        f"{TOOL_CALL_END}{END_TURN}{TOOL_RESULT}",
+        f"{TOOL_CALL_END}{TOOL_RESULT}",
+    )
+    serving_ids = encode_with_markers(tok, serving_rendered)
+
+    agent_rendered = render_agent_chat(
+        openai_msgs,
+        tools=PI_AGENT_TOOLS,
+        add_generation_prompt=True,
+        include_tool_hint=True,
+    )
+    agent_ids = encode_agent_chat(
+        tok,
+        openai_msgs,
+        tools=PI_AGENT_TOOLS,
+        add_generation_prompt=True,
+        include_tool_hint=True,
+    )
+    assert agent_rendered == serving_rendered
+    assert agent_ids == serving_ids
+    assert '\\"path\\"' not in agent_rendered
+
+    # Verify PI_AGENT_TOOLS & ScriptedSeedBank use live pi `edits: [{oldText, newText}]`
+    edit_tool = next(t["function"] for t in PI_AGENT_TOOLS if t["function"]["name"] == "edit")
+    assert edit_tool["parameters"]["required"] == ["path", "edits"]
+    seed_edits = [
+        tc["function"]["arguments"]
+        for rec in ScriptedSeedBank().build_agent_seeds()
+        for m in rec["messages"]
+        for tc in (m.get("tool_calls") or [])
+        if tc["function"]["name"] == "edit"
+    ]
+    assert seed_edits
+    for args in seed_edits:
+        assert "path" in args and isinstance(args.get("edits"), list) and args["edits"]
+        assert set(args["edits"][0].keys()) == {"oldText", "newText"}
 
 
 def test_star_agent_validator_split_masking_and_cpu_smoke(tmp_path: Path, tok) -> None:

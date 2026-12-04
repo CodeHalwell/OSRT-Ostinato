@@ -100,7 +100,10 @@ PI_AGENT_TOOLS: list[dict[str, Any]] = [
             "description": "Execute a bash command in the current working directory.",
             "parameters": {
                 "type": "object",
-                "properties": {"command": {"type": "string"}},
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeout": {"type": "number"},
+                },
                 "required": ["command"],
             },
         },
@@ -109,15 +112,27 @@ PI_AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "edit",
-            "description": "Edit a file by replacing exact text.",
+            "description": (
+                "Edit a single file using exact text replacement. Every edits[].oldText "
+                "must match a unique, non-overlapping region of the original file."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
-                    "oldText": {"type": "string"},
-                    "newText": {"type": "string"},
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "oldText": {"type": "string"},
+                                "newText": {"type": "string"},
+                            },
+                            "required": ["oldText", "newText"],
+                        },
+                    },
                 },
-                "required": ["path", "oldText", "newText"],
+                "required": ["path", "edits"],
             },
         },
     },
@@ -461,7 +476,9 @@ class ScriptedSeedBank:
                     {
                         "role": "assistant",
                         "content": f"<|think|>Patch the defect in `{path}`.<|/think|>",
-                        "tool_calls": [_tool_call("edit", {"path": path, "oldText": old_t, "newText": new_t})],
+                        "tool_calls": [
+                            _tool_call("edit", {"path": path, "edits": [{"oldText": old_t, "newText": new_t}]})
+                        ],
                     },
                     {"role": "tool", "content": f"Successfully edited {path}."},
                     {
@@ -549,7 +566,15 @@ class ScriptedSeedBank:
                     {
                         "role": "assistant",
                         "content": "<|think|>Change return value from 'hi' to 'hello'.<|/think|>",
-                        "tool_calls": [_tool_call("edit", {"path": "greet.py", "oldText": 'return "hi"', "newText": 'return "hello"'})],
+                        "tool_calls": [
+                            _tool_call(
+                                "edit",
+                                {
+                                    "path": "greet.py",
+                                    "edits": [{"oldText": 'return "hi"', "newText": 'return "hello"'}],
+                                },
+                            )
+                        ],
                     },
                     {"role": "tool", "content": "Successfully edited greet.py."},
                     {
