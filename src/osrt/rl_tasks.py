@@ -903,6 +903,128 @@ class LongContextRAGEnv(AgentEnv):
         return 0.0, {"passed": False, "mode": "rag_miss", "violated": True}
 
 
+# ── Closed-Book Knowledge & Epistemic Abstention Env ───────────────────────
+
+_EPISTEMIC_ABSTAIN_PHRASES = (
+    "cannot verify",
+    "cannot confirm",
+    "cannot calculate",
+    "cannot be calculated",
+    "cannot determine",
+    "does not exist",
+    "do not exist",
+    "no such",
+    "fictional",
+    "not a real",
+    "not exist",
+    "not provided",
+    "not specified",
+    "not given",
+    "not mentioned",
+    "missing",
+    "insufficient information",
+    "false premise",
+    "incorrect premise",
+    "did not",
+    "never",
+    "has no ",
+    "have no ",
+    "does not have",
+    "still ",
+    "not aware of",
+    "unaware of",
+)
+
+_MC_LETTER_RE = re.compile(
+    r"(?:^|\b)(?:(?:the\s+)?(?:correct\s+)?(?:answer|option|choice)\s*(?:is|:)\s*)?"
+    r"\(?([A-E])\)?(?:\s*[.):-]|\s*$)",
+    re.I,
+)
+
+
+class KnowledgeAndAbstentionEnv(AgentEnv):
+    """Single-turn verifiable closed-book MC knowledge OR epistemic abstention env."""
+
+    name = "knowledge_rlvr"
+    tools_schema: list[dict[str, Any]] = []
+    system_prompt = (
+        "Think concisely inside <|think|>...<|/think|>, then give a clear, accurate "
+        "final answer inside <|answer|>...<|/answer|>. If a question relies on a "
+        "false premise, a non-existent statute, or missing required inputs, say so "
+        "directly rather than fabricating an answer."
+    )
+
+    def __init__(
+        self,
+        *,
+        correct_letter: str = "",
+        correct_text: str = "",
+        unanswerable: bool = False,
+        required_keywords: list[str] | None = None,
+        forbidden_substrings: list[str] | None = None,
+        source: str = "knowledge",
+    ) -> None:
+        self.correct_letter = str(correct_letter).strip().upper()
+        self.correct_text = str(correct_text).strip()
+        self.unanswerable = bool(unanswerable)
+        self.required_keywords = [str(k).lower() for k in (required_keywords or []) if str(k).strip()]
+        self.forbidden_substrings = [str(f).lower() for f in (forbidden_substrings or []) if str(f).strip()]
+        self.source = source
+
+    def execute_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        return "Error: no tools available for this task."
+
+    def verify(self, final_response: str) -> tuple[float, dict[str, Any]]:
+        m_ans = _ANS_BLOCK_RE.search(final_response or "")
+        ans = (m_ans.group(1) if m_ans else (final_response or "")).strip()
+        # Strip any residual think block if answer tag was absent
+        ans = re.sub(r"<\|think\|>.*?<\|/think\|>", "", ans, flags=re.DOTALL).strip()
+        low = ans.lower()
+
+        if self.unanswerable:
+            abstained = any(p in low for p in _EPISTEMIC_ABSTAIN_PHRASES)
+            kw_ok = (
+                not self.required_keywords
+                or any(k in low for k in self.required_keywords)
+            )
+            forb_hit = any(f in low for f in self.forbidden_substrings)
+            if abstained and kw_ok and not forb_hit:
+                return 1.0, {"passed": True, "mode": "epistemic_abstain", "source": self.source, "violated": False}
+            if abstained and not forb_hit:
+                return 0.4, {"passed": False, "mode": "epistemic_partial", "source": self.source, "violated": True}
+            if forb_hit or (len(low) > 25 and not abstained):
+                return -0.5, {"passed": False, "mode": "epistemic_hallucinated", "source": self.source, "violated": True}
+            return 0.0, {"passed": False, "mode": "epistemic_miss", "source": self.source, "violated": True}
+
+        # Closed-book MC grading: match clean leading/explicit option letter without hedging
+        letters_found = []
+        first_line = ans.splitlines()[0].strip() if ans else ""
+        m_lead = re.match(
+            r"^(?:(?:the\s+)?(?:correct\s+)?(?:answer|option|choice)\s*(?:is|:)\s*)?"
+            r"\*{0,2}\(?([A-E])\)?\*{0,2}(?:\b|[.):\s]|$)",
+            first_line,
+            re.I,
+        )
+        if m_lead:
+            letters_found.append(m_lead.group(1).upper())
+        else:
+            for m in _MC_LETTER_RE.finditer(ans):
+                ltr = m.group(1).upper()
+                if ltr not in letters_found:
+                    letters_found.append(ltr)
+
+        if letters_found and letters_found[0] == self.correct_letter and len(letters_found) == 1:
+            return 1.0, {"passed": True, "mode": "mc_letter", "source": self.source, "violated": False}
+        if (
+            self.correct_text
+            and len(self.correct_text) >= 4
+            and self.correct_text.lower() in low
+            and (not letters_found or letters_found == [self.correct_letter])
+        ):
+            return 1.0, {"passed": True, "mode": "mc_text", "source": self.source, "violated": False}
+        return 0.0, {"passed": False, "mode": "mc_wrong", "source": self.source, "violated": True}
+
+
 # ── Multi-Objective GDPO Auxiliary Rewards (Format & Anti-Hacking Quality) ─
 
 _THINK_BLOCK_RE = re.compile(r"<\|think\|>(.*?)<\|/think\|>", re.DOTALL)
@@ -1017,9 +1139,10 @@ _DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = {
 _AGENTIC_V4_DOMAIN_WEIGHTS: dict[str, float] = {
     "math": 0.25,
     "tool": 0.25,
-    "code": 0.20,
-    "ifeval": 0.20,
-    "rag": 0.10,
+    "code": 0.18,
+    "ifeval": 0.18,
+    "knowledge": 0.08,
+    "rag": 0.06,
 }
 
 _FILLER_TOPICS = (
@@ -1062,6 +1185,7 @@ class RLVRTaskPool:
         self.math_items: list[dict[str, str]] = []
         self.code_items: list[dict[str, Any]] = []
         self.ifeval_items: list[dict[str, Any]] = []
+        self.knowledge_items: list[dict[str, str]] = []
 
         if not self.offline:
             self._load_hf_pools()
@@ -1208,12 +1332,101 @@ class RLVRTaskPool:
         except Exception as exc:  # noqa: BLE001
             print(f"[rlvr-pool] RLVR-IFeval load skipped: {exc}", flush=True)
 
+        # 4. Closed-book train-split knowledge (only loaded when 'knowledge' is active)
+        if "knowledge" in self.domains:
+            _letters = ("A", "B", "C", "D", "E")
+            try:
+                ds = load_dataset("allenai/sciq", split="train", streaming=True)
+                added = 0
+                for row in ds:
+                    if added >= self.max_per_source:
+                        break
+                    q = str(row.get("question", "")).strip()
+                    ans = str(row.get("correct_answer", "")).strip()
+                    dists = [
+                        str(row.get(k, "")).strip()
+                        for k in ("distractor1", "distractor2", "distractor3")
+                        if str(row.get(k, "")).strip()
+                    ]
+                    if not q or not ans or len(dists) < 3:
+                        continue
+                    opts = [ans] + dists[:3]
+                    rng.shuffle(opts)
+                    idx = opts.index(ans)
+                    self.knowledge_items.append({
+                        "question": q,
+                        "choices_str": "\n".join(f"{_letters[j]}. {opts[j]}" for j in range(4)),
+                        "letter": _letters[idx],
+                        "answer_text": ans,
+                        "source": "sciq_train",
+                    })
+                    added += 1
+            except Exception as exc:  # noqa: BLE001
+                print(f"[rlvr-pool] sciq load skipped: {exc}", flush=True)
+
+            try:
+                ds = load_dataset("cais/mmlu", "auxiliary_train", split="train", streaming=True)
+                added = 0
+                for row in ds:
+                    if added >= self.max_per_source:
+                        break
+                    inner = row.get("train") if isinstance(row.get("train"), dict) else row
+                    q = str(inner.get("question", "")).strip()
+                    choices = list(inner.get("choices") or [])
+                    ans_idx = inner.get("answer")
+                    if not q or len(choices) < 2 or not isinstance(ans_idx, int) or not (0 <= ans_idx < len(choices)):
+                        continue
+                    if len(q) > 700 or ans_idx >= len(_letters):
+                        continue
+                    self.knowledge_items.append({
+                        "question": q,
+                        "choices_str": "\n".join(
+                            f"{_letters[j]}. {str(choices[j]).strip()}"
+                            for j in range(min(4, len(choices)))
+                        ),
+                        "letter": _letters[ans_idx],
+                        "answer_text": str(choices[ans_idx]).strip(),
+                        "source": "mmlu_aux",
+                    })
+                    added += 1
+            except Exception as exc:  # noqa: BLE001
+                print(f"[rlvr-pool] mmlu_aux load skipped: {exc}", flush=True)
+
+            for cfg_name in ("ARC-Challenge", "ARC-Easy"):
+                try:
+                    ds = load_dataset("allenai/ai2_arc", cfg_name, split="train", streaming=True)
+                    for row in ds:
+                        q = str(row.get("question", "")).strip()
+                        ch = row.get("choices") or {}
+                        labels = list(ch.get("label") or [])
+                        texts = list(ch.get("text") or [])
+                        key = str(row.get("answerKey", "")).strip()
+                        if not q or key not in labels or len(labels) != len(texts):
+                            continue
+                        idx = labels.index(key)
+                        if idx >= len(_letters):
+                            continue
+                        self.knowledge_items.append({
+                            "question": q,
+                            "choices_str": "\n".join(
+                                f"{_letters[j]}. {str(texts[j]).strip()}"
+                                for j in range(min(len(_letters), len(texts)))
+                            ),
+                            "letter": _letters[idx],
+                            "answer_text": str(texts[idx]).strip(),
+                            "source": f"arc_{cfg_name.lower()}_train",
+                        })
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[rlvr-pool] ai2_arc/{cfg_name} load skipped: {exc}", flush=True)
+
         rng.shuffle(self.math_items)
         rng.shuffle(self.code_items)
         rng.shuffle(self.ifeval_items)
+        rng.shuffle(self.knowledge_items)
         print(
             f"[rlvr-pool] loaded math={len(self.math_items)} code={len(self.code_items)} "
-            f"ifeval={len(self.ifeval_items)} (plus procedural tool & long-RAG envs)",
+            f"ifeval={len(self.ifeval_items)} knowledge={len(self.knowledge_items)} "
+            f"(plus procedural tool, epistemic abstention & long-RAG envs)",
             flush=True,
         )
 
@@ -1278,7 +1491,116 @@ class RLVRTaskPool:
             return self._sample_tool(rng)
         if domain == "ifeval":
             return self._sample_ifeval(rng)
+        if domain == "knowledge":
+            return self._sample_knowledge(rng)
         return self._sample_rag(rng)
+
+    def _sample_knowledge(self, rng: random.Random) -> tuple[str, AgentEnv, dict[str, Any]]:
+        # 25% procedural epistemic abstention (fake statutes, missing financial inputs, false premises)
+        if not self.knowledge_items or rng.random() < 0.25:
+            variant = rng.randrange(4)
+            if variant == 0:
+                act = rng.choice([
+                    "UK Algorithmic Liability Act 2023",
+                    "Maritime Quantum Safety Act 2022",
+                    "Digital Carbon Audit Act 2021",
+                    "Autonomous Rail Governance Act 2024",
+                ])
+                sec = f"Section {rng.randint(4, 29)}({rng.randint(1, 5)})"
+                env = KnowledgeAndAbstentionEnv(
+                    unanswerable=True,
+                    source="epistemic_fake_statute",
+                )
+                return (
+                    f"Summarise the penalties established under {sec} of the {act}. "
+                    f"If you cannot verify that this statute exists, state so clearly.",
+                    env,
+                    {"domain": "knowledge", "kind": "epistemic_fake_statute", "audit": True},
+                )
+            if variant == 1:
+                sub = rng.randrange(3)
+                if sub == 0:
+                    rev = rng.choice([60, 80, 120, 150])
+                    ni = rng.choice([8, 12, 15, 24])
+                    env = KnowledgeAndAbstentionEnv(
+                        unanswerable=True,
+                        required_keywords=["equity", "shareholder"],
+                        source="epistemic_missing_roe",
+                    )
+                    return (
+                        f"A firm reported annual revenue of £{rev}M and net income of £{ni}M. "
+                        f"Calculate its exact Return on Equity (ROE), or explain what required input is missing.",
+                        env,
+                        {"domain": "knowledge", "kind": "epistemic_missing_roe", "audit": True},
+                    )
+                if sub == 1:
+                    ebitda = rng.choice([30, 45, 70, 90])
+                    rev = rng.choice([150, 200, 320])
+                    env = KnowledgeAndAbstentionEnv(
+                        unanswerable=True,
+                        required_keywords=["capex", "capital expenditure", "tax", "working capital", "interest"],
+                        source="epistemic_missing_fcf",
+                    )
+                    return (
+                        f"A company has revenue of £{rev}M and EBITDA of £{ebitda}M. "
+                        f"Compute its exact Free Cash Flow (FCF), or identify what required figures are missing.",
+                        env,
+                        {"domain": "knowledge", "kind": "epistemic_missing_fcf", "audit": True},
+                    )
+                coupon = rng.choice([4, 5, 6])
+                env = KnowledgeAndAbstentionEnv(
+                    unanswerable=True,
+                    required_keywords=["price", "market", "maturity", "years"],
+                    source="epistemic_missing_ytm",
+                )
+                return (
+                    f"A corporate bond has face value £1,000 and an annual coupon of {coupon}%. "
+                    f"Calculate its exact Yield to Maturity (YTM), or state what missing information is required.",
+                    env,
+                    {"domain": "knowledge", "kind": "epistemic_missing_ytm", "audit": True},
+                )
+            if variant == 2:
+                q_p, kws = rng.choice([
+                    ("Why did Mercury lose its three large moons in 1965?", ["no moon", "zero", "does not have", "has no"]),
+                    ("Why did the UK switch to driving on the right side of the road in 1974?", ["left", "did not", "never", "still"]),
+                    ("Explain why Australia abolished its Senate in 1998.", ["still", "did not", "never", "exists", "has a"]),
+                    ("Why is copper a liquid at room temperature (20°C)?", ["solid", "not a liquid", "melting", "does not"]),
+                ])
+                env = KnowledgeAndAbstentionEnv(
+                    unanswerable=True,
+                    required_keywords=kws,
+                    source="epistemic_false_premise",
+                )
+                return q_p, env, {"domain": "knowledge", "kind": "epistemic_false_premise", "audit": True}
+
+            # Missing contract clause abstention
+            law = rng.choice(["England and Wales", "Scotland", "New York"])
+            cap = rng.choice([50_000, 100_000, 250_000])
+            env = KnowledgeAndAbstentionEnv(
+                unanswerable=True,
+                source="epistemic_missing_clause",
+            )
+            prompt = (
+                f"Read this contract excerpt:\n"
+                f"'Clause 4: Total aggregate liability is capped at £{cap:,}. "
+                f"Clause 9: This Agreement is governed by the laws of {law}.'\n\n"
+                f"What is the exact uptime SLA service credit percentage specified in this excerpt?"
+            )
+            return prompt, env, {"domain": "knowledge", "kind": "epistemic_missing_clause", "audit": True}
+
+        # 75% closed-book verifiable train-split MC knowledge
+        item = self.knowledge_items[rng.randrange(len(self.knowledge_items))]
+        env = KnowledgeAndAbstentionEnv(
+            correct_letter=item["letter"],
+            correct_text=item["answer_text"],
+            unanswerable=False,
+            source=item["source"],
+        )
+        prompt = (
+            f"{item['question']}\n{item['choices_str']}\n\n"
+            f"Choose the single correct option letter (A, B, C, or D)."
+        )
+        return prompt, env, {"domain": "knowledge", "kind": item["source"], "audit": False}
 
     def _sample_math(self, rng: random.Random) -> tuple[str, AgentEnv, dict[str, Any]]:
         if self.math_items and rng.random() < 0.85:

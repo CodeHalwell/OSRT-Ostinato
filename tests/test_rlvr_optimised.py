@@ -26,8 +26,10 @@ from osrt.rl_harness import (
     collect_agentic_rollouts_batched,
 )
 from osrt.rl_tasks import (
+    _AGENTIC_V4_DOMAIN_WEIGHTS,
     DirectPythonCodeEnv,
     IFEvalConstraintEnv,
+    KnowledgeAndAbstentionEnv,
     LongContextRAGEnv,
     MathVerifiableEnv,
     RLVRTaskPool,
@@ -314,6 +316,26 @@ def test_five_domain_rlvr_verifiers_and_offline_pool() -> None:
         finally:
             env.close()
     assert seen == {"math", "code", "tool", "ifeval", "rag"}
+
+    # 7. Knowledge & Epistemic Abstention verifier + full_v4 6-domain pool
+    ke = KnowledgeAndAbstentionEnv(correct_letter="B", correct_text="Mutual exclusion")
+    assert ke.verify("<|think|>Mutex locks critical section.<|/think|><|answer|>B. Mutual exclusion<|/answer|>")[0] == 1.0
+    assert ke.verify("<|answer|>B<|/answer|>")[0] == 1.0
+    assert ke.verify("<|answer|>A<|/answer|>")[0] == 0.0
+    ka = KnowledgeAndAbstentionEnv(unanswerable=True, required_keywords=["equity"])
+    assert ka.verify("<|answer|>Cannot calculate ROE because shareholders' equity is missing.<|/answer|>")[0] == 1.0
+    assert ka.verify("<|answer|>The ROE is 15% based on net income divided by revenue.<|/answer|>")[0] == -0.5
+
+    pool_v4 = RLVRTaskPool(offline=True, seed=11, domain_weights=_AGENTIC_V4_DOMAIN_WEIGHTS)
+    seen_v4 = set()
+    for s in range(160):
+        prompt, env, meta = pool_v4.sample(s)
+        try:
+            assert prompt and len(prompt) > 10
+            seen_v4.add(meta["domain"])
+        finally:
+            env.close()
+    assert seen_v4 == {"math", "code", "tool", "ifeval", "knowledge", "rag"}
 
 
 def test_gdpo_rewards_and_advantage_gating() -> None:
