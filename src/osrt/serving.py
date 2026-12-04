@@ -45,7 +45,143 @@ _ANSWER_RE = re.compile(r"<\|answer\|>(.*?)<\|/answer\|>", re.DOTALL)
 _TOOL_CALL_RE = re.compile(r"<\|tool_call\|>(.*?)<\|/tool_call\|>", re.DOTALL)
 
 
-def parse_osrt_assistant_output(raw_text: str) -> dict[str, Any]:
+def canonicalize_tool_arguments(args: Any) -> str:
+    """Return a stable canonical JSON representation for tool-call arguments."""
+    if isinstance(args, str):
+        stripped = args.strip()
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            return stripped
+        return json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    if args is None:
+        return "{}"
+    return json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+class ToolCallSafetyGuard:
+    """Optional interactive guard downgrading disallowed or looping tool calls to plain text."""
+
+    def __init__(
+        self,
+        *,
+        strict_tool_names: bool = False,
+        max_repeat_tool_calls: int = 0,
+        allowed_tool_names: set[str] | None = None,
+        prior_messages: list[dict[str, Any]] | None = None,
+    ) -> None:
+        if max_repeat_tool_calls < 0:
+            raise ValueError(f"max_repeat_tool_calls must be >= 0, got {max_repeat_tool_calls}")
+        self.strict_tool_names = bool(strict_tool_names)
+        self.max_repeat_tool_calls = int(max_repeat_tool_calls)
+        self.allowed_tool_names: set[str] = {str(n).strip() for n in (allowed_tool_names or ()) if str(n).strip()}
+        self.last_signature: tuple[str, str] | None = None
+        self.repeat_streak: int = 0
+        if prior_messages and self.max_repeat_tool_calls > 0:
+            self._seed_from_messages(prior_messages)
+
+    @property
+    def is_active(self) -> bool:
+        return self.strict_tool_names or self.max_repeat_tool_calls > 0
+
+    def _seed_from_messages(self, messages: list[dict[str, Any]]) -> None:
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            role = str(message.get("role", "")).strip().lower()
+            if role == "user":
+                self.last_signature = None
+                self.repeat_streak = 0
+                continue
+            if role != "assistant":
+                continue
+            raw_calls = message.get("tool_calls")
+            if not raw_calls:
+                self.last_signature = None
+                self.repeat_streak = 0
+                continue
+            for tc in raw_calls:
+                sig = self._signature_from_message_call(tc)
+                if sig is not None:
+                    self._record_signature(sig)
+
+    @staticmethod
+    def _signature_from_message_call(tc: Any) -> tuple[str, str] | None:
+        if not isinstance(tc, dict):
+            return None
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+        name = str(fn.get("name", "")).strip()
+        if not name:
+            return None
+        return (name, canonicalize_tool_arguments(fn.get("arguments", {})))
+
+    def _record_signature(self, sig: tuple[str, str]) -> None:
+        if sig == self.last_signature:
+            self.repeat_streak += 1
+        else:
+            self.last_signature = sig
+            self.repeat_streak = 1
+
+    def allow_call(self, name: str, arguments: Any) -> tuple[bool, str | None]:
+        clean_name = name.strip()
+        if self.strict_tool_names and clean_name not in self.allowed_tool_names:
+            return False, "disallowed_tool_name"
+        if self.max_repeat_tool_calls > 0:
+            sig = (clean_name, canonicalize_tool_arguments(arguments))
+            if sig == self.last_signature and self.repeat_streak >= self.max_repeat_tool_calls:
+                return False, "repeat_tool_call_limit"
+            self._record_signature(sig)
+        return True, None
+
+
+def _allowed_tool_names_from_request(tools: list[dict[str, Any]] | None) -> set[str]:
+    norm_tools = _normalize_openai_tools(tools)
+    if not norm_tools:
+        return set()
+    return {str(t["name"]).strip() for t in norm_tools if isinstance(t, dict) and str(t.get("name", "")).strip()}
+
+
+def _parse_tool_call_block(
+    raw_tc: str,
+    safety_guard: ToolCallSafetyGuard | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    block = raw_tc.strip()
+    try:
+        obj = json.loads(block)
+    except json.JSONDecodeError:
+        return None, None
+    if not isinstance(obj, dict) or "name" not in obj:
+        return None, None
+    name = str(obj["name"])
+    args = {} if obj.get("arguments") is None else obj["arguments"]
+    if safety_guard is not None and not safety_guard.allow_call(name, args)[0]:
+        return None, block
+    args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+    return {
+        "id": f"call_{uuid.uuid4().hex[:12]}",
+        "type": "function",
+        "function": {"name": name, "arguments": args_str},
+    }, None
+
+
+def _extract_final_content(no_think: str, downgraded_texts: list[str], has_tool_calls: bool) -> str | None:
+    no_tc = _TOOL_CALL_RE.sub("", no_think).strip()
+    m_ans = _ANSWER_RE.search(no_tc)
+    content = m_ans.group(1).strip() if m_ans else no_tc
+    content = content.replace("<|answer|>", "").replace("<|/answer|>", "").strip()
+    if downgraded_texts:
+        extra_text = "\n".join(downgraded_texts)
+        content = f"{content}\n{extra_text}" if content else extra_text
+    if has_tool_calls and not content:
+        return None
+    return content
+
+
+def parse_osrt_assistant_output(
+    raw_text: str,
+    *,
+    safety_guard: ToolCallSafetyGuard | None = None,
+) -> dict[str, Any]:
     """Parse OSRT `<|think|>`, `<|answer|>`, and `<|tool_call|>` blocks into OpenAI fields."""
     text = (raw_text or "").replace(END_TURN, "").strip()
     reasoning_parts = [m.strip() for m in _THINK_RE.findall(text) if m.strip()]
@@ -53,31 +189,16 @@ def parse_osrt_assistant_output(raw_text: str) -> dict[str, Any]:
     no_think = _THINK_RE.sub("", text).strip()
 
     tool_calls: list[dict[str, Any]] = []
+    downgraded_texts: list[str] = []
     for raw_tc in _TOOL_CALL_RE.findall(no_think):
-        raw_tc = raw_tc.strip()
-        try:
-            obj = json.loads(raw_tc)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict) and "name" in obj:
-            args = obj.get("arguments", {})
-            args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
-            tool_calls.append(
-                {
-                    "id": f"call_{uuid.uuid4().hex[:12]}",
-                    "type": "function",
-                    "function": {"name": str(obj["name"]), "arguments": args_str},
-                }
-            )
-    no_tc = _TOOL_CALL_RE.sub("", no_think).strip()
+        tc_obj, downgraded = _parse_tool_call_block(raw_tc, safety_guard)
+        if tc_obj is not None:
+            tool_calls.append(tc_obj)
+        elif downgraded is not None:
+            downgraded_texts.append(downgraded)
 
-    m_ans = _ANSWER_RE.search(no_tc)
-    content = m_ans.group(1).strip() if m_ans else no_tc
-    content = content.replace("<|answer|>", "").replace("<|/answer|>", "").strip()
-    if tool_calls and not content:
-        content = None  # type: ignore[assignment]
     return {
-        "content": content,
+        "content": _extract_final_content(no_think, downgraded_texts, bool(tool_calls)),
         "reasoning_content": reasoning,
         "tool_calls": tool_calls or None,
     }
@@ -202,12 +323,13 @@ class _OSRTStreamParser:
         END_TURN,
     )
 
-    def __init__(self) -> None:
+    def __init__(self, *, safety_guard: ToolCallSafetyGuard | None = None) -> None:
         self.buf = ""
         self.mode = "content"  # "content" | "think" | "tool_call"
         self.tc_buf = ""
         self.tc_index = 0
         self.saw_tool_call = False
+        self.safety_guard = safety_guard
 
     def feed(self, chunk: str, *, flush: bool = False) -> list[dict[str, Any]]:
         self.buf += chunk
@@ -280,9 +402,15 @@ class _OSRTStreamParser:
             deltas.append({"content": raw})
             return
         if isinstance(obj, dict) and "name" in obj:
+            name = str(obj["name"])
             args = obj.get("arguments")
             if args is None:
                 args = {}
+            if self.safety_guard is not None:
+                allowed, _ = self.safety_guard.allow_call(name, args)
+                if not allowed:
+                    deltas.append({"content": raw})
+                    return
             args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
             self.saw_tool_call = True
             deltas.append(
@@ -292,7 +420,7 @@ class _OSRTStreamParser:
                             "index": self.tc_index,
                             "id": f"call_{uuid.uuid4().hex[:12]}",
                             "type": "function",
-                            "function": {"name": str(obj["name"]), "arguments": args_str},
+                            "function": {"name": name, "arguments": args_str},
                         }
                     ]
                 }
@@ -328,7 +456,11 @@ class OSRTUnifiedEngine:
         default_num_loops: int | None = None,
         compile_cuda: bool = True,
         model_id: str = "osrt-ostinato-v7",
+        strict_tool_names: bool = False,
+        max_repeat_tool_calls: int = 0,
     ) -> None:
+        if max_repeat_tool_calls < 0:
+            raise ValueError(f"max_repeat_tool_calls must be >= 0, got {max_repeat_tool_calls}")
         self.ckpt_path = str(ckpt_path)
         self.tokenizer_path = str(tokenizer_path)
         self.backend = detect_best_backend() if backend == "auto" else backend
@@ -338,6 +470,8 @@ class OSRTUnifiedEngine:
         self.max_len = int(max_len)
         self.default_num_loops = default_num_loops
         self.model_id = model_id
+        self.strict_tool_names = bool(strict_tool_names)
+        self.max_repeat_tool_calls = int(max_repeat_tool_calls)
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="osrt-gpu")
 
@@ -587,10 +721,35 @@ class OSRTUnifiedEngine:
         )
 
 
-def create_openai_app(engine: OSRTUnifiedEngine):
+def create_openai_app(
+    engine: OSRTUnifiedEngine,
+    *,
+    strict_tool_names: bool | None = None,
+    max_repeat_tool_calls: int | None = None,
+):
     """Build an OpenAI-compatible FastAPI application over `OSRTUnifiedEngine`."""
     from fastapi import FastAPI
     from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+
+    eff_strict = bool(getattr(engine, "strict_tool_names", False) if strict_tool_names is None else strict_tool_names)
+    eff_max_repeat = int(
+        getattr(engine, "max_repeat_tool_calls", 0) if max_repeat_tool_calls is None else max_repeat_tool_calls
+    )
+    if eff_max_repeat < 0:
+        raise ValueError(f"max_repeat_tool_calls must be >= 0, got {eff_max_repeat}")
+
+    def build_safety_guard(
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+    ) -> ToolCallSafetyGuard | None:
+        if not eff_strict and eff_max_repeat == 0:
+            return None
+        return ToolCallSafetyGuard(
+            strict_tool_names=eff_strict,
+            max_repeat_tool_calls=eff_max_repeat,
+            allowed_tool_names=_allowed_tool_names_from_request(tools),
+            prior_messages=messages,
+        )
 
     app = FastAPI(title="OSRT-Ostinato Single-Latent OpenAI Server", version="0.7.0")
 
@@ -700,6 +859,8 @@ document.getElementById('f').addEventListener('submit',async e=>{
             "quant_bits": engine.quant_bits,
             "kv_quant": engine.kv_quant or "bf16",
             "max_loops": engine.max_loops,
+            "strict_tool_names": eff_strict,
+            "max_repeat_tool_calls": eff_max_repeat,
         }
 
     @app.get("/v1/models")
@@ -748,7 +909,8 @@ document.getElementById('f').addEventListener('submit',async e=>{
                     num_loops=num_loops,
                 ),
             )
-            parsed = parse_osrt_assistant_output(res.text)
+            safety_guard = build_safety_guard(messages, tools)
+            parsed = parse_osrt_assistant_output(res.text, safety_guard=safety_guard)
             finish_reason = "tool_calls" if parsed["tool_calls"] else res.finish_reason
             msg: dict[str, Any] = {"role": "assistant", "content": parsed["content"]}
             if parsed["reasoning_content"]:
@@ -787,7 +949,7 @@ document.getElementById('f').addEventListener('submit',async e=>{
                 stats_box: dict[str, Any] = {}
                 gen_ids: list[int] = []
                 prev_text = ""
-                parser = _OSRTStreamParser()
+                parser = _OSRTStreamParser(safety_guard=build_safety_guard(messages, tools))
                 try:
                     # Emit initial assistant role chunk per OpenAI SSE spec
                     role_chunk = {

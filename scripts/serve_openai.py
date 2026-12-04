@@ -28,7 +28,7 @@ if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 
-def main(argv: list[str] | None = None) -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="OSRT-Ostinato Single-Latent OpenAI Server (NVIDIA & Apple Silicon)")
     p.add_argument("--ckpt", type=str, required=True, help="Local path to OSRT .pt checkpoint")
     p.add_argument("--tokenizer", type=str, default=str(REPO_ROOT / "tokenizer"))
@@ -40,9 +40,27 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--num-loops", type=int, default=0, help="Default recursive loops (0 = model max, 1..6)")
     p.add_argument("--no-compile", action="store_true", help="Disable CUDA-graph / torch.compile on NVIDIA")
     p.add_argument("--model-id", type=str, default="osrt-ostinato-v7")
+    p.add_argument(
+        "--strict-tool-names",
+        action="store_true",
+        help="Interactive safety valve: downgrade tool calls outside the request tools allowlist to plain text (default: off)",
+    )
+    p.add_argument(
+        "--max-repeat-tool-calls",
+        type=int,
+        default=0,
+        help="Interactive safety valve: downgrade consecutive identical (name, arguments) tool calls beyond N to plain text (0 = disabled)",
+    )
     p.add_argument("--host", type=str, default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
+    return p
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = build_arg_parser()
     args = p.parse_args(argv)
+    if args.max_repeat_tool_calls < 0:
+        p.error("--max-repeat-tool-calls must be >= 0")
 
     import uvicorn
 
@@ -59,14 +77,21 @@ def main(argv: list[str] | None = None) -> None:
         default_num_loops=args.num_loops or None,
         compile_cuda=not args.no_compile,
         model_id=args.model_id,
+        strict_tool_names=args.strict_tool_names,
+        max_repeat_tool_calls=args.max_repeat_tool_calls,
     )
     print(
         f"[osrt-serve] ready | backend={engine.backend} | kv_cache=single_latent_kdv "
         f"| quant_bits={engine.quant_bits} | kv_quant={engine.kv_quant or 'bf16'} "
+        f"| strict_tool_names={engine.strict_tool_names} | max_repeat_tool_calls={engine.max_repeat_tool_calls} "
         f"| http://{args.host}:{args.port}/v1/chat/completions",
         flush=True,
     )
-    app = create_openai_app(engine)
+    app = create_openai_app(
+        engine,
+        strict_tool_names=args.strict_tool_names,
+        max_repeat_tool_calls=args.max_repeat_tool_calls,
+    )
     uvicorn.run(app, host=args.host, port=args.port)
 
 
