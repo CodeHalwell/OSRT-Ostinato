@@ -538,6 +538,7 @@ class OSRTUnifiedEngine:
                     kv_quant=self.kv_quant,
                     compile_model=compile_cuda,
                     reduce_overhead=compile_cuda,
+                    num_loops=self.default_num_loops,
                 )
             self._pt_model = model
             self.max_loops = int(cfg.recursive_loops)
@@ -566,6 +567,137 @@ class OSRTUnifiedEngine:
             )
             rendered = render_chat([{"role": "user", "content": last_u or "Hello"}], add_generation_prompt=True)
         return encode_with_markers(self.tokenizer, rendered)
+
+    @staticmethod
+    def _populate_static_cache(cache: Any, model: Any, past_kv: Any, prompt_len: int) -> bool:
+        if (
+            cache is None
+            or past_kv is None
+            or getattr(model.config, "attention_sink", False)
+            or prompt_len >= int(cache.max_len)
+        ):
+            return False
+        latents = list(past_kv)
+        src_latents = (
+            latents[-model.config.num_blocks :]
+            if bool(getattr(cache, "last_loop_kv", False))
+            else latents
+        )
+        if len(src_latents) != len(cache.c):
+            return False
+        for idx, c_kv in enumerate(src_latents):
+            cache.write_range(idx, 0, prompt_len, c_kv)
+        cache.reset_for_prefill(prompt_len)
+        return True
+
+    @staticmethod
+    def _sample_pt_token(lg: Any, *, temperature: float, top_p: float) -> int:
+        import torch
+
+        if temperature <= 0.0:
+            return int(lg.argmax(dim=-1).item())
+        probs = torch.softmax(lg.float() / max(temperature, 1e-5), dim=-1)
+        if 0.0 < top_p < 1.0:
+            sp, si = torch.sort(probs, descending=True, dim=-1)
+            cs = torch.cumsum(sp, dim=-1)
+            keep = (cs - sp) <= top_p
+            sp = sp * keep
+            sp = sp / sp.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            pick = torch.multinomial(sp, 1)
+            return int(si.gather(-1, pick).item())
+        return int(torch.multinomial(probs, 1).item())
+
+    @staticmethod
+    def _step_pt_decode(
+        fwd: Any,
+        nxt: Any,
+        *,
+        dev: Any,
+        cache: Any,
+        past: Any,
+        eff_loops: int | None,
+    ) -> tuple[Any, Any]:
+        import torch
+
+        if cache is not None:
+            if cache.py_cursor >= cache.max_len and not cache.grow_slabs:
+                return None, past
+            cache.ensure_capacity(cache.py_cursor + 1)
+            if dev.type == "cuda" and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+                torch.compiler.cudagraph_mark_step_begin()
+            out = fwd(nxt, past_key_values=cache, use_cache=False, num_loops=eff_loops)
+            cache.advance()
+            return out, past
+        out = fwd(nxt, past_key_values=past, use_cache=True, num_loops=eff_loops)
+        return out, out.past_key_values
+
+    def _stream_pt_tokens(
+        self,
+        prompt_ids: list[int],
+        *,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        eff_loops: int | None,
+        tc_end_id: int | None,
+        stats_out: dict[str, Any] | None,
+    ) -> Iterator[int]:
+        import torch
+
+        assert self._pt_model is not None and self._pt_device is not None
+        model = self._pt_model
+        dev = self._pt_device
+        fwd = getattr(model, "_fwd", model)
+        real_v = int(model.config.real_vocab_size)
+
+        t0 = time.perf_counter()
+        inp = torch.tensor([prompt_ids], dtype=torch.long, device=dev)
+        with torch.no_grad():
+            out = fwd(inp, use_cache=True, num_loops=eff_loops)
+            logits = out.logits[:, -1, :real_v]
+            use_static = self._populate_static_cache(
+                self._pt_cache, model, out.past_key_values, len(prompt_ids),
+            )
+            active_cache = self._pt_cache if use_static else None
+            past = None if use_static else out.past_key_values
+            if use_static:
+                out.past_key_values = None
+
+            t_prefill = time.perf_counter() - t0
+            t_dec0 = time.perf_counter()
+            gen_n = 0
+            tok_id = self._sample_pt_token(logits, temperature=temperature, top_p=top_p)
+            for step_i in range(max_tokens):
+                if tok_id in self.stop_ids:
+                    break
+                gen_n += 1
+                yield tok_id
+                if (tc_end_id is not None and tok_id == tc_end_id) or step_i + 1 >= max_tokens:
+                    break
+                nxt = torch.tensor([[tok_id]], dtype=torch.long, device=dev)
+                out, past = self._step_pt_decode(
+                    fwd, nxt, dev=dev, cache=active_cache, past=past, eff_loops=eff_loops,
+                )
+                if out is None:
+                    break
+                tok_id = self._sample_pt_token(
+                    out.logits[:, -1, :real_v], temperature=temperature, top_p=top_p,
+                )
+
+        t_dec = time.perf_counter() - t_dec0
+        if stats_out is not None:
+            stats_out["stats"] = type(
+                "PTStats",
+                (),
+                {
+                    "prompt_tokens": len(prompt_ids),
+                    "generated_tokens": gen_n,
+                    "prefill_s": t_prefill,
+                    "decode_s": t_dec,
+                    "prefill_tok_s": len(prompt_ids) / max(t_prefill, 1e-6),
+                    "decode_tok_s": gen_n / max(t_dec, 1e-6),
+                },
+            )()
 
     def stream_tokens(
         self,
@@ -599,80 +731,15 @@ class OSRTUnifiedEngine:
                         break
                 return
 
-            # NVIDIA CUDA (StaticLatentCache + Triton Split-K + CUDA graphs) or CPU
-            import torch
-
-            assert self._pt_model is not None and self._pt_device is not None
-            model = self._pt_model
-            dev = self._pt_device
-            real_v = int(model.config.real_vocab_size)
-
-            t0 = time.perf_counter()
-            inp = torch.tensor([prompt_ids], dtype=torch.long, device=dev)
-            with torch.inference_mode():
-                if self._pt_cache is not None and dev.type == "cuda":
-                    cache = self._pt_cache
-                    cache.reset()
-                    out = model(inp, use_cache=True, num_loops=eff_loops)
-                    cache.populate_from_latent(out.past_key_values, num_real=len(prompt_ids))
-                    logits = out.logits[:, -1, :real_v]
-                    use_static = True
-                else:
-                    out = model(inp, use_cache=True, num_loops=eff_loops)
-                    past = out.past_key_values
-                    logits = out.logits[:, -1, :real_v]
-                    use_static = False
-
-                def _sample_pt(lg: torch.Tensor) -> int:
-                    if temperature <= 0.0:
-                        return int(lg.argmax(dim=-1).item())
-                    probs = torch.softmax(lg.float() / max(temperature, 1e-5), dim=-1)
-                    if 0.0 < top_p < 1.0:
-                        sp, si = torch.sort(probs, descending=True, dim=-1)
-                        cs = torch.cumsum(sp, dim=-1)
-                        keep = (cs - sp) <= top_p
-                        sp = sp * keep
-                        sp = sp / sp.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-                        pick = torch.multinomial(sp, 1)
-                        return int(si.gather(-1, pick).item())
-                    return int(torch.multinomial(probs, 1).item())
-
-                t_prefill = time.perf_counter() - t0
-                t_dec0 = time.perf_counter()
-                gen_n = 0
-                tok_id = _sample_pt(logits)
-                for step_i in range(max_tokens):
-                    if tok_id in self.stop_ids:
-                        break
-                    gen_n += 1
-                    yield tok_id
-                    if tc_end_id is not None and tok_id == tc_end_id:
-                        break
-                    if step_i + 1 >= max_tokens:
-                        break
-                    nxt = torch.tensor([[tok_id]], dtype=torch.long, device=dev)
-                    if use_static:
-                        out = model(nxt, past_key_values=self._pt_cache, use_cache=False, num_loops=eff_loops)
-                        self._pt_cache.advance(1)
-                    else:
-                        out = model(nxt, past_key_values=past, use_cache=True, num_loops=eff_loops)
-                        past = out.past_key_values
-                    tok_id = _sample_pt(out.logits[:, -1, :real_v])
-
-            t_dec = time.perf_counter() - t_dec0
-            if stats_out is not None:
-                stats_out["stats"] = type(
-                    "PTStats",
-                    (),
-                    {
-                        "prompt_tokens": len(prompt_ids),
-                        "generated_tokens": gen_n,
-                        "prefill_s": t_prefill,
-                        "decode_s": t_dec,
-                        "prefill_tok_s": len(prompt_ids) / max(t_prefill, 1e-6),
-                        "decode_tok_s": gen_n / max(t_dec, 1e-6),
-                    },
-                )()
+            yield from self._stream_pt_tokens(
+                prompt_ids,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                eff_loops=eff_loops,
+                tc_end_id=tc_end_id,
+                stats_out=stats_out,
+            )
 
     def generate(
         self,

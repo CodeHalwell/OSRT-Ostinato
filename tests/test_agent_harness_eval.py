@@ -34,6 +34,7 @@ from osrt.config import OSRTConfig
 from osrt.model import OSRTForCausalLM
 from osrt.serving import (
     GenerationResult,
+    OSRTUnifiedEngine,
     ToolCallSafetyGuard,
     _OSRTStreamParser,
     create_openai_app,
@@ -880,3 +881,102 @@ def test_tiny_model_end_to_end_cli_smoke(tmp_path: Path) -> None:
     assert report["settings"]["temperature"] == 0.0
     assert report["ckpt_path"] == str(ckpt_path)
     assert isinstance(report["ckpt_sha256_head"], str) and len(report["ckpt_sha256_head"]) == 64
+
+
+def test_unified_engine_static_latent_cache_parity_and_reuse(tmp_path: Path) -> None:
+    tok = AutoTokenizer.from_pretrained("tokenizer")
+    real = len(tok)
+
+    for last_loop_kv in (False, True):
+        cfg = OSRTConfig(
+            dim=64,
+            heads=4,
+            head_dim=16,
+            num_kv_heads=2,
+            vocab_size=((real + 127) // 128) * 128,
+            real_vocab_size=real,
+            num_blocks=2,
+            recursive_loops=2,
+            num_routed_experts=4,
+            top_k_experts=2,
+            expert_hidden=64,
+            shared_expert_hidden=64,
+            max_position_embeddings=128,
+            use_hra=False,
+            situ_glu=True,
+            moe_grouped_gemm=False,
+            router_bias_in_gates=True,
+            last_loop_kv=last_loop_kv,
+            mtp_loss_weight=0.0,
+            bos_token_id=tok.bos_token_id,
+            eos_token_id=tok.eos_token_id,
+            pad_token_id=tok.pad_token_id,
+        )
+        torch.manual_seed(7)
+        model = OSRTForCausalLM(cfg).eval()
+        ckpt_path = tmp_path / f"tiny_static_{int(last_loop_kv)}.pt"
+        torch.save({"config": cfg.to_dict(), "model_state_dict": model.state_dict()}, ckpt_path)
+
+        engine = OSRTUnifiedEngine(
+            ckpt_path=str(ckpt_path),
+            tokenizer_path="tokenizer",
+            backend="cpu",
+            max_len=128,
+        )
+        assert engine._pt_model is not None
+
+        prompts = [
+            engine.encode_chat([{"role": "user", "content": "Hello"}]),
+            engine.encode_chat([{"role": "user", "content": "Write a tiny python helper."}]),
+        ]
+        ref_outputs = [
+            list(engine.stream_tokens(p, max_tokens=6, temperature=0.0))
+            for p in prompts
+        ]
+        assert all(len(out) > 0 for out in ref_outputs)
+
+        cache = engine._pt_model.prepare_for_rlvr_rollouts(
+            batch_size=1,
+            max_len=128,
+            cache_impl="static_latent",
+            compile_model=False,
+        )
+        engine._pt_cache = cache
+
+        fwd_calls: list[tuple[bool, bool]] = []
+        orig_fwd = engine._pt_model._fwd
+
+        def _spy_fwd(*args: Any, _orig=orig_fwd, _log=fwd_calls, **kwargs: Any) -> Any:
+            _log.append((kwargs.get("past_key_values") is cache, bool(kwargs.get("use_cache", False))))
+            return _orig(*args, **kwargs)
+
+        engine._pt_model._fwd = _spy_fwd  # type: ignore[method-assign]
+
+        for p, expected_dyn in zip(prompts, ref_outputs, strict=True):
+            fwd_calls.clear()
+            got = list(engine.stream_tokens(p, max_tokens=6, temperature=0.0))
+            assert fwd_calls[0] == (False, True)
+            if len(got) > 1:
+                assert all(call == (True, False) for call in fwd_calls[1:])
+                assert cache.py_cursor == len(p) + len(got) - 1
+            if not last_loop_kv:
+                assert got == expected_dyn
+            else:
+                assert len(cache.c) == cfg.num_blocks
+            gen_ref = engine._pt_model.generate(
+                torch.tensor([p], dtype=torch.long),
+                max_new_tokens=6,
+                temperature=0.0,
+                cache_impl="static_latent",
+                static_cache=cache,
+                stop_token_ids=engine.stop_ids,
+            )[0, len(p) :].tolist()
+            gen_ref = [t for t in gen_ref if t not in engine.stop_ids][: len(got)]
+            assert got == gen_ref
+
+        # Requesting a reduced loop count when cache holds all loops falls back cleanly.
+        if not last_loop_kv:
+            reduced_static = list(engine.stream_tokens(prompts[0], max_tokens=4, temperature=0.0, num_loops=1))
+            engine._pt_cache = None
+            reduced_dyn = list(engine.stream_tokens(prompts[0], max_tokens=4, temperature=0.0, num_loops=1))
+            assert reduced_static == reduced_dyn
