@@ -796,29 +796,18 @@ class _MLXRecursiveBlock(nn.Module):
                 v = v + self.v_from_k_b.astype(c_slice.dtype)
             v = v.reshape(B, total_len, self.kv_heads, self.head_dim)
 
-            # Transpose to (B, H, L, hd) for mx.fast.scaled_dot_product_attention
+            # Transpose to (B, H, L, hd) for mx.fast.scaled_dot_product_attention (zero-mask fused Metal FlashAttention!)
             q_sdpa = mx.transpose(q_rot, (0, 2, 1, 3))
             k_sdpa = mx.transpose(k, (0, 2, 1, 3))
             v_sdpa = mx.transpose(v, (0, 2, 1, 3))
 
             if window is not None and total_len > window:
-                q_pos = mx.arange(past_len, total_len)[:, None]
-                k_pos = mx.arange(total_len)[None, :]
-                keep = (k_pos <= q_pos) & (k_pos > (q_pos - window))
-                mask = mx.where(keep, 0.0, -1e9).astype(q_sdpa.dtype)
                 attn_h = mx.fast.scaled_dot_product_attention(
-                    q_sdpa, k_sdpa, v_sdpa, scale=self.scale, mask=mask,
-                )
-            elif past_len == 0:
-                attn_h = mx.fast.scaled_dot_product_attention(
-                    q_sdpa, k_sdpa, v_sdpa, scale=self.scale, mask="causal",
+                    q_sdpa, k_sdpa, v_sdpa, scale=self.scale, mask="causal", window_size=window,
                 )
             else:
-                q_pos = mx.arange(past_len, total_len)[:, None]
-                k_pos = mx.arange(total_len)[None, :]
-                mask = mx.where(k_pos <= q_pos, 0.0, -1e9).astype(q_sdpa.dtype)
                 attn_h = mx.fast.scaled_dot_product_attention(
-                    q_sdpa, k_sdpa, v_sdpa, scale=self.scale, mask=mask,
+                    q_sdpa, k_sdpa, v_sdpa, scale=self.scale, mask="causal",
                 )
             attn_out = mx.transpose(attn_h, (0, 2, 1, 3)).reshape(B, S, D).astype(x.dtype)
 
@@ -1093,8 +1082,15 @@ class OSRTMLXEngine:
         cache = self.make_cache(batch_size=1, num_loops=num_loops, kv_quant=kv_quant)
 
         t0 = time.perf_counter()
-        p_arr = mx.array([prompt_ids], dtype=mx.int32)
-        logits = self.step(p_arr, cache, num_loops=num_loops)
+        # Chunked prefill bounds peak activation memory even on 32K-128K agentic prompts
+        chunk_sz = 2048
+        logits = None
+        for start in range(0, len(prompt_ids), chunk_sz):
+            sub = prompt_ids[start : start + chunk_sz]
+            p_arr = mx.array([sub], dtype=mx.int32)
+            logits = self.step(p_arr, cache, num_loops=num_loops)
+            mx.eval(logits, *[c for c in cache.c if c is not None])
+        assert logits is not None
         next_tok = self._sample(logits, temperature=temperature, top_p=top_p)
         mx.eval(next_tok)
         t_prefill = time.perf_counter() - t0
