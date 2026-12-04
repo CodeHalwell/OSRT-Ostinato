@@ -801,6 +801,12 @@ rlvr_image = (
     if __import__("os").environ.get("OSRT_MODAL_VLLM") == "1"
     else image
 )
+star_image = (
+    base_image.pip_install("pytest")
+    .add_local_dir("src", "/root/src")
+    .add_local_dir("tokenizer", "/root/tokenizer")
+    .add_local_dir("scripts", "/root/scripts")
+)
 
 
 @app.function(
@@ -1462,6 +1468,815 @@ def run_kd_chat(
     }
 
 
+def _build_eval_harness_cmd(
+    ckpt_path: str,
+    out_json: str,
+    *,
+    max_turns: int = 6,
+    max_tokens: int = 512,
+    max_len: int = 16384,
+    compile_cuda: bool = True,
+    python_exe: str | None = None,
+) -> list[str]:
+    import sys
+
+    cmd = [
+        python_exe or sys.executable,
+        "/root/scripts/eval_agent_harness.py",
+        "--ckpt", ckpt_path,
+        "--tokenizer", "/root/tokenizer",
+        "--backend", "cuda",
+        "--max-len", str(max_len),
+        "--max-turns", str(max_turns),
+        "--max-tokens", str(max_tokens),
+        "--out", out_json,
+    ]
+    if compile_cuda:
+        cmd.append("--compile-cuda")
+    return cmd
+
+
+def _build_eval_weaknesses_cmd(
+    ckpt_path: str,
+    out_json: str,
+    *,
+    python_exe: str | None = None,
+) -> list[str]:
+    import sys
+
+    return [
+        python_exe or sys.executable,
+        "/root/scripts/eval_weaknesses.py",
+        "--ckpt", ckpt_path,
+        "--tokenizer", "/root/tokenizer",
+        "--device", "cuda",
+        "--out", out_json,
+    ]
+
+
+def _build_collect_rollouts_cmd(
+    *,
+    mode: str,
+    out_trajectories: str,
+    out_stats: str,
+    out_replay: str = "",
+    ckpt_path: str = "",
+    num_tasks: int = 0,
+    samples_per_task: int = 4,
+    temperature: float = 0.6,
+    max_turns: int = 6,
+    max_tokens: int = 512,
+    max_len: int = 16384,
+    seed: int = 42,
+    compile_cuda: bool = True,
+    python_exe: str | None = None,
+) -> list[str]:
+    import sys
+
+    cmd = [
+        python_exe or sys.executable,
+        "/root/scripts/collect_star_rollouts.py",
+        "--mode", mode,
+        "--tokenizer", "/root/tokenizer",
+        "--seed", str(seed),
+        "--out-trajectories", out_trajectories,
+        "--out-stats", out_stats,
+    ]
+    if out_replay:
+        cmd.extend(["--out-replay", out_replay])
+    if num_tasks > 0:
+        cmd.extend(["--num-tasks", str(num_tasks)])
+    if mode != "scripted":
+        cmd.extend([
+            "--ckpt", ckpt_path,
+            "--backend", "cuda",
+            "--max-len", str(max_len),
+            "--samples-per-task", str(samples_per_task),
+            "--temperature", str(temperature),
+            "--max-turns", str(max_turns),
+            "--max-tokens", str(max_tokens),
+        ])
+        if compile_cuda:
+            cmd.append("--compile-cuda")
+    return cmd
+
+
+def _build_train_star_cmd(
+    *,
+    ckpt_path: str,
+    out_dir: str,
+    run_id: str,
+    trajectories_jsonls: list[str],
+    replay_jsonl: str,
+    steps: int,
+    lr: float,
+    batch_size: int,
+    grad_accum: int,
+    max_seq_len: int,
+    replay_ratio: float,
+    wiseft_alphas: str,
+    seed: int = 42,
+    save_bf16: bool = True,
+    no_scripted_seeds: bool = True,
+    python_exe: str | None = None,
+) -> list[str]:
+    import sys
+
+    cmd = [
+        python_exe or sys.executable,
+        "/root/scripts/train_star_agent.py",
+        "--ckpt", ckpt_path,
+        "--tokenizer-path", "/root/tokenizer",
+        "--out-dir", out_dir,
+        "--run-id", run_id,
+        "--steps", str(steps),
+        "--warmup-steps", str(max(5, steps // 10)),
+        "--lr", str(lr),
+        "--batch-size", str(batch_size),
+        "--grad-accum", str(grad_accum),
+        "--max-seq-len", str(max_seq_len),
+        "--replay-ratio", str(replay_ratio),
+        "--seed", str(seed),
+    ]
+    if no_scripted_seeds:
+        cmd.append("--no-scripted-seeds")
+    if save_bf16:
+        cmd.append("--save-bf16")
+    if wiseft_alphas:
+        cmd.extend(["--wiseft-alphas", wiseft_alphas])
+    for path in trajectories_jsonls:
+        cmd.extend(["--trajectories-jsonl", path])
+    if replay_jsonl:
+        cmd.extend(["--replay-jsonl", replay_jsonl])
+    return cmd
+
+
+def _summarise_harness_report(report: dict) -> dict:
+    summary = report.get("summary") or {}
+    violations = dict(summary.get("protocol_violations") or {})
+    total_violations = sum(int(v) for v in violations.values())
+    return {
+        "total_tasks": int(summary.get("total_tasks", 0)),
+        "passed_tasks": int(summary.get("passed_tasks", 0)),
+        "overall_pass_rate": float(summary.get("overall_pass_rate", 0.0)),
+        "by_bucket": dict(summary.get("by_bucket") or {}),
+        "protocol_violations": violations,
+        "total_violations": total_violations,
+    }
+
+
+def _summarise_weaknesses_report(report: dict) -> dict:
+    return {
+        "total_passed": int(report.get("total_passed", 0)),
+        "total_probes": int(report.get("total_probes", 0)),
+        "pass_rate": float(report.get("pass_rate", 0.0)),
+        "categories": dict(report.get("categories") or {}),
+    }
+
+
+def _select_best_star_candidate(
+    candidates: list[dict],
+    *,
+    baseline_weak_rate: float | None = None,
+    max_weak_drop: float = 0.10,
+) -> dict:
+    if not candidates:
+        raise ValueError("Cannot select best STaR candidate from an empty list")
+    pool = candidates
+    if baseline_weak_rate is not None:
+        guarded = [
+            c for c in candidates
+            if float((c.get("weaknesses") or {}).get("pass_rate", 0.0)) >= baseline_weak_rate - max_weak_drop
+        ]
+        if guarded:
+            pool = guarded
+
+    def _score(cand: dict) -> tuple[float, int, float, int]:
+        h = cand.get("harness") or {}
+        w = cand.get("weaknesses") or {}
+        return (
+            float(h.get("overall_pass_rate", 0.0)),
+            -int(h.get("total_violations", 0)),
+            float(w.get("pass_rate", 0.0)),
+            int(h.get("passed_tasks", 0)),
+        )
+
+    return max(pool, key=_score)
+
+
+def _upload_hf_artifact(
+    api,
+    local_path: str,
+    path_in_repo: str,
+    repo_id: str,
+    commit_message: str,
+) -> str | None:
+    import os
+
+    if not repo_id or not os.path.isfile(local_path):
+        return None
+    api.upload_file(
+        path_or_fileobj=local_path,
+        path_in_repo=path_in_repo,
+        repo_id=repo_id,
+        repo_type="model",
+        commit_message=commit_message,
+    )
+    return path_in_repo
+
+
+def _evaluate_star_candidate(
+    *,
+    ckpt_path: str,
+    label: str,
+    hf_filename: str,
+    eval_dir: str,
+    env: dict,
+    api,
+    hf_repo: str,
+    round_tag: str,
+    max_turns: int = 6,
+    max_tokens: int = 512,
+    compile_cuda: bool = True,
+) -> dict:
+    import json
+    import os
+    import subprocess
+
+    os.makedirs(eval_dir, exist_ok=True)
+    stem = f"{round_tag}_{label}" if label else round_tag
+    harness_json = os.path.join(eval_dir, f"{stem}_agent_harness.json")
+    weak_json = os.path.join(eval_dir, f"{stem}_weaknesses.json")
+
+    subprocess.run(
+        _build_eval_harness_cmd(
+            ckpt_path,
+            harness_json,
+            max_turns=max_turns,
+            max_tokens=max_tokens,
+            compile_cuda=compile_cuda,
+        ),
+        env=env,
+        check=True,
+    )
+    subprocess.run(
+        _build_eval_weaknesses_cmd(ckpt_path, weak_json),
+        env=env,
+        check=True,
+    )
+    with open(harness_json, encoding="utf-8") as fh:
+        harness_raw = json.load(fh)
+    with open(weak_json, encoding="utf-8") as fh:
+        weak_raw = json.load(fh)
+
+    harness_hf = _upload_hf_artifact(
+        api,
+        harness_json,
+        f"evals/{stem}_agent_harness.json",
+        hf_repo,
+        f"Add agent harness eval for {stem}",
+    )
+    weak_hf = _upload_hf_artifact(
+        api,
+        weak_json,
+        f"evals/{stem}_weaknesses.json",
+        hf_repo,
+        f"Add weakness eval for {stem}",
+    )
+    return {
+        "label": label or round_tag,
+        "ckpt_path": ckpt_path,
+        "hf_filename": hf_filename,
+        "harness": _summarise_harness_report(harness_raw),
+        "weaknesses": _summarise_weaknesses_report(weak_raw),
+        "harness_eval_hf": harness_hf,
+        "weaknesses_eval_hf": weak_hf,
+    }
+
+
+def _comparison_row(entry: dict) -> dict:
+    h = entry.get("harness") or {}
+    w = entry.get("weaknesses") or {}
+    return {
+        "checkpoint": entry.get("hf_filename"),
+        "overall_pass_rate": h.get("overall_pass_rate"),
+        "passed_tasks": h.get("passed_tasks"),
+        "total_tasks": h.get("total_tasks"),
+        "by_bucket": {
+            b: stats.get("pass_rate")
+            for b, stats in (h.get("by_bucket") or {}).items()
+        },
+        "protocol_violations": h.get("protocol_violations"),
+        "total_violations": h.get("total_violations"),
+        "weaknesses_pass_rate": w.get("pass_rate"),
+        "weaknesses_passed": w.get("total_passed"),
+        "weaknesses_total": w.get("total_probes"),
+    }
+
+
+def _run_star_round(
+    *,
+    round_idx: int,
+    current_best_ckpt: str,
+    work_dir: str,
+    scripted_traj: str,
+    replay_jsonl: str,
+    acc_self_star_trajs: list[str],
+    extra_traces_path: str,
+    steps: int,
+    lr: float,
+    batch_size: int,
+    grad_accum: int,
+    max_seq_len: int,
+    replay_ratio: float,
+    samples_per_task: int,
+    rollout_tasks: int,
+    rollout_temp: float,
+    wiseft_alphas: str,
+    baseline_weak_rate: float | None,
+    env: dict,
+    api,
+    hf_repo: str,
+) -> tuple[dict, dict]:
+    import json
+    import os
+    import subprocess
+
+    r_tag = f"r{round_idx}"
+    r_dir = os.path.join(work_dir, r_tag)
+    ckpt_dir = os.path.join(r_dir, "ckpts")
+    eval_dir = os.path.join(r_dir, "evals")
+    os.makedirs(ckpt_dir, exist_ok=True)
+    os.makedirs(eval_dir, exist_ok=True)
+
+    self_star_traj = os.path.join(r_dir, f"{r_tag}_self_star_trajectories.jsonl")
+    self_star_stats_path = os.path.join(r_dir, f"{r_tag}_self_star_stats.json")
+    subprocess.run(
+        _build_collect_rollouts_cmd(
+            mode="self_star",
+            ckpt_path=current_best_ckpt,
+            num_tasks=rollout_tasks,
+            samples_per_task=samples_per_task,
+            temperature=rollout_temp,
+            seed=100 * round_idx,
+            out_trajectories=self_star_traj,
+            out_stats=self_star_stats_path,
+        ),
+        env=env,
+        check=True,
+    )
+    _upload_hf_artifact(
+        api,
+        self_star_stats_path,
+        f"data/{r_tag}_self_star_stats.json",
+        hf_repo,
+        f"Add self-STaR rollout stats ({r_tag})",
+    )
+    if os.path.isfile(self_star_traj) and os.path.getsize(self_star_traj) > 0:
+        acc_self_star_trajs.append(self_star_traj)
+        _upload_hf_artifact(
+            api,
+            self_star_traj,
+            f"data/{r_tag}_self_star_trajectories.jsonl",
+            hf_repo,
+            f"Add verified self-STaR trajectories ({r_tag})",
+        )
+
+    rollout_stats: dict = {}
+    if os.path.isfile(self_star_stats_path):
+        with open(self_star_stats_path, encoding="utf-8") as fh:
+            rollout_stats = json.load(fh)
+
+    traj_inputs = [scripted_traj, *acc_self_star_trajs]
+    if extra_traces_path:
+        traj_inputs.append(extra_traces_path)
+    run_id = f"star-v1-{r_tag}"
+    subprocess.run(
+        _build_train_star_cmd(
+            ckpt_path=current_best_ckpt,
+            out_dir=ckpt_dir,
+            run_id=run_id,
+            trajectories_jsonls=traj_inputs,
+            replay_jsonl=replay_jsonl,
+            steps=steps,
+            lr=lr,
+            batch_size=batch_size,
+            grad_accum=grad_accum,
+            max_seq_len=max_seq_len,
+            replay_ratio=replay_ratio,
+            wiseft_alphas=wiseft_alphas,
+            seed=42 + round_idx,
+            save_bf16=True,
+            no_scripted_seeds=True,
+        ),
+        env=env,
+        check=True,
+    )
+
+    summary_path = os.path.join(ckpt_dir, f"osrt_star_{run_id}_summary.json")
+    with open(summary_path, encoding="utf-8") as fh:
+        train_summary = json.load(fh)
+    _upload_hf_artifact(
+        api,
+        summary_path,
+        f"evals/{r_tag}_train_summary.json",
+        hf_repo,
+        f"Add STaR train summary ({r_tag})",
+    )
+
+    candidate_specs: list[tuple[str, str, str]] = [
+        ("final", train_summary["final_ckpt"], f"{r_tag}_final.pt"),
+    ]
+    for alpha_key, w_path in (train_summary.get("wiseft_ckpts") or {}).items():
+        candidate_specs.append((f"wiseft_{alpha_key}", w_path, f"{r_tag}_wiseft_{alpha_key}.pt"))
+
+    evaluated: list[dict] = []
+    for label, cand_path, hf_name in candidate_specs:
+        _upload_hf_artifact(
+            api,
+            cand_path,
+            hf_name,
+            hf_repo,
+            f"Upload STaR checkpoint {hf_name}",
+        )
+        ev = _evaluate_star_candidate(
+            ckpt_path=cand_path,
+            label=label,
+            hf_filename=hf_name,
+            eval_dir=eval_dir,
+            env=env,
+            api=api,
+            hf_repo=hf_repo,
+            round_tag=r_tag,
+        )
+        evaluated.append(ev)
+
+    winner = _select_best_star_candidate(evaluated, baseline_weak_rate=baseline_weak_rate)
+    round_report = {
+        "round": round_idx,
+        "run_id": run_id,
+        "steps": steps,
+        "lr": lr,
+        "rollout_seed": 100 * round_idx,
+        "rollout_stats": rollout_stats,
+        "train_summary": {
+            "train_loss": train_summary.get("train_loss"),
+            "val_loss_start": train_summary.get("val_loss_start"),
+            "val_loss_end": train_summary.get("val_loss_end"),
+            "train_examples": train_summary.get("train_examples"),
+            "val_examples": train_summary.get("val_examples"),
+            "dropped_for_length": train_summary.get("dropped_for_length", 0),
+        },
+        "candidates": evaluated,
+        "winner": winner,
+    }
+    return round_report, winner
+
+
+@app.function(
+    gpu=GPU,
+    image=star_image,
+    timeout=4 * 3600,
+    volumes={"/vol": vol},
+    secrets=[modal.Secret.from_name("hf-secret")],
+)
+def run_eval_agent_harness(
+    init_hf_repo: str,
+    init_hf_file: str,
+    hf_repo: str = "",
+    out_name: str = "evals/agent_harness_eval.json",
+    max_turns: int = 6,
+    max_tokens: int = 512,
+    compile_cuda: bool = True,
+) -> dict:
+    """Run the 40-task coding-agent harness eval on Modal CUDA and upload provenance-stamped JSON."""
+    import json
+    import os
+    import subprocess
+
+    from huggingface_hub import HfApi, hf_hub_download
+
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    os.environ["HF_HUB_DISABLE_XET"] = "1"
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = "/vol/inductor_cache"
+    vol.reload()
+
+    target_repo = "" if hf_repo.lower() == "none" else (hf_repo or init_hf_repo)
+    out_json = "/tmp/agent_harness_eval.json"
+    env = {**os.environ, "PYTHONPATH": "/root/src:/root"}
+    try:
+        ckpt_path = hf_hub_download(
+            init_hf_repo, init_hf_file, local_dir="/root/eval_agent_harness_ckpt",
+        )
+        subprocess.run(
+            _build_eval_harness_cmd(
+                ckpt_path,
+                out_json,
+                max_turns=max_turns,
+                max_tokens=max_tokens,
+                max_len=16384,
+                compile_cuda=compile_cuda,
+            ),
+            env=env,
+            check=True,
+        )
+        with open(out_json, encoding="utf-8") as fh:
+            report = json.load(fh)
+        if target_repo:
+            api = HfApi()
+            api.create_repo(target_repo, private=True, exist_ok=True)
+            _upload_hf_artifact(
+                api,
+                out_json,
+                out_name,
+                target_repo,
+                f"Add 40-task agent harness eval for {init_hf_file}",
+            )
+    finally:
+        vol.commit()
+
+    summary = _summarise_harness_report(report)
+    return {
+        "init_hf_repo": init_hf_repo,
+        "init_hf_file": init_hf_file,
+        "hf_repo": target_repo,
+        "out_name": out_name,
+        **summary,
+        "provenance": report.get("provenance"),
+    }
+
+
+@app.function(
+    gpu=TRUNK_GPU,
+    image=star_image,
+    timeout=6 * 3600,
+    volumes={"/vol": vol},
+    secrets=[modal.Secret.from_name("hf-secret"),
+             modal.Secret.from_name("wandb-secret")],
+)
+def run_star_agent(
+    init_hf_repo: str,
+    init_hf_file: str,
+    hf_repo: str = "HallD/OSRT-Ostinato-star-v1",
+    rounds: int = 2,
+    steps_r1: int = 200,
+    steps_r2: int = 150,
+    lr_r1: float = 5e-6,
+    lr_r2: float = 3e-6,
+    batch_size: int = 2,
+    grad_accum: int = 4,
+    max_seq_len: int = 8192,
+    replay_ratio: float = 0.25,
+    samples_per_task: int = 4,
+    rollout_tasks: int = 80,
+    rollout_temp: float = 0.6,
+    wiseft_alphas: str = "0.5,0.7",
+    extra_traces_hf_repo: str = "",
+    extra_traces_hf_file: str = "",
+) -> dict:
+    """End-to-end multi-round STaR flywheel on Modal B200 with 40-task harness + weakness evals."""
+    import json
+    import os
+    import subprocess
+
+    from huggingface_hub import HfApi, hf_hub_download
+
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    os.environ["HF_HUB_DISABLE_XET"] = "1"
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = "/vol/inductor_cache"
+    vol.reload()
+
+    hf_repo = "" if hf_repo.lower() == "none" else hf_repo
+    if bool(extra_traces_hf_repo) != bool(extra_traces_hf_file):
+        raise ValueError(
+            "Provide both extra_traces_hf_repo and extra_traces_hf_file, or neither"
+        )
+    api = HfApi()
+    if hf_repo:
+        api.create_repo(hf_repo, private=True, exist_ok=True)
+
+    run_slug = hf_repo.split("/")[-1] if hf_repo else "star_v1"
+    work_dir = f"/vol/{run_slug}"
+    data_dir = os.path.join(work_dir, "data")
+    os.makedirs(data_dir, exist_ok=True)
+    env = {**os.environ, "PYTHONPATH": "/root/src:/root"}
+
+    try:
+        base_ckpt = hf_hub_download(
+            init_hf_repo, init_hf_file, local_dir="/root/base_star",
+        )
+        baseline = _evaluate_star_candidate(
+            ckpt_path=base_ckpt,
+            label="",
+            hf_filename=init_hf_file,
+            eval_dir=os.path.join(work_dir, "baseline_evals"),
+            env=env,
+            api=api,
+            hf_repo=hf_repo,
+            round_tag="baseline",
+        )
+        baseline_weak_rate = baseline["weaknesses"]["pass_rate"]
+
+        scripted_traj = os.path.join(data_dir, "scripted_trajectories.jsonl")
+        replay_jsonl = os.path.join(data_dir, "general_replay.jsonl")
+        scripted_stats = os.path.join(data_dir, "scripted_stats.json")
+        subprocess.run(
+            _build_collect_rollouts_cmd(
+                mode="scripted",
+                out_trajectories=scripted_traj,
+                out_replay=replay_jsonl,
+                out_stats=scripted_stats,
+                seed=42,
+            ),
+            env=env,
+            check=True,
+        )
+        _upload_hf_artifact(
+            api,
+            scripted_stats,
+            "data/scripted_stats.json",
+            hf_repo,
+            "Add execution-verified scripted seed stats",
+        )
+
+        extra_traces_path = ""
+        if extra_traces_hf_repo and extra_traces_hf_file:
+            extra_traces_path = hf_hub_download(
+                extra_traces_hf_repo,
+                extra_traces_hf_file,
+                local_dir=os.path.join(data_dir, "extra_traces"),
+            )
+
+        current_best_ckpt = base_ckpt
+        acc_self_star_trajs: list[str] = []
+        round_reports: list[dict] = []
+        all_candidates: list[dict] = [baseline]
+        comparison: dict[str, dict] = {"baseline": _comparison_row(baseline)}
+
+        for r in range(1, max(1, int(rounds)) + 1):
+            r_steps = steps_r1 if r == 1 else steps_r2
+            r_lr = lr_r1 if r == 1 else lr_r2
+            r_report, r_winner = _run_star_round(
+                round_idx=r,
+                current_best_ckpt=current_best_ckpt,
+                work_dir=work_dir,
+                scripted_traj=scripted_traj,
+                replay_jsonl=replay_jsonl,
+                acc_self_star_trajs=acc_self_star_trajs,
+                extra_traces_path=extra_traces_path,
+                steps=r_steps,
+                lr=r_lr,
+                batch_size=batch_size,
+                grad_accum=grad_accum,
+                max_seq_len=max_seq_len,
+                replay_ratio=replay_ratio,
+                samples_per_task=samples_per_task,
+                rollout_tasks=rollout_tasks,
+                rollout_temp=rollout_temp,
+                wiseft_alphas=wiseft_alphas,
+                baseline_weak_rate=baseline_weak_rate,
+                env=env,
+                api=api,
+                hf_repo=hf_repo,
+            )
+            round_reports.append(r_report)
+            all_candidates.extend(r_report["candidates"])
+            comparison[f"r{r}"] = _comparison_row(r_winner)
+            current_best_ckpt = r_winner["ckpt_path"]
+            vol.commit()
+
+        overall_winner = _select_best_star_candidate(
+            all_candidates, baseline_weak_rate=baseline_weak_rate,
+        )
+        result = {
+            "hf_repo": hf_repo,
+            "init_hf_repo": init_hf_repo,
+            "init_hf_file": init_hf_file,
+            "rounds": rounds,
+            "baseline": baseline,
+            "round_results": round_reports,
+            "comparison": comparison,
+            "winning_checkpoint": overall_winner["hf_filename"],
+            "winning_summary": _comparison_row(overall_winner),
+        }
+        summary_out = os.path.join(work_dir, "star_flywheel_summary.json")
+        with open(summary_out, "w", encoding="utf-8") as fh:
+            json.dump(result, fh, indent=2)
+            fh.write("\n")
+        _upload_hf_artifact(
+            api,
+            summary_out,
+            "evals/star_flywheel_summary.json",
+            hf_repo,
+            "Add STaR flywheel comparison summary",
+        )
+        return result
+    finally:
+        vol.commit()
+
+
+def _dispatch_eval_and_star(
+    *,
+    soup_run: bool,
+    hf_repo: str,
+    soup_ckpts: str,
+    soup_sft_eval: bool,
+    soup_push: bool,
+    soup_weights: str,
+    soup_out_name: str,
+    eval_long_ctx: bool,
+    init_hf_repo: str,
+    init_hf_file: str,
+    eval_lengths: str,
+    eval_max_pos: int,
+    eval_yarn_factor: float,
+    eval_window: int,
+    eval_kv_quant: str,
+    eval_longwriter: int,
+    eval_n_per_task: int,
+    eval_chat_format: bool,
+    eval_weaknesses: bool,
+    eval_agent_harness: bool,
+    eval_harness_out_name: str,
+    eval_harness_max_turns: int,
+    eval_harness_max_tokens: int,
+    eval_harness_compile_cuda: bool,
+    spawn: bool,
+    star_run: bool,
+    star_rounds: int,
+    star_steps_r1: int,
+    star_steps_r2: int,
+    star_lr_r1: float,
+    star_lr_r2: float,
+    star_batch_size: int,
+    star_grad_accum: int,
+    star_max_seq_len: int,
+    star_replay_ratio: float,
+    star_rollout_tasks: int,
+    star_samples_per_task: int,
+    star_rollout_temp: float,
+    star_wiseft_alphas: str,
+    star_extra_traces_repo: str,
+    star_extra_traces_file: str,
+) -> bool:
+    if soup_run:
+        res = run_soup.remote(
+            hf_repo, soup_ckpts, soup_sft_eval, soup_push,
+            weights=soup_weights, out_name=soup_out_name,
+        )
+        print(res)
+        return True
+    if eval_long_ctx:
+        res = run_eval_long_ctx.remote(
+            init_hf_repo, init_hf_file, eval_lengths, eval_max_pos,
+            eval_yarn_factor, eval_window, eval_kv_quant, eval_longwriter,
+            eval_n_per_task, eval_chat_format, eval_weaknesses, hf_repo,
+        )
+        print(res)
+        return True
+    if eval_agent_harness:
+        if spawn:
+            call = run_eval_agent_harness.spawn(
+                init_hf_repo, init_hf_file, hf_repo,
+                eval_harness_out_name, eval_harness_max_turns,
+                eval_harness_max_tokens, eval_harness_compile_cuda,
+            )
+            print(
+                f"spawned eval-agent-harness: {call.object_id} "
+                f"(init={init_hf_repo}/{init_hf_file}, out={eval_harness_out_name})"
+            )
+        else:
+            res = run_eval_agent_harness.remote(
+                init_hf_repo, init_hf_file, hf_repo,
+                eval_harness_out_name, eval_harness_max_turns,
+                eval_harness_max_tokens, eval_harness_compile_cuda,
+            )
+            print(res)
+        return True
+    if star_run:
+        target_repo = (
+            ""
+            if hf_repo.lower() == "none"
+            else (hf_repo or "HallD/OSRT-Ostinato-star-v1")
+        )
+        call = run_star_agent.spawn(
+            init_hf_repo, init_hf_file, target_repo,
+            star_rounds, star_steps_r1, star_steps_r2,
+            star_lr_r1, star_lr_r2, star_batch_size, star_grad_accum,
+            star_max_seq_len, star_replay_ratio,
+            star_samples_per_task, star_rollout_tasks, star_rollout_temp,
+            star_wiseft_alphas, star_extra_traces_repo, star_extra_traces_file,
+        )
+        print(
+            f"spawned star-agent: {call.object_id} — mirrors to {target_repo} "
+            f"(init={init_hf_repo}/{init_hf_file}, rounds={star_rounds}, "
+            f"steps={star_steps_r1}/{star_steps_r2}, tasks={star_rollout_tasks}x{star_samples_per_task}, "
+            f"wiseft={star_wiseft_alphas}, gpu={TRUNK_GPU})"
+        )
+        return True
+    return False
+
+
 @app.local_entrypoint()
 def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          spawn: bool = False, sanity: bool = False, sanity_steps: int = 30,
@@ -1481,6 +2296,18 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          eval_window: int = 0, eval_kv_quant: str = "",
          eval_longwriter: int = 4096, eval_n_per_task: int = 25,
          eval_chat_format: bool = True, eval_weaknesses: bool = False,
+         eval_agent_harness: bool = False,
+         eval_harness_out_name: str = "evals/agent_harness_eval.json",
+         eval_harness_max_turns: int = 6, eval_harness_max_tokens: int = 512,
+         eval_harness_compile_cuda: bool = True,
+         star_run: bool = False, star_rounds: int = 2,
+         star_steps_r1: int = 200, star_steps_r2: int = 150,
+         star_lr_r1: float = 5e-6, star_lr_r2: float = 3e-6,
+         star_batch_size: int = 2, star_grad_accum: int = 4,
+         star_max_seq_len: int = 8192, star_replay_ratio: float = 0.25,
+         star_rollout_tasks: int = 80, star_samples_per_task: int = 4,
+         star_rollout_temp: float = 0.6, star_wiseft_alphas: str = "0.5,0.7",
+         star_extra_traces_repo: str = "", star_extra_traces_file: str = "",
          rlvr_run: bool = False, rlvr_steps: int = 500,
          rlvr_group_size: int = 8, rlvr_prompts: int = 4,
          rlvr_lr: float = 2e-6,
@@ -1516,23 +2343,36 @@ def main(arm: str = "a", total_steps: int = 8000, seq_len: int = 2048,
          kd_chat_wandb_name: str = "osrt-v7-kd-chat-v2",
          micro_batch_scale: float = 1.0, wandb_run_id: str = "") -> None:
     """Stages: --stage-config <name> (long_ctx_32k/128k/256k, full_sft_v2/long),
-    --eval-long-ctx, --rlvr-run, --vision-stage align|sft, --qat-mode q4|q2,
-    --midtrain-v5-run, --trunk-run (the run), --sanity (30-step gate), or one
-    ladder --arm (a, b, c, dense, hra, g4)."""
-    if soup_run:
-        res = run_soup.remote(
-            hf_repo, soup_ckpts, soup_sft_eval, soup_push,
-            weights=soup_weights, out_name=soup_out_name,
-        )
-        print(res)
-        return
-    if eval_long_ctx:
-        res = run_eval_long_ctx.remote(
-            init_hf_repo, init_hf_file, eval_lengths, eval_max_pos,
-            eval_yarn_factor, eval_window, eval_kv_quant, eval_longwriter,
-            eval_n_per_task, eval_chat_format, eval_weaknesses, hf_repo,
-        )
-        print(res)
+    --eval-long-ctx, --eval-agent-harness, --star-run, --rlvr-run,
+    --vision-stage align|sft, --qat-mode q4|q2, --midtrain-v5-run,
+    --trunk-run (the run), --sanity (30-step gate), or one ladder --arm."""
+    if _dispatch_eval_and_star(
+        soup_run=soup_run, hf_repo=hf_repo, soup_ckpts=soup_ckpts,
+        soup_sft_eval=soup_sft_eval, soup_push=soup_push,
+        soup_weights=soup_weights, soup_out_name=soup_out_name,
+        eval_long_ctx=eval_long_ctx, init_hf_repo=init_hf_repo,
+        init_hf_file=init_hf_file, eval_lengths=eval_lengths,
+        eval_max_pos=eval_max_pos, eval_yarn_factor=eval_yarn_factor,
+        eval_window=eval_window, eval_kv_quant=eval_kv_quant,
+        eval_longwriter=eval_longwriter, eval_n_per_task=eval_n_per_task,
+        eval_chat_format=eval_chat_format, eval_weaknesses=eval_weaknesses,
+        eval_agent_harness=eval_agent_harness,
+        eval_harness_out_name=eval_harness_out_name,
+        eval_harness_max_turns=eval_harness_max_turns,
+        eval_harness_max_tokens=eval_harness_max_tokens,
+        eval_harness_compile_cuda=eval_harness_compile_cuda,
+        spawn=spawn, star_run=star_run, star_rounds=star_rounds,
+        star_steps_r1=star_steps_r1, star_steps_r2=star_steps_r2,
+        star_lr_r1=star_lr_r1, star_lr_r2=star_lr_r2,
+        star_batch_size=star_batch_size, star_grad_accum=star_grad_accum,
+        star_max_seq_len=star_max_seq_len, star_replay_ratio=star_replay_ratio,
+        star_rollout_tasks=star_rollout_tasks,
+        star_samples_per_task=star_samples_per_task,
+        star_rollout_temp=star_rollout_temp,
+        star_wiseft_alphas=star_wiseft_alphas,
+        star_extra_traces_repo=star_extra_traces_repo,
+        star_extra_traces_file=star_extra_traces_file,
+    ):
         return
     if kd_run:
         target_repo = (
