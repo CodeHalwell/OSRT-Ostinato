@@ -21,7 +21,9 @@ pretraining loader): labels[j] is the target that position j-1 predicts.
 from __future__ import annotations
 
 import json
+import random
 import re
+from collections.abc import Callable
 
 import torch
 from torch import Tensor
@@ -29,8 +31,13 @@ from torch import Tensor
 from osrt.chat_format import (
     ASSISTANT,
     END_TURN,
+    SYSTEM,
     TOOL_CALL,
     TOOL_CALL_END,
+    TOOL_RESULT,
+    USER,
+    encode_agent_chat,
+    encode_chat_messages,
     render_chat,
 )
 from osrt.data import (
@@ -149,9 +156,13 @@ def _as_messages(example: dict) -> tuple[list[dict], list[dict] | str | None] | 
                 ):
                     continue
                 rc = m.get("reasoning_content")
-                if (
+                is_asst_role = (
                     isinstance(role, str)
                     and role.strip().lower() in ("assistant", "gpt", "model")
+                )
+                has_tcs = bool(m.get("tool_calls"))
+                if (
+                    is_asst_role
                     and isinstance(rc, str)
                     and rc.strip()
                     and isinstance(content, str)
@@ -164,6 +175,15 @@ def _as_messages(example: dict) -> tuple[list[dict], list[dict] | str | None] | 
                         f"<|think|>{rc_clean}<|/think|>"
                         f"<|answer|>{ans_clean}<|/answer|>"
                     )
+                elif (
+                    is_asst_role
+                    and has_tcs
+                    and isinstance(rc, str)
+                    and rc.strip()
+                    and (content is None or (isinstance(content, str) and not content.strip()))
+                ):
+                    rc_clean = _rewrite_reasoning_tags(rc.strip())
+                    content = f"<|think|>{rc_clean}<|/think|>"
                 elif isinstance(content, str):
                     content = _rewrite_reasoning_tags(content)
                 if isinstance(role, str) and isinstance(content, str):
@@ -674,13 +694,27 @@ FORMAT_MSG_SFT["sft_unused_tools"] = parse_sft_unused_tools
 
 
 def assistant_labels(
-    input_ids: Tensor, assistant_id: int, end_turn_id: int, in_assistant: bool,
+    input_ids: Tensor,
+    assistant_id: int,
+    end_turn_id: int,
+    in_assistant: bool,
+    *,
+    stop_before_ids: set[int] | frozenset[int] | None = None,
 ) -> tuple[Tensor, bool]:
     """Labels for one packed window: the token itself inside assistant spans,
-    IGNORE_INDEX elsewhere. Returns the carried-over span state."""
+    IGNORE_INDEX elsewhere. Returns the carried-over span state.
+
+    Any token in `stop_before_ids` (e.g. `<|tool_result|>`, `<|user|>`,
+    `<|system|>`, `<|end_of_text|>`) ends supervision BEFORE labelling that
+    token so tool observations in `omit_tool_call_end_turn` trajectories and
+    subsequent packed documents can never leak SFT loss.
+    """
     ids = input_ids.tolist()
     labels = [IGNORE_INDEX] * len(ids)
+    stop_set = stop_before_ids or ()
     for j, t in enumerate(ids):
+        if t in stop_set:
+            in_assistant = False
         if in_assistant:
             labels[j] = t
         if t == assistant_id:
@@ -690,12 +724,128 @@ def assistant_labels(
     return torch.tensor(labels, dtype=torch.long), in_assistant
 
 
+def split_records_by_group(
+    records: list[dict],
+    *,
+    group_key: str | Callable[[dict], str] = "conversation_id",
+    val_fraction: float = 0.1,
+    seed: int = 42,
+) -> tuple[list[dict], list[dict]]:
+    """Split records into disjoint `(train, val)` partitions by conversation/family ID.
+
+    Always call BEFORE upsampling or expanding multi-turn conversations into
+    per-action rows so zero groups can leak across train and validation.
+    """
+    if not records or val_fraction <= 0.0:
+        return list(records), []
+    key_fn: Callable[[dict], str] = (
+        group_key
+        if callable(group_key)
+        else (lambda r: str(r.get(group_key) or r.get("trace_id") or id(r)))
+    )
+    grouped: dict[str, list[dict]] = {}
+    for rec in records:
+        grouped.setdefault(key_fn(rec), []).append(rec)
+    groups = sorted(grouped.keys())
+    if len(groups) < 2:
+        return list(records), []
+    rng = random.Random(seed)
+    rng.shuffle(groups)
+    n_val = max(1, min(len(groups) - 1, round(len(groups) * val_fraction)))
+    val_set = set(groups[:n_val])
+    train_out: list[dict] = []
+    val_out: list[dict] = []
+    for rec in records:
+        if key_fn(rec) in val_set:
+            val_out.append(rec)
+        else:
+            train_out.append(rec)
+    return train_out, val_out
+
+
+def summarise_response_token_mix(
+    records: list[dict],
+    tok,
+    *,
+    bucket_key: str = "bucket",
+    omit_tool_call_end_turn: bool = True,
+    wrap_tool_untrusted: bool = False,
+) -> dict[str, dict[str, float | int]]:
+    """Measure exact per-bucket rows, total tokens, and supervised response tokens."""
+    a_id = int(tok.convert_tokens_to_ids(ASSISTANT))
+    e_id = int(tok.convert_tokens_to_ids(END_TURN))
+    stop_before = frozenset(
+        int(x)
+        for x in (
+            tok.convert_tokens_to_ids(TOOL_RESULT),
+            tok.convert_tokens_to_ids(USER),
+            tok.convert_tokens_to_ids(SYSTEM),
+            tok.eos_token_id,
+        )
+        if x is not None and x >= 0
+    )
+    counts: dict[str, dict[str, int]] = {}
+    for rec in records:
+        bucket = str(rec.get(bucket_key, "default"))
+        msgs = rec.get("messages") or []
+        tools = rec.get("tools")
+        if omit_tool_call_end_turn:
+            ids = encode_agent_chat(
+                tok,
+                msgs,
+                tools=tools,
+                wrap_tool_untrusted=wrap_tool_untrusted,
+            )
+        else:
+            ids = encode_chat_messages(
+                tok,
+                msgs,
+                tools=tools,
+                wrap_tool_untrusted=wrap_tool_untrusted,
+            )
+        if not ids:
+            continue
+        labels, _ = assistant_labels(
+            torch.tensor(ids, dtype=torch.long),
+            a_id,
+            e_id,
+            False,
+            stop_before_ids=stop_before,
+        )
+        sup_toks = int((labels != IGNORE_INDEX).sum().item())
+        slot = counts.setdefault(
+            bucket, {"rows": 0, "total_tokens": 0, "response_tokens": 0},
+        )
+        slot["rows"] += 1
+        slot["total_tokens"] += len(ids)
+        slot["response_tokens"] += sup_toks
+
+    tot_rows = max(1, sum(v["rows"] for v in counts.values()))
+    tot_all = max(1, sum(v["total_tokens"] for v in counts.values()))
+    tot_resp = max(1, sum(v["response_tokens"] for v in counts.values()))
+    summary: dict[str, dict[str, float | int]] = {}
+    for bucket, v in sorted(counts.items()):
+        summary[bucket] = {
+            **v,
+            "row_share": round(v["rows"] / tot_rows, 4),
+            "total_token_share": round(v["total_tokens"] / tot_all, 4),
+            "response_token_share": round(v["response_tokens"] / tot_resp, 4),
+        }
+    return summary
+
+
 class SFTStream(TokenStream):
     """`TokenStream` windows with assistant-only labels and resume-safe span state."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._in_assistant = False
+        self.total_tokens = 0
+        self.supervised_tokens = 0
+
+    @property
+    def supervised_token_fraction(self) -> float:
+        return self.supervised_tokens / max(self.total_tokens, 1)
 
     def state_dict(self) -> dict | None:
         sd = super().state_dict()
@@ -707,6 +857,16 @@ class SFTStream(TokenStream):
         tok = _load_tokenizer(self.tok_name)
         a_id = int(tok.convert_tokens_to_ids(ASSISTANT))
         e_id = int(tok.convert_tokens_to_ids(END_TURN))
+        stop_before = frozenset(
+            int(x)
+            for x in (
+                tok.convert_tokens_to_ids(TOOL_RESULT),
+                tok.convert_tokens_to_ids(USER),
+                tok.convert_tokens_to_ids(SYSTEM),
+                tok.eos_token_id,
+            )
+            if x is not None and x >= 0
+        )
         in_assistant = False
         if (
             isinstance(self.resume_state, dict)
@@ -716,8 +876,16 @@ class SFTStream(TokenStream):
             in_assistant = bool(self.resume_state.get("sft_in_assistant", False))
         self._in_assistant = in_assistant
         for input_ids, _ in super().__iter__():
-            labels, in_assistant = assistant_labels(input_ids, a_id, e_id, in_assistant)
+            labels, in_assistant = assistant_labels(
+                input_ids,
+                a_id,
+                e_id,
+                in_assistant,
+                stop_before_ids=stop_before,
+            )
             self._in_assistant = in_assistant
+            self.total_tokens += int(input_ids.numel())
+            self.supervised_tokens += int((labels != IGNORE_INDEX).sum().item())
             yield input_ids, labels
 
 

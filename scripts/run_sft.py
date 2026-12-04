@@ -16,10 +16,50 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 
+def resolve_sft_model_config(
+    base_ckpt_path: str,
+    tokenizer_path: str,
+    *,
+    legacy_gates: bool = True,
+):
+    """Restore saved `OSRTConfig` from `base_ckpt_path`, preserving YaRN/window settings."""
+    import torch
+    from transformers import AutoTokenizer
+
+    from osrt.config import OSRTConfig
+    from osrt.presets import OSRT_V7, build_config
+    from osrt.tokenizer_contract import validate_tokenizer_contract
+
+    tok = AutoTokenizer.from_pretrained(tokenizer_path)
+    validate_tokenizer_contract(tok)
+    real = len(tok)
+    if real != OSRT_V7["real_vocab_size"]:
+        raise SystemExit(f"tokenizer {real} != preset {OSRT_V7['real_vocab_size']}")
+    ckpt = torch.load(base_ckpt_path, map_location="cpu", weights_only=False)
+    saved_cfg = ckpt.get("config") if isinstance(ckpt, dict) else None
+    del ckpt
+    if isinstance(saved_cfg, dict) and saved_cfg:
+        cfg = OSRTConfig.from_dict(saved_cfg)
+        cfg.fused_cross_entropy_chunks = 8
+        cfg.mtp_loss_weight = 0.0
+        return cfg
+    return build_config(
+        vocab_size=((real + 127) // 128) * 128,
+        real_vocab_size=real,
+        bos_token_id=tok.bos_token_id,
+        eos_token_id=tok.eos_token_id,
+        pad_token_id=tok.pad_token_id,
+        fused_cross_entropy_chunks=8,
+        router_bias_in_gates=legacy_gates,
+        mtp_loss_weight=0.0,
+    )
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--base-repo", required=True)
-    p.add_argument("--base-file", required=True)
+    p.add_argument("--base-repo", default="")
+    p.add_argument("--base-file", default="")
+    p.add_argument("--base-ckpt", default="", help="Local checkpoint path (skips HF download)")
     p.add_argument("--tokenizer", default="./tokenizer")
     p.add_argument("--out-dir", default="./checkpoints/sft")
     p.add_argument("--steps", type=int, default=0, help="0 = SFTProbeConfig default")
@@ -40,15 +80,15 @@ def main() -> None:
     import torch
     from huggingface_hub import HfApi, hf_hub_download
     from safetensors.torch import save_file
-    from transformers import AutoTokenizer
 
-    from osrt.presets import OSRT_V7, build_config
     from osrt.sft_train import run_sft
-    from osrt.tokenizer_contract import validate_tokenizer_contract
     from osrt.train_config import SFTProbeConfig
 
     cfg = SFTProbeConfig()
-    cfg.base_hf_repo, cfg.base_file = args.base_repo, args.base_file
+    if args.base_repo:
+        cfg.base_hf_repo = args.base_repo
+    if args.base_file:
+        cfg.base_file = args.base_file
     if args.steps:
         cfg.total_steps = args.steps
     if args.run_name:
@@ -57,23 +97,16 @@ def main() -> None:
         tokens = cfg.tokens_per_step()
         cfg.batch_size = max(1, round(cfg.batch_size * args.micro_batch_scale))
         cfg.grad_accum_steps = max(1, round(tokens / (cfg.seq_len * cfg.batch_size)))
-    tok = AutoTokenizer.from_pretrained(args.tokenizer)
-    validate_tokenizer_contract(tok)
-    real = len(tok)
-    if real != OSRT_V7["real_vocab_size"]:
-        raise SystemExit(f"tokenizer {real} != preset {OSRT_V7['real_vocab_size']}")
-    model_cfg = build_config(
-        vocab_size=((real + 127) // 128) * 128,
-        real_vocab_size=real,
-        bos_token_id=tok.bos_token_id,
-        eos_token_id=tok.eos_token_id,
-        pad_token_id=tok.pad_token_id,
-        fused_cross_entropy_chunks=8,
-        router_bias_in_gates=cfg.legacy_gates,
-        mtp_loss_weight=0.0,
-    )
-    base_path = hf_hub_download(
-        cfg.base_hf_repo, cfg.base_file, local_dir="./checkpoints/base"
+    if args.base_ckpt:
+        base_path = args.base_ckpt
+    else:
+        if not (args.base_repo and args.base_file):
+            raise SystemExit("Provide either --base-ckpt or both --base-repo and --base-file")
+        base_path = hf_hub_download(
+            cfg.base_hf_repo, cfg.base_file, local_dir="./checkpoints/base"
+        )
+    model_cfg = resolve_sft_model_config(
+        base_path, args.tokenizer, legacy_gates=cfg.legacy_gates,
     )
     out_dir = os.path.join(args.out_dir, cfg.wandb_run_name)
     print(

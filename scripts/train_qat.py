@@ -32,6 +32,7 @@ if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from osrt.config import OSRTConfig  # noqa: E402
+from osrt.eval_provenance import sha256_file_head  # noqa: E402
 from osrt.model import OSRTForCausalLM  # noqa: E402
 from osrt.quant import attach_qat_wrappers  # noqa: E402
 from osrt.train import load_model_state_or_raise  # noqa: E402
@@ -125,21 +126,53 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--loop-sliding-window", type=int, default=8192)
     p.add_argument("--local-jsonl", type=str, default="")
     p.add_argument("--hf-repo", type=str, default="")
+    p.add_argument("--run-id", type=str, default="", help="Optional run identifier isolating checkpoint prefixes & resume checks")
     p.add_argument("--out-dir", type=str, required=True)
     return p.parse_args(argv)
 
 
-def _latest_qat_ckpt(out_dir: Path, mode: str) -> Path | None:
+def _qat_ckpt_prefix(mode: str, run_id: str = "") -> str:
     import re
 
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "-", (run_id or "").strip()).strip("-")
+    return f"osrt_qat_{mode}_{clean}" if clean else f"osrt_qat_{mode}"
+
+
+def _latest_qat_ckpt(out_dir: Path, mode: str, run_id: str = "") -> Path | None:
+    import re
+
+    prefix = _qat_ckpt_prefix(mode, run_id)
     best_step = -1
     best_path: Path | None = None
-    for p in out_dir.glob(f"osrt_qat_{mode}_step_*.pt"):
-        m = re.search(r"_step_(\d+)\.pt$", p.name)
+    pat = re.compile(rf"^{re.escape(prefix)}_step_(\d+)\.pt$")
+    for p in out_dir.glob(f"{prefix}_step_*.pt"):
+        m = pat.match(p.name)
         if m and int(m.group(1)) > best_step:
             best_step = int(m.group(1))
             best_path = p
     return best_path
+
+
+def _validate_qat_resume(
+    rck: dict,
+    *,
+    expected_run_id: str,
+    expected_base_sha: str | None,
+    resume_path: Path,
+) -> None:
+    saved_run_id = str(rck.get("run_id") or "")
+    if expected_run_id and saved_run_id and saved_run_id != expected_run_id:
+        raise RuntimeError(
+            f"QAT refusing cross-run resume: {resume_path} has run_id={saved_run_id!r}, "
+            f"expected {expected_run_id!r}"
+        )
+    saved_base_sha = rck.get("base_ckpt_sha256_head")
+    if expected_base_sha and saved_base_sha and saved_base_sha != expected_base_sha:
+        raise RuntimeError(
+            f"QAT refusing cross-base resume: {resume_path} started from base sha "
+            f"{saved_base_sha[:12]} != current --ckpt sha {expected_base_sha[:12]} "
+            "(teacher would disagree with resumed QAT student)"
+        )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -212,16 +245,24 @@ def main(argv: list[str] | None = None) -> None:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_prefix = _qat_ckpt_prefix(args.mode, args.run_id)
+    base_ckpt_sha, _ = sha256_file_head(args.ckpt)
     sync = None
     if args.hf_repo:
         from scripts import hf_ckpt_sync as sync
-        sync.pull_latest(args.hf_repo, str(out_dir), f"osrt_qat_{args.mode}")
+        sync.pull_latest(args.hf_repo, str(out_dir), ckpt_prefix)
 
     start_step = 0
     resume_data_state = None
-    resume_path = _latest_qat_ckpt(out_dir, args.mode)
+    resume_path = _latest_qat_ckpt(out_dir, args.mode, args.run_id)
     if resume_path is not None:
         rck = torch.load(resume_path, map_location="cpu", weights_only=False)
+        _validate_qat_resume(
+            rck,
+            expected_run_id=args.run_id,
+            expected_base_sha=base_ckpt_sha,
+            resume_path=resume_path,
+        )
         student.load_state_dict(rck["model_state_dict"], strict=True)
         if "optimizer_state_dict" in rck:
             opt.load_state_dict(rck["optimizer_state_dict"])
@@ -260,8 +301,12 @@ def main(argv: list[str] | None = None) -> None:
         data_state = ds_obj.state_dict() if hasattr(ds_obj, "state_dict") else None
         torch.save({
             "step": step_num,
+            "run_id": args.run_id,
+            "base_ckpt": str(args.ckpt),
+            "base_ckpt_sha256_head": base_ckpt_sha,
             "mode": args.mode,
             "group_size": args.group_size,
+            "qat_args": vars(args),
             "config": cfg.to_dict(),
             "model_state_dict": student.state_dict(),
             "optimizer_state_dict": opt.state_dict(),
@@ -312,8 +357,15 @@ def main(argv: list[str] | None = None) -> None:
             for k in agg:
                 agg[k] += stats[k] / args.grad_accum
 
-        torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
-        opt.step()
+        gn = torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+        if torch.isfinite(gn):
+            opt.step()
+        else:
+            opt.zero_grad(set_to_none=True)
+            print(
+                f"QAT[{args.mode}] WARN step {step + 1}: non-finite grad_norm={float(gn)}; skipped opt.step()",
+                flush=True,
+            )
         done_step = step + 1
         if step % 25 == 0 or done_step == args.steps:
             print(
@@ -323,18 +375,18 @@ def main(argv: list[str] | None = None) -> None:
                 flush=True,
             )
         if args.ckpt_interval > 0 and done_step % args.ckpt_interval == 0:
-            step_path = out_dir / f"osrt_qat_{args.mode}_step_{done_step}.pt"
+            step_path = out_dir / f"{ckpt_prefix}_step_{done_step}.pt"
             _save_qat(step_path, done_step)
             print(f"Saved periodic QAT checkpoint -> {step_path}", flush=True)
             if sync is not None:
-                if not sync.flush(args.hf_repo, str(out_dir), f"osrt_qat_{args.mode}", keep_remote=3):
+                if not sync.flush(args.hf_repo, str(out_dir), ckpt_prefix, keep_remote=3):
                     raise RuntimeError(f"HF flush failed for {step_path}")
 
-    final_path = out_dir / f"osrt_qat_{args.mode}_final.pt"
+    final_path = out_dir / f"{ckpt_prefix}_final.pt"
     _save_qat(final_path, args.steps)
     print(f"Saved QAT checkpoint -> {final_path}", flush=True)
     if sync is not None:
-        if not sync.flush(args.hf_repo, str(out_dir), f"osrt_qat_{args.mode}", keep_remote=3):
+        if not sync.flush(args.hf_repo, str(out_dir), ckpt_prefix, keep_remote=3):
             raise RuntimeError(f"HF flush failed for {final_path}")
 
 

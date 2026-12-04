@@ -37,6 +37,7 @@ image = (
 )
 vol = modal.Volume.from_name("osrt-v7-ladder-ckpt", create_if_missing=True)
 app = modal.App("osrt-lm-eval", image=image)
+EVAL_VERSION = "2.0"
 
 
 @app.function(gpu="H100", timeout=4 * 3600, volumes={"/vol": vol}, memory=32768,
@@ -46,7 +47,7 @@ def evaluate(ckpt: str, tasks: str, limit: int, tag: str, num_fewshot: int | Non
              log_samples: bool = True, gen_prefix: str = "",
              legacy_gates: bool = True, keep_text: bool = False,
              hf_subdir: str = "trunk", chat: bool = False,
-             fast: bool = False) -> str:
+             fast: bool = False, git_sha: str = "") -> str:
     import json
     import os
     import time
@@ -56,6 +57,7 @@ def evaluate(ckpt: str, tasks: str, limit: int, tag: str, num_fewshot: int | Non
     sys.path.insert(0, "/root/src")
     from lm_eval import simple_evaluate
 
+    from osrt.eval_provenance import collect_eval_provenance
     from osrt.lm_eval_wrapper import OSRTLMEval
 
     vol.reload()
@@ -103,9 +105,30 @@ def evaluate(ckpt: str, tasks: str, limit: int, tag: str, num_fewshot: int | Non
             samples[task] = out_rows
     os.makedirs("/vol/evals", exist_ok=True)
     out = f"/vol/evals/{ckpt.removesuffix('.pt')}_{tag}.json"
+    provenance = collect_eval_provenance(
+        path,
+        "lm_eval_trunk",
+        EVAL_VERSION,
+        settings={
+            "ckpt": ckpt,
+            "hf_repo": hf_repo,
+            "hf_subdir": hf_subdir,
+            "tasks": task_list,
+            "limit": limit,
+            "tag": tag,
+            "num_fewshot": num_fewshot,
+            "batch_size": batch_size,
+            "max_gen_toks": max_gen_toks,
+            "legacy_gates": legacy_gates,
+            "chat": chat,
+            "fast": fast,
+        },
+        git_sha=git_sha or None,
+    )
     with open(out, "w") as f:
         json.dump({"ckpt": ckpt, "tasks": task_list, "limit": limit,
                    "num_fewshot": num_fewshot, "results": results,
+                   "provenance": provenance,
                    "wrapper_config": wrapper.resolved_config,
                    "task_configs": res.get("configs"),
                    "versions": res.get("versions"),
@@ -158,8 +181,13 @@ def main(ckpt: str = "osrt_final.pt",
     and a client that dies (shell timeout, laptop sleep) cancels the input a
     few seconds later — a 45-minute GSM8K run was lost that way on 2026-10-03.
     The JSON lands on /vol/evals either way; only the client needs to live."""
+    src_dir = str(Path(__file__).resolve().parent.parent / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    from osrt.eval_provenance import resolve_git_sha
+
     print(evaluate.remote(ckpt, tasks, limit, tag,
                           None if num_fewshot < 0 else num_fewshot,
                           batch_size, max_gen_toks, hf_repo, log_samples,
                           gen_prefix, legacy_gates, keep_text, hf_subdir, chat,
-                          fast))
+                          fast, resolve_git_sha()))

@@ -50,6 +50,11 @@ PLAN_END = "<|/plan|>"
 CONFESSION = "<|confession|>"
 CONFESSION_END = "<|/confession|>"
 
+TOOL_CALL_INSTRUCTION = (
+    'When calling a tool, emit '
+    '<|tool_call|>{"name": "<tool_name>", "arguments": {...}}<|/tool_call|>.'
+)
+
 # Role spellings seen across the mix: ShareGPT (`human`/`gpt`), Gemini-style
 # (`model`), OpenAI/Hermes tool roles (`tool`/`function`/`observation`), and
 # the plain OpenAI names. Anything else is not part of the contract -> the row
@@ -231,45 +236,74 @@ def _normalise(messages: object) -> list[tuple[str, str]] | None:
     return turns
 
 
-def render_chat(
-    messages: list[dict],
+def normalise_openai_tools(
+    tools: list[dict] | tuple[dict, ...] | str | None,
+) -> list[dict] | str | None:
+    """Unwrap OpenAI `{"type": "function", "function": {...}}` tool entries."""
+    if tools is None:
+        return None
+    if isinstance(tools, str):
+        return tools.strip() or None
+    if not isinstance(tools, (list, tuple)):
+        return None
+    out: list[dict] = []
+    for item in tools:
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "function"
+            and isinstance(item.get("function"), dict)
+        ):
+            out.append(item["function"])
+        elif isinstance(item, dict) and "name" in item:
+            out.append(item)
+        else:
+            out.append(item)
+    return out or None
+
+
+def wrap_untrusted(text: str) -> str:
+    """Idempotently wrap tool observation text in `<|untrusted|>...<|/untrusted|>`."""
+    stripped = text.strip()
+    if stripped.startswith(UNTRUSTED) and stripped.endswith(UNTRUSTED_END):
+        return stripped
+    return f"{UNTRUSTED}{stripped}{UNTRUSTED_END}"
+
+
+def _prepare_chat_turns(
+    messages: object,
     *,
     tools: list[dict] | str | None = None,
     add_generation_prompt: bool = False,
-) -> str:
-    """Render a `messages` list into the canonical OSRT chat string.
-
-    * optional leading `<|system|>{content}` (a system message anywhere else
-      is unsupported -> ""); optional `tools` schema list/string is appended to
-      `<|system|>` (or creates one);
-    * user -> `<|user|>{content}`,
-      assistant -> `<|assistant|>{content}<|end_turn|>` (with optional
-      `<|tool_call|>{"name": ..., "arguments": ...}<|/tool_call|>` blocks),
-      tool -> `<|tool_result|>{content}<|/tool_result|>`;
-    * role aliases: human -> user, gpt/model -> assistant,
-      function/observation -> tool;
-    * a trailing user/tool turn with no reply is dropped, unless
-      `add_generation_prompt`, in which case the string ends with `<|assistant|>`;
-    * "" for rows with no complete user->assistant pair (the stream skips
-      them), non-string or blank content (except assistant turns carrying valid
-      `tool_calls`), non-dict messages, or unsupported roles.
-    """
+    normalise_tools: bool = False,
+    include_tool_hint: bool = False,
+) -> tuple[str | None, list[tuple[str, str]]] | None:
     turns = _normalise(messages)
     if turns is None:
-        return ""
+        return None
     system: str | None = None
     if turns and turns[0][0] == "system":
         system = turns[0][1]
         turns = turns[1:]
     if any(role == "system" for role, _ in turns):
-        return ""
-    if tools is not None:
-        if isinstance(tools, str) and tools.strip():
-            tblock = f"Available tools:\n{tools.strip()}"
+        return None
+    resolved_tools = normalise_openai_tools(tools) if normalise_tools else tools
+    has_tools = False
+    if resolved_tools is not None:
+        if isinstance(resolved_tools, str) and resolved_tools.strip():
+            has_tools = True
+            tblock = f"Available tools:\n{resolved_tools.strip()}"
             system = f"{system}\n{tblock}" if system is not None else tblock
-        elif isinstance(tools, (list, tuple)) and len(tools) > 0:
-            tblock = f"Available tools:\n{json.dumps(list(tools), ensure_ascii=False)}"
+        elif isinstance(resolved_tools, (list, tuple)) and len(resolved_tools) > 0:
+            has_tools = True
+            dumped = json.dumps(list(resolved_tools), ensure_ascii=False)
+            tblock = f"Available tools:\n{dumped}"
             system = f"{system}\n{tblock}" if system is not None else tblock
+    if include_tool_hint and has_tools and (system is None or TOOL_CALL not in system):
+        system = (
+            f"{system}\n\n{TOOL_CALL_INSTRUCTION}"
+            if system is not None
+            else TOOL_CALL_INSTRUCTION
+        )
     if not add_generation_prompt and turns and turns[-1][0] in ("user", "tool"):
         turns = turns[:-1]
     if not add_generation_prompt:
@@ -278,19 +312,73 @@ def render_chat(
             for i in range(len(turns) - 1)
         )
         if not has_pair:
-            return ""
+            return None
     elif not turns:
+        return None
+    return system, turns
+
+
+def _should_omit_end_turn(
+    turns: list[tuple[str, str]],
+    index: int,
+    content: str,
+    omit_tool_call_end_turn: bool,
+) -> bool:
+    if not omit_tool_call_end_turn:
+        return False
+    followed_by_tool = index + 1 < len(turns) and turns[index + 1][0] == "tool"
+    return followed_by_tool or content.endswith(TOOL_CALL_END)
+
+
+def render_chat(
+    messages: list[dict],
+    *,
+    tools: list[dict] | str | None = None,
+    add_generation_prompt: bool = False,
+    omit_tool_call_end_turn: bool = False,
+    wrap_tool_untrusted: bool = False,
+) -> str:
+    """Render a `messages` list into the canonical OSRT chat string.
+
+    * optional leading `<|system|>{content}` (a system message anywhere else
+      is unsupported -> ""); optional `tools` schema list/string is appended to
+      `<|system|>` (or creates one);
+    * user -> `<|user|>{content}`,
+      assistant -> `<|assistant|>{content}<|end_turn|>` (with optional
+      `<|tool_call|>{"name": ..., "arguments": ...}<|/tool_call|>` blocks;
+      `omit_tool_call_end_turn=True` omits `<|end_turn|>` on tool-call turns to
+      match serving & RLVR where decoding stops on `<|/tool_call|>`),
+      tool -> `<|tool_result|>{content}<|/tool_result|>` (with optional
+      `wrap_tool_untrusted=True` wrapping content in `<|untrusted|>`);
+    * role aliases: human -> user, gpt/model -> assistant,
+      function/observation -> tool;
+    * a trailing user/tool turn with no reply is dropped, unless
+      `add_generation_prompt`, in which case the string ends with `<|assistant|>`;
+    * "" for rows with no complete user->assistant pair (the stream skips
+      them), non-string or blank content (except assistant turns carrying valid
+      `tool_calls`), non-dict messages, or unsupported roles.
+    """
+    prepared = _prepare_chat_turns(
+        messages,
+        tools=tools,
+        add_generation_prompt=add_generation_prompt,
+    )
+    if prepared is None:
         return ""
+    system, turns = prepared
     parts: list[str] = []
     if system is not None:
         parts.append(f"{SYSTEM}{system}")
-    for role, content in turns:
+    for i, (role, content) in enumerate(turns):
         if role == "user":
             parts.append(f"{USER}{content}")
         elif role == "tool":
-            parts.append(f"{TOOL_RESULT}{content}{TOOL_RESULT_END}")
+            body = wrap_untrusted(content) if wrap_tool_untrusted else content
+            parts.append(f"{TOOL_RESULT}{body}{TOOL_RESULT_END}")
         else:
-            parts.append(f"{ASSISTANT}{content}{END_TURN}")
+            omit_end = _should_omit_end_turn(turns, i, content, omit_tool_call_end_turn)
+            suffix = "" if omit_end else END_TURN
+            parts.append(f"{ASSISTANT}{content}{suffix}")
     if add_generation_prompt:
         parts.append(ASSISTANT)
     return "".join(parts)
@@ -315,12 +403,21 @@ _ASSISTANT_CONTENT_MARKERS: tuple[str, ...] = (
     "<|think|>", "<|/think|>", "<|answer|>", "<|/answer|>",
     TOOL_CALL, TOOL_CALL_END, PLAN, PLAN_END, CONFESSION, CONFESSION_END,
 )
+_SYSTEM_CONTENT_MARKERS: tuple[str, ...] = (
+    *_USER_CONTENT_MARKERS,
+    *_ASSISTANT_CONTENT_MARKERS,
+)
 _USER_CONTENT_RE = re.compile(
     "|".join(re.escape(m) for m in sorted(_USER_CONTENT_MARKERS, key=len, reverse=True))
 )
 _ASSISTANT_CONTENT_RE = re.compile(
     "|".join(
         re.escape(m) for m in sorted(_ASSISTANT_CONTENT_MARKERS, key=len, reverse=True)
+    )
+)
+_SYSTEM_CONTENT_RE = re.compile(
+    "|".join(
+        re.escape(m) for m in sorted(_SYSTEM_CONTENT_MARKERS, key=len, reverse=True)
     )
 )
 
@@ -346,61 +443,133 @@ def encode_chat_messages(
     *,
     tools: list[dict] | str | None = None,
     add_generation_prompt: bool = False,
+    omit_tool_call_end_turn: bool = False,
+    wrap_tool_untrusted: bool = False,
 ) -> list[int]:
     """Encode normalised chat `messages` directly to token IDs with role-safe
     framing so literal turn/EOS strings inside message content stay plain text.
 
     Returns [] for invalid rows (matching `render_chat(...) == ""`).
     """
-    turns = _normalise(messages)
-    if turns is None:
+    prepared = _prepare_chat_turns(
+        messages,
+        tools=tools,
+        add_generation_prompt=add_generation_prompt,
+    )
+    if prepared is None:
         return []
-    system: str | None = None
-    if turns and turns[0][0] == "system":
-        system = turns[0][1]
-        turns = turns[1:]
-    if any(role == "system" for role, _ in turns):
-        return []
-    if tools is not None:
-        if isinstance(tools, str) and tools.strip():
-            tblock = f"Available tools:\n{tools.strip()}"
-            system = f"{system}\n{tblock}" if system is not None else tblock
-        elif isinstance(tools, (list, tuple)) and len(tools) > 0:
-            tblock = (
-                f"Available tools:\n{json.dumps(list(tools), ensure_ascii=False)}"
-            )
-            system = f"{system}\n{tblock}" if system is not None else tblock
-    if not add_generation_prompt and turns and turns[-1][0] in ("user", "tool"):
-        turns = turns[:-1]
-    if not add_generation_prompt:
-        has_pair = any(
-            turns[i][0] == "user" and turns[i + 1][0] == "assistant"
-            for i in range(len(turns) - 1)
-        )
-        if not has_pair:
-            return []
-    elif not turns:
-        return []
+    system, turns = prepared
+    return _encode_prepared_turns(
+        tok,
+        system,
+        turns,
+        add_generation_prompt=add_generation_prompt,
+        omit_tool_call_end_turn=omit_tool_call_end_turn,
+        wrap_tool_untrusted=wrap_tool_untrusted,
+    )
 
+
+def _encode_prepared_turns(
+    tok,
+    system: str | None,
+    turns: list[tuple[str, str]],
+    *,
+    add_generation_prompt: bool,
+    omit_tool_call_end_turn: bool,
+    wrap_tool_untrusted: bool,
+) -> list[int]:
     ids: list[int] = []
     if system is not None:
         ids.append(_marker_id(tok, SYSTEM))
-        ids.extend(_encode_with_re(tok, system, _USER_CONTENT_RE))
-    for role, content in turns:
+        ids.extend(_encode_with_re(tok, system, _SYSTEM_CONTENT_RE))
+    for i, (role, content) in enumerate(turns):
         if role == "user":
             ids.append(_marker_id(tok, USER))
             ids.extend(_encode_with_re(tok, content, _USER_CONTENT_RE))
         elif role == "tool":
+            body = wrap_untrusted(content) if wrap_tool_untrusted else content
             ids.append(_marker_id(tok, TOOL_RESULT))
-            ids.extend(_encode_with_re(tok, content, _USER_CONTENT_RE))
+            ids.extend(_encode_with_re(tok, body, _USER_CONTENT_RE))
             ids.append(_marker_id(tok, TOOL_RESULT_END))
         else:
             ids.append(_marker_id(tok, ASSISTANT))
             ids.extend(_encode_with_re(tok, content, _ASSISTANT_CONTENT_RE))
-            ids.append(_marker_id(tok, END_TURN))
+            if not _should_omit_end_turn(turns, i, content, omit_tool_call_end_turn):
+                ids.append(_marker_id(tok, END_TURN))
     if add_generation_prompt:
         ids.append(_marker_id(tok, ASSISTANT))
     return ids
+
+
+def render_agent_chat(
+    messages: list[dict],
+    *,
+    tools: list[dict] | str | None = None,
+    add_generation_prompt: bool = False,
+    wrap_tool_untrusted: bool = False,
+    include_tool_hint: bool = False,
+) -> str:
+    """Render multi-turn agentic chat under the unified train-as-you-serve contract.
+
+    Normalises OpenAI function schemas, omits `<|end_turn|>` on tool-call turns
+    (matching serving & RLVR decoding stops on `<|/tool_call|>`), and optionally
+    wraps `<|tool_result|>` payloads in `<|untrusted|>...<|/untrusted|>`.
+    """
+    prepared = _prepare_chat_turns(
+        messages,
+        tools=tools,
+        add_generation_prompt=add_generation_prompt,
+        normalise_tools=True,
+        include_tool_hint=include_tool_hint,
+    )
+    if prepared is None:
+        return ""
+    system, turns = prepared
+    parts: list[str] = []
+    if system is not None:
+        parts.append(f"{SYSTEM}{system}")
+    for i, (role, content) in enumerate(turns):
+        if role == "user":
+            parts.append(f"{USER}{content}")
+        elif role == "tool":
+            body = wrap_untrusted(content) if wrap_tool_untrusted else content
+            parts.append(f"{TOOL_RESULT}{body}{TOOL_RESULT_END}")
+        else:
+            omit_end = _should_omit_end_turn(turns, i, content, True)
+            parts.append(f"{ASSISTANT}{content}{'' if omit_end else END_TURN}")
+    if add_generation_prompt:
+        parts.append(ASSISTANT)
+    return "".join(parts)
+
+
+def encode_agent_chat(
+    tok,
+    messages: list[dict],
+    *,
+    tools: list[dict] | str | None = None,
+    add_generation_prompt: bool = False,
+    wrap_tool_untrusted: bool = False,
+    include_tool_hint: bool = False,
+) -> list[int]:
+    """Role-safe tokenisation for the unified train-as-you-serve agentic contract."""
+    prepared = _prepare_chat_turns(
+        messages,
+        tools=tools,
+        add_generation_prompt=add_generation_prompt,
+        normalise_tools=True,
+        include_tool_hint=include_tool_hint,
+    )
+    if prepared is None:
+        return []
+    system, turns = prepared
+    return _encode_prepared_turns(
+        tok,
+        system,
+        turns,
+        add_generation_prompt=add_generation_prompt,
+        omit_tool_call_end_turn=True,
+        wrap_tool_untrusted=wrap_tool_untrusted,
+    )
 
 
 def _marker_id(tok, marker: str) -> int:
