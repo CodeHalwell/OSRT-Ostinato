@@ -31,6 +31,11 @@ from transformers import AutoTokenizer
 
 from osrt.chat_format import (
     END_TURN,
+    TOOL_CALL_END,
+    TOOL_RESULT,
+    TOOL_RESULT_END,
+    UNTRUSTED,
+    UNTRUSTED_END,
     encode_with_markers,
     render_chat,
 )
@@ -159,7 +164,7 @@ def _normalize_openai_messages(
                 norm_tcs.append({"name": name, "arguments": args})
             if norm_tcs:
                 rec["tool_calls"] = norm_tcs
-            if content is not None and content.strip():
+            elif content is not None and content.strip():
                 rec["content"] = content.strip()
         elif role == "tool":
             rec["content"] = (content or "").strip() or "(empty tool output)"
@@ -181,7 +186,21 @@ def _normalize_openai_messages(
 class _OSRTStreamParser:
     """Incremental parser splitting streamed OSRT tokens into reasoning, content, and tool_calls."""
 
-    _TAGS = ("<|think|>", "<|/think|>", "<|answer|>", "<|/answer|>", "<|tool_call|>", "<|/tool_call|>", END_TURN)
+    _TAGS = (
+        "<|think|>",
+        "<|/think|>",
+        "<|answer|>",
+        "<|/answer|>",
+        "<|tool_call|>",
+        "<|/tool_call|>",
+        TOOL_RESULT,
+        TOOL_RESULT_END,
+        UNTRUSTED,
+        UNTRUSTED_END,
+        "<|reserved_21|>",
+        "<|reserved_22|>",
+        END_TURN,
+    )
 
     def __init__(self) -> None:
         self.buf = ""
@@ -224,8 +243,6 @@ class _OSRTStreamParser:
             if flush:
                 self._emit_text(self.buf, deltas)
                 self.buf = ""
-                if self.mode == "tool_call" and self.tc_buf.strip():
-                    self._flush_tool_call(deltas)
                 break
 
             # Hold back any trailing partial `<|...` prefix so split markers parse cleanly
@@ -239,6 +256,9 @@ class _OSRTStreamParser:
                 self._emit_text(self.buf, deltas)
                 self.buf = ""
             break
+        if flush and self.mode == "tool_call" and self.tc_buf.strip():
+            self._flush_tool_call(deltas)
+            self.mode = "content"
         return deltas
 
     def _emit_text(self, text: str, deltas: list[dict[str, Any]]) -> None:
@@ -260,7 +280,9 @@ class _OSRTStreamParser:
             deltas.append({"content": raw})
             return
         if isinstance(obj, dict) and "name" in obj:
-            args = obj.get("arguments", {})
+            args = obj.get("arguments")
+            if args is None:
+                args = {}
             args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
             self.saw_tool_call = True
             deltas.append(
@@ -276,6 +298,8 @@ class _OSRTStreamParser:
                 }
             )
             self.tc_index += 1
+        else:
+            deltas.append({"content": raw})
 
 
 @dataclass
@@ -325,6 +349,8 @@ class OSRTUnifiedEngine:
         eot_base = self.tokenizer.convert_tokens_to_ids("<|endoftext|>")
         if isinstance(eot_base, int) and eot_base >= 0:
             self.stop_ids.add(eot_base)
+        tc_end = self.tokenizer.convert_tokens_to_ids(TOOL_CALL_END)
+        self.tool_call_end_id: int | None = int(tc_end) if isinstance(tc_end, int) and tc_end >= 0 else None
 
         self._mlx_engine = None
         self._pt_model = None
@@ -394,6 +420,10 @@ class OSRTUnifiedEngine:
             tools=norm_tools,
             add_generation_prompt=True,
         )
+        # Match RLVR multi-turn tool format (`rl_harness.py`): no `<|end_turn|>` between
+        # `<|/tool_call|>` and the immediately following `<|tool_result|>`.
+        if rendered and TOOL_RESULT in rendered:
+            rendered = rendered.replace(f"{TOOL_CALL_END}{END_TURN}{TOOL_RESULT}", f"{TOOL_CALL_END}{TOOL_RESULT}")
         if not rendered:
             # Fallback if render_chat rejected empty history
             last_u = next(
@@ -411,14 +441,16 @@ class OSRTUnifiedEngine:
         temperature: float = 0.0,
         top_p: float = 0.95,
         num_loops: int | None = None,
+        stop_on_tool_call: bool = False,
         stats_out: dict[str, Any] | None = None,
     ) -> Iterator[int]:
         """Thread-safe token stream using single-latent KDV on MLX or CUDA."""
         eff_loops = num_loops or self.default_num_loops
+        tc_end_id = self.tool_call_end_id if stop_on_tool_call else None
         with self._lock:
             if self.backend == "mlx":
                 assert self._mlx_engine is not None
-                yield from self._mlx_engine.generate_stream(
+                for tid in self._mlx_engine.generate_stream(
                     prompt_ids,
                     max_new_tokens=max_tokens,
                     temperature=temperature,
@@ -427,7 +459,10 @@ class OSRTUnifiedEngine:
                     num_loops=eff_loops,
                     kv_quant=self.kv_quant,
                     stats_out=stats_out,
-                )
+                ):
+                    yield tid
+                    if tc_end_id is not None and tid == tc_end_id:
+                        break
                 return
 
             # NVIDIA CUDA (StaticLatentCache + Triton Split-K + CUDA graphs) or CPU
@@ -477,6 +512,8 @@ class OSRTUnifiedEngine:
                         break
                     gen_n += 1
                     yield tok_id
+                    if tc_end_id is not None and tok_id == tc_end_id:
+                        break
                     if step_i + 1 >= max_tokens:
                         break
                     nxt = torch.tensor([[tok_id]], dtype=torch.long, device=dev)
@@ -524,6 +561,7 @@ class OSRTUnifiedEngine:
             temperature=temperature,
             top_p=top_p,
             num_loops=num_loops,
+            stop_on_tool_call=bool(tools),
             stats_out=stats_box,
         ):
             gen_ids.append(tid)
@@ -682,7 +720,7 @@ document.getElementById('f').addEventListener('submit',async e=>{
     async def chat_completions(body: dict[str, Any]):
         messages = body.get("messages") or []
         tools = body.get("tools")
-        max_tokens = int(body.get("max_tokens") or 512)
+        max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 512)
         temperature = float(body.get("temperature", 0.0))
         top_p = float(body.get("top_p", 0.95))
         stop_raw = body.get("stop")
@@ -766,6 +804,7 @@ document.getElementById('f').addEventListener('submit',async e=>{
                         temperature=temperature,
                         top_p=top_p,
                         num_loops=num_loops,
+                        stop_on_tool_call=bool(tools),
                         stats_out=stats_box,
                     ):
                         gen_ids.append(tid)

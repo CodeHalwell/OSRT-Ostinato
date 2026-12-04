@@ -136,6 +136,80 @@ def test_mlx_splitk_long_decode_and_int8_latent_cache_parity() -> None:
     assert cos_sim > 0.995, f"INT8 latent cosine similarity too low: {cos_sim:.5f}"
 
 
+def test_mlx_multi_warp_head_dim_64_exact_parity_and_determinism() -> None:
+    """Verify head_dim=64 (2 Metal SIMD groups) has zero tg_sq/tg_red warp race."""
+    torch.manual_seed(123)
+    cfg = OSRTConfig(
+        dim=256,
+        heads=4,
+        head_dim=64,
+        num_kv_heads=2,
+        vocab_size=256,
+        real_vocab_size=240,
+        num_blocks=2,
+        recursive_loops=2,
+        num_routed_experts=4,
+        top_k_experts=2,
+        expert_hidden=128,
+        shared_expert_hidden=128,
+        max_position_embeddings=1024,
+        loop_sliding_window=None,
+        use_hra=False,
+        situ_glu=True,
+        moe_grouped_gemm=False,
+        router_affinity="sqrt_softplus",
+        router_bias_in_gates=True,
+        mtp_loss_weight=0.0,
+        bos_token_id=1,
+        eos_token_id=2,
+        pad_token_id=0,
+    )
+    pt_model = OSRTForCausalLM(cfg).eval()
+    pt_model.set_moe_telemetry(False)
+
+    prompt = [int((i * 29 + 7) % 200) + 3 for i in range(600)]
+    with torch.no_grad():
+        out = pt_model(torch.tensor([prompt], dtype=torch.long), use_cache=True)
+        past = out.past_key_values
+        tok = int(out.logits[0, -1, : cfg.real_vocab_size].argmax().item())
+        pt_seq = [tok]
+        pt_dec = []
+        for _ in range(4):
+            out = pt_model(torch.tensor([[tok]], dtype=torch.long), past_key_values=past, use_cache=True)
+            past = out.past_key_values
+            lg = out.logits[0, -1, : cfg.real_vocab_size].clone()
+            pt_dec.append(lg)
+            tok = int(lg.argmax().item())
+            pt_seq.append(tok)
+
+    engine = OSRTMLXEngine.from_torch_state_dict(
+        cfg, pt_model.state_dict(), dtype=mx.float32, quant_bits=0, max_rope_len=1024,
+    )
+    # Run 3 times to catch any nondeterministic threadgroup race
+    prev_run_lgs: list[torch.Tensor] | None = None
+    for _run in range(3):
+        cache = engine.make_cache(batch_size=1)
+        lg = engine.step(mx.array([prompt], dtype=mx.int32), cache)
+        mx.eval(lg)
+        tok = int(mx.argmax(lg[0]).item())
+        mx_seq = [tok]
+        cur_lgs: list[torch.Tensor] = []
+        for step_i in range(4):
+            lg = engine.step(mx.array([[tok]], dtype=mx.int32), cache)
+            mx.eval(lg)
+            mx_lg = torch.from_numpy(__import__("numpy").array(lg[0], dtype="float32"))
+            diff = float((pt_dec[step_i] - mx_lg).abs().max().item())
+            assert diff < 5e-3, f"head_dim=64 decode step {step_i} max_diff={diff:.5f}"
+            cur_lgs.append(mx_lg)
+            tok = int(mx.argmax(lg[0]).item())
+            mx_seq.append(tok)
+        assert mx_seq == pt_seq, f"head_dim=64 seq mismatch: {mx_seq} vs {pt_seq}"
+        if prev_run_lgs is not None:
+            for s_i, (a, b) in enumerate(zip(prev_run_lgs, cur_lgs, strict=True)):
+                assert torch.equal(a, b), f"Nondeterministic Metal decode at step {s_i}"
+        prev_run_lgs = cur_lgs
+
+
 def test_mlx_q4_quantized_moe_and_streaming_generate() -> None:
     torch.manual_seed(11)
     cfg = _make_cfg(sliding_window=8)
@@ -253,3 +327,25 @@ def test_unified_openai_server_mlx_and_parsing(tmp_path) -> None:
     assert "".join(d.get("content", "") for d in emitted) == "Done"
     tcs = [tc for d in emitted for tc in d.get("tool_calls", [])]
     assert len(tcs) == 1 and tcs[0]["function"]["name"] == "read"
+
+    # Unclosed <|tool_call|> must flush even when final feed("", flush=True) has empty buf
+    sp_unclosed = _OSRTStreamParser()
+    assert sp_unclosed.feed('<|tool_call|>{"name": "read", "arguments": {"path": "x"}}') == []
+    flushed = sp_unclosed.feed("", flush=True)
+    assert sp_unclosed.saw_tool_call and flushed[0]["tool_calls"][0]["function"]["name"] == "read"
+
+    # Multi-turn tool history encodes with RLVR contract (no <|end_turn|> before <|tool_result|>)
+    ids_tool = engine.encode_chat(
+        [
+            {"role": "user", "content": "Read a.py"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": '{"path": "a.py"}'}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "print(1)"},
+        ],
+        tools=[{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}],
+    )
+    decoded_prompt = engine.tokenizer.decode(ids_tool, skip_special_tokens=False)
+    assert "<|/tool_call|><|tool_result|>print(1)<|/tool_result|><|assistant|>" in decoded_prompt

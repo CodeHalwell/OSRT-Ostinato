@@ -142,8 +142,8 @@ def _get_metal_latent_decode_kernel(
     threadgroup float tg_q[GROUP_SIZE * HEAD_DIM];
     threadgroup float tg_nk[HEAD_DIM];
     threadgroup float tg_k[HEAD_DIM];
-    threadgroup float tg_red[TG_SIZE];
-    threadgroup float tg_scores[GROUP_SIZE];
+    threadgroup float tg_sq[8];
+    threadgroup float tg_red[GROUP_SIZE * 8];
 
     // Load Q for this (b, h_kv) and norm_k weight once into threadgroup SRAM
     int q_base = (b * KV_HEADS + h_kv) * GROUP_SIZE * HEAD_DIM;
@@ -186,21 +186,21 @@ def _get_metal_latent_decode_kernel(
         }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Compute RMSNorm_k over HEAD_DIM using hardware simd_sum (2 SIMD groups for hd=64)
+        // Compute RMSNorm_k over HEAD_DIM using hardware simd_sum into dedicated tg_sq
         float sq = (int(tid) < HEAD_DIM) ? (tg_k[tid] * tg_k[tid]) : 0.0f;
         float sq_sg = metal::simd_sum(sq);
         if ((tid & 31u) == 0u && int(tid) < HEAD_DIM) {{
-            tg_red[tid >> 5] = sq_sg;
+            tg_sq[tid >> 5] = sq_sg;
         }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sq_tot = tg_red[0];
-        for (int sg = 1; sg < ((HEAD_DIM + 31) >> 5); ++sg) {{
-            sq_tot += tg_red[sg];
-        }}
-        float inv_rms = metal::rsqrt(sq_tot / float(HEAD_DIM) + rms_eps);
 
         // Apply norm_k + half-split RoPE and compute all G dot products (SIMD-uniform)
         if (int(tid) < ((HEAD_DIM + 31) & ~31)) {{
+            float sq_tot = tg_sq[0];
+            for (int sg = 1; sg < ((HEAD_DIM + 31) >> 5); ++sg) {{
+                sq_tot += tg_sq[sg];
+            }}
+            float inv_rms = metal::rsqrt(sq_tot / float(HEAD_DIM) + rms_eps);
             float k_rot = 0.0f;
             if (int(tid) < HEAD_DIM) {{
                 int rope_base = pos * HEAD_DIM;
@@ -217,7 +217,7 @@ def _get_metal_latent_decode_kernel(
                 float p = (int(tid) < HEAD_DIM) ? (tg_q[g * HEAD_DIM + tid] * k_rot) : 0.0f;
                 float dot_sg = metal::simd_sum(p);
                 if ((tid & 31u) == 0u) {{
-                    tg_red[g * 4 + (tid >> 5)] = dot_sg;
+                    tg_red[g * 8 + (tid >> 5)] = dot_sg;
                 }}
             }}
         }}
@@ -225,9 +225,9 @@ def _get_metal_latent_decode_kernel(
 
         // Online Flash softmax update across all latent dims in registers
         for (int g = 0; g < GROUP_SIZE; ++g) {{
-            float dot_tot = tg_red[g * 4];
+            float dot_tot = tg_red[g * 8];
             for (int sg = 1; sg < ((HEAD_DIM + 31) >> 5); ++sg) {{
-                dot_tot += tg_red[g * 4 + sg];
+                dot_tot += tg_red[g * 8 + sg];
             }}
             float sc = dot_tot * attn_scale;
             float m_new = metal::max(m_val[g], sc);
