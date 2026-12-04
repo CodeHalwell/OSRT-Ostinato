@@ -3706,6 +3706,15 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
             dtype=cache_dtype,
         )
 
+    def _prefill_exceeds_sliding_window(self, args: tuple, kwargs: dict) -> bool:
+        loop_sw = getattr(self.config, "loop_sliding_window", None)
+        if loop_sw is None or kwargs.get("past_key_values") is not None:
+            return False
+        inp = args[0] if args else kwargs.get("input_ids")
+        if inp is None:
+            inp = kwargs.get("inputs_embeds")
+        return isinstance(inp, Tensor) and inp.ndim >= 2 and inp.shape[1] > int(loop_sw)
+
     def _fwd(self, *args, **kwargs) -> CausalLMOutputWithPast:
         """Dispatch to the compiled forward when inference-optimized, else the
         eager forward. Decode paths (generate/speculative) call this so
@@ -3713,12 +3722,15 @@ class OSRTForCausalLM(OSRTPreTrainedModel):
 
         StaticKVCache steps route to the separate CUDA-graph decode callable
         when present (reduce_overhead=True): prefill's grouped GEMM is illegal
-        under stream capture, so the two must not share a compiled callable."""
+        under stream capture, so the two must not share a compiled callable.
+        Prefills exceeding `loop_sliding_window` bypass fullgraph compile so
+        `_get_sw_block_mask` (`@torch.compiler.disable`) can build the O(S)
+        FlexAttention BlockMask without a Dynamo graph-break failure."""
         if self._compiled_decode is not None and isinstance(
             kwargs.get("past_key_values"), (StaticKVCache, StaticLatentCache)
         ):
             return self._compiled_decode(*args, **kwargs)
-        if self._compiled_forward is not None:
+        if self._compiled_forward is not None and not self._prefill_exceeds_sliding_window(args, kwargs):
             return self._compiled_forward(*args, **kwargs)
         return self.forward(*args, **kwargs)
 

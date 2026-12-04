@@ -145,3 +145,45 @@ def test_fwd_falls_back_to_eager_when_not_optimized():
         a = model.forward(x).logits
         b = model._fwd(x).logits
     assert torch.equal(a, b)
+
+
+def test_fwd_skips_compiled_forward_above_sliding_window():
+    """Prefills exceeding loop_sliding_window bypass fullgraph _compiled_forward
+    so @torch.compiler.disable _get_sw_block_mask never triggers a graph-break error,
+    while S <= window keeps _compiled_forward and StaticLatentCache keeps _compiled_decode."""
+    torch.manual_seed(0)
+    cfg = tiny_config(loop_sliding_window=8, max_position_embeddings=64)
+    model = OSRTForCausalLM(cfg).eval()
+    model.set_moe_telemetry(False)
+
+    hits = {"fwd": 0, "dec": 0}
+
+    def _fake_compiled_fwd(*args, **kwargs):
+        hits["fwd"] += 1
+        return model.forward(*args, **kwargs)
+
+    def _fake_compiled_dec(*args, **kwargs):
+        hits["dec"] += 1
+        return model.forward(*args, **kwargs)
+
+    model._compiled_forward = _fake_compiled_fwd
+    model._compiled_decode = _fake_compiled_dec
+    cache = model.prepare_for_rlvr_rollouts(
+        batch_size=1, max_len=32, cache_impl="static_latent", compile_model=False,
+    )
+
+    short_x = torch.randint(0, cfg.real_vocab_size, (1, 8))
+    long_x = torch.randint(0, cfg.real_vocab_size, (1, 12))
+    with torch.no_grad():
+        model._fwd(short_x, use_cache=True)
+        assert hits["fwd"] == 1
+
+        out_long = model._fwd(long_x, use_cache=True)
+        assert hits["fwd"] == 1
+        assert torch.equal(out_long.logits, model.forward(long_x).logits)
+
+        for idx, c_kv in enumerate(out_long.past_key_values):
+            cache.write_range(idx, 0, 12, c_kv)
+        cache.reset_for_prefill(12)
+        model._fwd(torch.randint(0, cfg.real_vocab_size, (1, 1)), past_key_values=cache, use_cache=False)
+        assert hits["dec"] == 1
