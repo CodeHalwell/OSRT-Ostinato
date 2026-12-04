@@ -19,13 +19,14 @@ import modal
 ROOT = Path(__file__).resolve().parent.parent
 image = (
     modal.Image.debian_slim(python_version="3.11")
-    .env({"TOKENIZERS_PARALLELISM": "false"})
+    .env({"TOKENIZERS_PARALLELISM": "false", "HF_HUB_DISABLE_XET": "1"})
     .pip_install(
         "torch==2.10.0", extra_options="--index-url https://download.pytorch.org/whl/cpu"
     )
     .pip_install(
-        "transformers==5.3.0", "datasets==4.6.1", "tokenizers==0.22.2",
-        "huggingface_hub>=0.35", "numpy", "safetensors==0.7.0",
+        "transformers==5.3.0", "datasets==4.6.1", "pyarrow<24",
+        "tokenizers==0.22.2", "huggingface_hub>=0.35,<2.0", "numpy",
+        "safetensors==0.7.0",
     )
     .add_local_dir(str(ROOT / "src"), "/root/src")
     .add_local_dir(str(ROOT / "tokenizer"), "/root/tokenizer")
@@ -61,6 +62,7 @@ def preflight(
     from osrt.train_config import (
         FullSFTConfig,
         FullSFTV2Config,
+        KnowledgeMidtrainConfig,
         MidtrainConfig,
         MidtrainV5Config,
         PretrainConfig,
@@ -69,7 +71,9 @@ def preflight(
 
     tok = AutoTokenizer.from_pretrained("/root/tokenizer")
     token = os.environ.get("HF_TOKEN")
-    if config_name == "midtrain_v5":
+    if config_name == "knowledge_midtrain":
+        phases = KnowledgeMidtrainConfig().phases
+    elif config_name == "midtrain_v5":
         phases = MidtrainV5Config().phases
     elif config_name == "full_sft":
         phases = FullSFTConfig().phases
@@ -123,6 +127,12 @@ def preflight(
                     if d.get("data_files"):
                         kw["data_files"] = d["data_files"]
                     ds = load_dataset(d["hf_id"], **kw)
+                skip_n = d.get("skip", 0)
+                if skip_n > 0:
+                    ds = ds.skip(skip_n)
+                take_n = d.get("take", 0)
+                if take_n and take_n > 0:
+                    ds = ds.take(take_n)
                 seen = passed = 0
                 reasons: Counter[str] = Counter()
                 paths: Counter[str] = Counter()
@@ -189,5 +199,6 @@ def main(
     sft: bool = False,
     midtrain: bool = False,
     config: str = "",
+    config_name: str = "",
 ):
-    print(preflight.remote(phase, sft, midtrain, config))
+    print(preflight.remote(phase, sft, midtrain, config_name or config))

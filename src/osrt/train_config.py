@@ -1280,6 +1280,152 @@ class MidtrainV5Config(MidtrainConfig):
     }
 
 
+_KNOWLEDGE_MIDTRAIN_DATASETS: list[dict] = [
+    # 1. Math & Logic (0.220)
+    dict(name="nemotron-cc-math-4plus", hf_id="nvidia/Nemotron-CC-Math-v1",
+         hf_config="4plus", weight=0.060),
+    dict(name="nemotron-cc-math-mind", hf_id="nvidia/Nemotron-CC-Math-v1",
+         hf_config="4plus_MIND", weight=0.030),
+    dict(name="finemath-4plus", hf_id="HuggingFaceTB/finemath",
+         hf_config="finemath-4plus", weight=0.040),
+    dict(name="megamath-web-pro", hf_id="LLM360/MegaMath",
+         data_files="megamath-web-pro/*.parquet", weight=0.030),
+    dict(name="openmathinstruct-2", hf_id="nvidia/OpenMathInstruct-2",
+         format="openmath_instruct2", weight=0.040),
+    dict(name="numinamath-1.5", hf_id="AI-MO/NuminaMath-1.5",
+         format="magicoder_oss",
+         filter={"problem_is_valid": "Yes", "solution_is_valid": "Yes"},
+         weight=0.020),
+    # 2. Code: Python/PyTorch/ML, Rust, Go & Systems (0.260)
+    dict(name="stack-v3", hf_id="HuggingFaceCode/stack-v3-train",
+         format="stack_v3", weight=0.050),
+    dict(name="stack-edu-python", hf_id="affjljoo3581/stack-edu",
+         data_files="Python/*.parquet",
+         filter={"license_type": "permissive", "download_success": True},
+         weight=0.040),
+    dict(name="stack-edu-rust", hf_id="affjljoo3581/stack-edu",
+         data_files="Rust/*.parquet",
+         filter={"license_type": "permissive", "download_success": True},
+         weight=0.030),
+    dict(name="stack-edu-go", hf_id="affjljoo3581/stack-edu",
+         data_files="Go/*.parquet",
+         filter={"license_type": "permissive", "download_success": True},
+         weight=0.025),
+    dict(name="starcoder2-ir-rust", hf_id="bigcode/starcoder2data-extras",
+         hf_config="ir_rust", weight=0.010),
+    dict(name="starcoder2-docs", hf_id="bigcode/starcoder2data-extras",
+         hf_config="documentation", weight=0.015),
+    dict(name="starcoder2-kaggle", hf_id="bigcode/starcoder2data-extras",
+         hf_config="kaggle", weight=0.010),
+    dict(name="nemotron-sci-coding",
+         hf_id="nvidia/Nemotron-Pretraining-Specialized-v1",
+         hf_config="Nemotron-Pretraining-Scientific-Coding", weight=0.020),
+    dict(name="opc-package-instruct", hf_id="OpenCoder-LLM/opc-sft-stage2",
+         hf_config="package_instruct", weight=0.015),
+    dict(name="opencodeinstruct", hf_id="nvidia/OpenCodeInstruct",
+         format="io_pair", weight=0.020,
+         filter={"average_test_score": ["1.0", "1", "1.00", 1.0, 1]}),
+    dict(name="nemotron-code-syn-qa",
+         hf_id="nvidia/Nemotron-Pretraining-Code-v2",
+         hf_config="Synthetic-Question-Answering", weight=0.010),
+    dict(name="nemotron-code-review",
+         hf_id="nvidia/Nemotron-Pretraining-Code-v2",
+         hf_config="Synthetic-Code-Review", weight=0.010),
+    dict(name="synthetic-text-to-sql",
+         hf_id="gretelai/synthetic_text_to_sql", weight=0.005),
+    # 3. Science & STEM (0.160)
+    dict(name="pes2o-filtered", hf_id="common-pile/peS2o_filtered",
+         weight=0.040),
+    dict(name="arxiv-filtered", hf_id="common-pile/arxiv_papers_filtered",
+         weight=0.025),
+    dict(name="pubmed-filtered", hf_id="common-pile/pubmed_filtered",
+         weight=0.025),
+    dict(name="nemotron-stem-sft",
+         hf_id="nvidia/Nemotron-Pretraining-Specialized-v1",
+         hf_config="Nemotron-Pretraining-STEM-SFT", weight=0.025),
+    dict(name="nemotron-rqa",
+         hf_id="nvidia/Nemotron-Pretraining-Specialized-v1",
+         hf_config="Nemotron-Pretraining-RQA", weight=0.020),
+    dict(name="cosmopedia-openstax", hf_id="HuggingFaceTB/cosmopedia",
+         hf_config="openstax", weight=0.015),
+    dict(name="cosmopedia-stanford", hf_id="HuggingFaceTB/cosmopedia",
+         hf_config="stanford", weight=0.010),
+    # 4. General Knowledge & Reasoning (0.220)
+    dict(name="fineweb-edu", hf_id="HuggingFaceFW/fineweb-edu",
+         weight=0.060),
+    dict(name="nemotron-cc-hq-syn", hf_id="nvidia/Nemotron-CC-v2.1",
+         hf_config="High-Quality-Synthetic", weight=0.050),
+    dict(name="nemotron-cc-dqa", hf_id="nvidia/Nemotron-CC-v2.1",
+         hf_config="High-Quality-DQA", weight=0.020),
+    dict(name="cosmopedia-v2", hf_id="HuggingFaceTB/smollm-corpus",
+         hf_config="cosmopedia-v2", weight=0.030),
+    dict(name="wikipedia-en", hf_id="wikimedia/wikipedia",
+         hf_config="20231101.en", weight=0.030),
+    dict(name="nemotron-fact-seeking",
+         hf_id="nvidia/Nemotron-Pretraining-Specialized-v1.2",
+         hf_config="Nemotron-Pretraining-Fact-Seeking", weight=0.015),
+    dict(name="nemotron-mcq",
+         hf_id="nvidia/Nemotron-Pretraining-Specialized-v1.2",
+         hf_config="Nemotron-Pretraining-Multiple-Choice", weight=0.015),
+    # 5. UK Regulated Industries (0.140)
+    dict(name="uk-legislation", hf_id="santoshtyss/uk_legislation",
+         weight=0.025),
+    dict(name="uk-hansard", hf_id="common-pile/uk_hansard", weight=0.020),
+    dict(name="govuk-policy-qa", hf_id="i-dot-ai/govuk-policy-qa-pairs",
+         weight=0.015),
+    dict(name="lexglue-eurlex", hf_id="coastalcph/lex_glue",
+         hf_config="eurlex", weight=0.010),
+    dict(name="lexglue-ledgar", hf_id="coastalcph/lex_glue",
+         hf_config="ledgar", weight=0.010),
+    dict(name="nemotron-finance-v1",
+         hf_id="nvidia/Nemotron-SpecializedDomains-Finance-v1",
+         jsonl_files="data/train.jsonl", weight=0.020),
+    dict(name="finance-instruct-500k",
+         hf_id="Josephgflowers/Finance-Instruct-500k", weight=0.015),
+    dict(name="flare-finqa", hf_id="ChanceFocus/flare-finqa",
+         split="train", weight=0.005),
+    dict(name="nemotron-economics",
+         hf_id="nvidia/Nemotron-Pretraining-Specialized-v1.1",
+         hf_config="Nemotron-Pretraining-Economics", weight=0.010),
+    dict(name="nemotron-pii", hf_id="nvidia/Nemotron-PII",
+         split="train", weight=0.010),
+]
+
+
+class KnowledgeMidtrainConfig(MidtrainV5Config):
+    """Five-pillar, 43-stream commercial-clean knowledge extension midtrain.
+
+    Single uninterrupted WSD plateau (`250,000` steps at `270,336` tok/step)
+    stopped between Colab legs via `--stop-step`, with cooldown branches forked
+    via `--cooldown-steps` without re-warming the optimiser.
+    """
+
+    _total_steps: int = 250_000
+    warmup_steps: int = 1_000
+    lr_schedule: str = "wsd"
+    wsd_decay_frac: float = 0.12
+    peak_lr: float = 4e-5
+    min_lr: float = 4e-6
+    muon_lr: float = 1.2e-3
+    muon_min_lr: float = 1.2e-4
+    weight_decay: float = 0.2
+    eval_at_start: bool = True
+    eval_interval: int = 500
+    ckpt_interval: int = 500
+    dataloader_num_workers: int = 0
+    wandb_run_name: str = "osrt-knowledge-midtrain"
+
+    _phase_spec: dict = {  # noqa: RUF012
+        "knowledge_midtrain": {
+            "frac": 1.0,
+            "seq_len": 4096,
+            "batch_size": 6,
+            "grad_accum_steps": 11,
+            "datasets": _KNOWLEDGE_MIDTRAIN_DATASETS,
+        },
+    }
+
+
 class FullSFTV2Config(FullSFTConfig):
     """Unified 64K packed SFT v2 with FlexAttention document-boundary isolation
     and per-document RoPE position resets (`pack_doc_boundaries=True`).

@@ -48,6 +48,7 @@ from osrt.train_config import (
     FullSFTConfig,
     FullSFTLongConfig,
     FullSFTV2Config,
+    KnowledgeMidtrainConfig,
     LongContext32KConfig,
     LongContext128KConfig,
     LongContext256KConfig,
@@ -61,6 +62,7 @@ CONFIGS = {
     "pretrain": PretrainConfig,
     "midtrain": MidtrainConfig,
     "midtrain_v5": MidtrainV5Config,
+    "knowledge_midtrain": KnowledgeMidtrainConfig,
     "long_ctx_32k": LongContext32KConfig,
     "long_ctx_128k": LongContext128KConfig,
     "long_ctx_256k": LongContext256KConfig,
@@ -69,6 +71,25 @@ CONFIGS = {
     "full_sft_long": FullSFTLongConfig,
     "long_rag_refresh": LongRAGRefreshConfig,
 }
+
+V5_LINEAGE = frozenset({
+    "midtrain_v5",
+    "knowledge_midtrain",
+    "long_ctx_32k",
+    "long_ctx_128k",
+    "long_ctx_256k",
+    "full_sft_v2",
+    "full_sft_long",
+    "long_rag_refresh",
+})
+
+PRETRAIN_V5_FAMILY = frozenset({
+    "midtrain_v5",
+    "knowledge_midtrain",
+    "long_ctx_32k",
+    "long_ctx_128k",
+    "long_ctx_256k",
+})
 
 
 def cooldown_schedule(resume_step: int, cooldown_steps: int) -> tuple[int, float]:
@@ -412,23 +433,10 @@ def main(argv: list[str] | None = None) -> None:
     # anything else. Full-weight SFT and post-v5 continued pretrain zero MTP
     # loss to concentrate budget on main + loop-aux CE.
     train_cfg = CONFIGS[args.config]()
-    v5_lineage = {
-        "midtrain_v5",
-        "long_ctx_32k",
-        "long_ctx_128k",
-        "long_ctx_256k",
-        "full_sft_v2",
-        "full_sft_long",
-        "long_rag_refresh",
-    }
+    v5_lineage = V5_LINEAGE
     legacy_lineage = {"midtrain", "full_sft", *v5_lineage}
     is_v5_lineage = args.config in v5_lineage
-    is_pretrain_v5_family = args.config in {
-        "midtrain_v5",
-        "long_ctx_32k",
-        "long_ctx_128k",
-        "long_ctx_256k",
-    }
+    is_pretrain_v5_family = args.config in PRETRAIN_V5_FAMILY
 
     rope_scaling = getattr(train_cfg, "rope_scaling", None)
     if args.rope_scaling_json is not None:
