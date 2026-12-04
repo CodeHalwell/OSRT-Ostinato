@@ -106,6 +106,178 @@ def _normalize_openai_tools(tools: list[dict[str, Any]] | None) -> list[dict[str
     return out or None
 
 
+def _flatten_content(content: Any) -> str | None:
+    if content is None:
+        return None
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") in ("text", "input_text", "output_text"):
+                parts.append(str(item.get("text", "")))
+        return "\n".join(p for p in parts if p)
+    return str(content)
+
+
+def _normalize_openai_messages(
+    messages: list[dict[str, Any]],
+    *,
+    has_tools: bool = False,
+) -> list[dict[str, Any]]:
+    """Normalise OpenAI / pi harness messages into clean OSRT `render_chat` turns."""
+    out: list[dict[str, Any]] = []
+    sys_parts: list[str] = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role", "")).strip().lower()
+        if role in ("system", "developer"):
+            txt = (_flatten_content(m.get("content")) or "").strip()
+            if txt:
+                sys_parts.append(txt)
+            continue
+        content = _flatten_content(m.get("content"))
+        rec: dict[str, Any] = {"role": role}
+        if role == "assistant" and m.get("tool_calls"):
+            norm_tcs = []
+            for tc in m["tool_calls"]:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                name = str(fn.get("name", "")).strip()
+                if not name:
+                    continue
+                args = fn.get("arguments", {})
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except json.JSONDecodeError:
+                        args = {"raw": args}
+                norm_tcs.append({"name": name, "arguments": args})
+            if norm_tcs:
+                rec["tool_calls"] = norm_tcs
+            if content is not None and content.strip():
+                rec["content"] = content.strip()
+        elif role == "tool":
+            rec["content"] = (content or "").strip() or "(empty tool output)"
+        else:
+            rec["content"] = (content or "").strip() or " "
+        out.append(rec)
+
+    if has_tools:
+        joined = "\n".join(sys_parts)
+        if "<|tool_call|>" not in joined:
+            sys_parts.append(
+                'When calling a tool, emit <|tool_call|>{"name": "<tool_name>", "arguments": {...}}<|/tool_call|>.'
+            )
+    if sys_parts:
+        out.insert(0, {"role": "system", "content": "\n\n".join(sys_parts)})
+    return out
+
+
+class _OSRTStreamParser:
+    """Incremental parser splitting streamed OSRT tokens into reasoning, content, and tool_calls."""
+
+    _TAGS = ("<|think|>", "<|/think|>", "<|answer|>", "<|/answer|>", "<|tool_call|>", "<|/tool_call|>", END_TURN)
+
+    def __init__(self) -> None:
+        self.buf = ""
+        self.mode = "content"  # "content" | "think" | "tool_call"
+        self.tc_buf = ""
+        self.tc_index = 0
+        self.saw_tool_call = False
+
+    def feed(self, chunk: str, *, flush: bool = False) -> list[dict[str, Any]]:
+        self.buf += chunk
+        deltas: list[dict[str, Any]] = []
+        while self.buf:
+            # Find earliest tag in buffer
+            best_pos = -1
+            best_tag = ""
+            for tag in self._TAGS:
+                pos = self.buf.find(tag)
+                if pos != -1 and (best_pos == -1 or pos < best_pos):
+                    best_pos = pos
+                    best_tag = tag
+
+            if best_pos != -1:
+                prefix = self.buf[:best_pos]
+                if prefix:
+                    self._emit_text(prefix, deltas)
+                self.buf = self.buf[best_pos + len(best_tag) :]
+                if best_tag == "<|think|>":
+                    self.mode = "think"
+                elif best_tag == "<|/think|>":
+                    self.mode = "content"
+                elif best_tag == "<|tool_call|>":
+                    self.mode = "tool_call"
+                    self.tc_buf = ""
+                elif best_tag == "<|/tool_call|>":
+                    self._flush_tool_call(deltas)
+                    self.mode = "content"
+                # <|answer|>, <|/answer|>, <|end_turn|> are stripped silently
+                continue
+
+            if flush:
+                self._emit_text(self.buf, deltas)
+                self.buf = ""
+                if self.mode == "tool_call" and self.tc_buf.strip():
+                    self._flush_tool_call(deltas)
+                break
+
+            # Hold back any trailing partial `<|...` prefix so split markers parse cleanly
+            hold = self.buf.rfind("<")
+            if hold != -1 and len(self.buf) - hold < 16:
+                safe = self.buf[:hold]
+                if safe:
+                    self._emit_text(safe, deltas)
+                self.buf = self.buf[hold:]
+            else:
+                self._emit_text(self.buf, deltas)
+                self.buf = ""
+            break
+        return deltas
+
+    def _emit_text(self, text: str, deltas: list[dict[str, Any]]) -> None:
+        if self.mode == "think":
+            deltas.append({"reasoning_content": text})
+        elif self.mode == "tool_call":
+            self.tc_buf += text
+        else:
+            deltas.append({"content": text})
+
+    def _flush_tool_call(self, deltas: list[dict[str, Any]]) -> None:
+        raw = self.tc_buf.strip()
+        self.tc_buf = ""
+        if not raw:
+            return
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            deltas.append({"content": raw})
+            return
+        if isinstance(obj, dict) and "name" in obj:
+            args = obj.get("arguments", {})
+            args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+            self.saw_tool_call = True
+            deltas.append(
+                {
+                    "tool_calls": [
+                        {
+                            "index": self.tc_index,
+                            "id": f"call_{uuid.uuid4().hex[:12]}",
+                            "type": "function",
+                            "function": {"name": str(obj["name"]), "arguments": args_str},
+                        }
+                    ]
+                }
+            )
+            self.tc_index += 1
+
+
 @dataclass
 class GenerationResult:
     text: str
@@ -215,11 +387,20 @@ class OSRTUnifiedEngine:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
     ) -> list[int]:
+        norm_tools = _normalize_openai_tools(tools)
+        norm_msgs = _normalize_openai_messages(messages, has_tools=bool(norm_tools))
         rendered = render_chat(
-            messages,
-            tools=_normalize_openai_tools(tools),
+            norm_msgs,
+            tools=norm_tools,
             add_generation_prompt=True,
         )
+        if not rendered:
+            # Fallback if render_chat rejected empty history
+            last_u = next(
+                (str(m.get("content", "")) for m in reversed(norm_msgs) if m.get("role") == "user"),
+                "Hello",
+            )
+            rendered = render_chat([{"role": "user", "content": last_u or "Hello"}], add_generation_prompt=True)
         return encode_with_markers(self.tokenizer, rendered)
 
     def stream_tokens(
@@ -437,7 +618,7 @@ document.getElementById('f').addEventListener('submit',async e=>{
   const udiv=document.createElement('div');udiv.className='msg user';udiv.textContent=text;log.append(udiv);
   const adiv=document.createElement('div');adiv.className='msg assistant';adiv.textContent='...';log.append(adiv);
   log.scrollTop=log.scrollHeight;
-  const t0=performance.now();let raw='',chunks=0;
+  const t0=performance.now();let thinkTxt='',ansTxt='',chunks=0;
   const resp=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
     model:'osrt-ostinato-v7',messages:history,stream:true,
     temperature:parseFloat(document.getElementById('temp').value||'0'),
@@ -451,14 +632,23 @@ document.getElementById('f').addEventListener('submit',async e=>{
     for(const line of buf.split('\\n')){
       if(!line.startsWith('data: '))continue;
       const p=line.slice(6).trim();if(p==='[DONE]')continue;
-      try{const j=JSON.parse(p);const d=j.choices?.[0]?.delta?.content||'';if(d){raw+=d;chunks++;renderRaw(adiv,raw,'');log.scrollTop=log.scrollHeight;}}catch{}
+      try{
+        const j=JSON.parse(p);const dl=j.choices?.[0]?.delta||{};
+        if(dl.reasoning_content){thinkTxt+=dl.reasoning_content;chunks++;}
+        if(dl.content){ansTxt+=dl.content;chunks++;}
+        if(dl.tool_calls){ansTxt+='\\n[tool_call] '+JSON.stringify(dl.tool_calls);chunks++;}
+        if(dl.reasoning_content||dl.content||dl.tool_calls){
+          const combined=(thinkTxt?('<|think|>'+thinkTxt+(ansTxt?'<|/think|>':'')):'')+ansTxt;
+          renderRaw(adiv,combined,'');log.scrollTop=log.scrollHeight;
+        }
+      }catch{}
     }
     buf=buf.slice(buf.lastIndexOf('\\n')+1);
   }
   const dt=(performance.now()-t0)/1000;
-  renderRaw(adiv,raw,`${chunks} tok · ${(chunks/Math.max(dt,0.01)).toFixed(1)} tok/s · ${dt.toFixed(2)}s`);
-  const clean=raw.replace(/<\\|think\\|>[\\s\\S]*?<\\|\\/think\\|>/g,'').replace(/<\\|answer\\|>/g,'').replace(/<\\|\\/answer\\|>/g,'').replace(/<\\|end_turn\\|>/g,'').trim();
-  history.push({role:'assistant',content:clean||raw});
+  const combined=(thinkTxt?('<|think|>'+thinkTxt+'<|/think|>'):'')+ansTxt;
+  renderRaw(adiv,combined,`${chunks} tok · ${(chunks/Math.max(dt,0.01)).toFixed(1)} tok/s · ${dt.toFixed(2)}s`);
+  history.push({role:'assistant',content:ansTxt.trim()||thinkTxt.trim()});
 });
 </script></body></html>"""
 
@@ -549,6 +739,7 @@ document.getElementById('f').addEventListener('submit',async e=>{
             )
 
         prompt_ids = engine.encode_chat(messages, tools=tools)
+        include_usage = bool((body.get("stream_options") or {}).get("include_usage", False))
 
         async def _sse():
             q: asyncio.Queue[str | None] = asyncio.Queue()
@@ -558,7 +749,17 @@ document.getElementById('f').addEventListener('submit',async e=>{
                 stats_box: dict[str, Any] = {}
                 gen_ids: list[int] = []
                 prev_text = ""
+                parser = _OSRTStreamParser()
                 try:
+                    # Emit initial assistant role chunk per OpenAI SSE spec
+                    role_chunk = {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": engine.model_id,
+                        "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                    }
+                    loop.call_soon_threadsafe(q.put_nowait, f"data: {json.dumps(role_chunk)}\n\n")
                     for tid in engine.stream_tokens(
                         prompt_ids,
                         max_tokens=max_tokens,
@@ -569,32 +770,47 @@ document.getElementById('f').addEventListener('submit',async e=>{
                     ):
                         gen_ids.append(tid)
                         cur_text = engine.tokenizer.decode(gen_ids, skip_special_tokens=False)
-                        delta = cur_text[len(prev_text) :]
+                        raw_delta = cur_text[len(prev_text) :]
                         prev_text = cur_text
-                        if delta:
-                            chunk = {
-                                "id": req_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": engine.model_id,
-                                "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
-                            }
-                            loop.call_soon_threadsafe(q.put_nowait, f"data: {json.dumps(chunk)}\n\n")
+                        if raw_delta:
+                            for d_obj in parser.feed(raw_delta, flush=False):
+                                chunk = {
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": engine.model_id,
+                                    "choices": [{"index": 0, "delta": d_obj, "finish_reason": None}],
+                                }
+                                loop.call_soon_threadsafe(q.put_nowait, f"data: {json.dumps(chunk)}\n\n")
                         if stops and any(s in cur_text for s in stops):
                             break
-                    final_chunk = {
+                    for d_obj in parser.feed("", flush=True):
+                        chunk = {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": engine.model_id,
+                            "choices": [{"index": 0, "delta": d_obj, "finish_reason": None}],
+                        }
+                        loop.call_soon_threadsafe(q.put_nowait, f"data: {json.dumps(chunk)}\n\n")
+                    fin = (
+                        "tool_calls"
+                        if parser.saw_tool_call
+                        else ("length" if len(gen_ids) >= max_tokens else "stop")
+                    )
+                    final_chunk: dict[str, Any] = {
                         "id": req_id,
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": engine.model_id,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {},
-                                "finish_reason": "length" if len(gen_ids) >= max_tokens else "stop",
-                            }
-                        ],
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": fin}],
                     }
+                    if include_usage:
+                        final_chunk["usage"] = {
+                            "prompt_tokens": len(prompt_ids),
+                            "completion_tokens": len(gen_ids),
+                            "total_tokens": len(prompt_ids) + len(gen_ids),
+                        }
                     loop.call_soon_threadsafe(q.put_nowait, f"data: {json.dumps(final_chunk)}\n\n")
                     loop.call_soon_threadsafe(q.put_nowait, "data: [DONE]\n\n")
                 finally:

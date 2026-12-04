@@ -234,7 +234,22 @@ def test_unified_openai_server_mlx_and_parsing(tmp_path) -> None:
 
     stream_resp = client.post(
         "/v1/chat/completions",
-        json={"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 6, "stream": True},
+        json={"messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}], "max_tokens": 6, "stream": True, "stream_options": {"include_usage": True}},
     )
     assert stream_resp.status_code == 200
     assert "data: [DONE]" in stream_resp.text
+
+    # Verify incremental SSE parser splits <|think|>, <|tool_call|>, and <|answer|> cleanly
+    from osrt.serving import _OSRTStreamParser
+
+    sp = _OSRTStreamParser()
+    raw_seq = '<|think|>Plan.<|/think|><|tool_call|>{"name": "read", "arguments": {"path": "a.py"}}<|/tool_call|><|answer|>Done<|/answer|><|end_turn|>'
+    emitted = []
+    for i in range(0, len(raw_seq), 5):
+        emitted.extend(sp.feed(raw_seq[i : i + 5]))
+    emitted.extend(sp.feed("", flush=True))
+    assert sp.saw_tool_call
+    assert "".join(d.get("reasoning_content", "") for d in emitted) == "Plan."
+    assert "".join(d.get("content", "") for d in emitted) == "Done"
+    tcs = [tc for d in emitted for tc in d.get("tool_calls", [])]
+    assert len(tcs) == 1 and tcs[0]["function"]["name"] == "read"
