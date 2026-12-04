@@ -30,6 +30,8 @@ dies, run it again: it pulls the newest checkpoint, restores the data-stream
 position and the W&B run id it left in the checkpoint directory, and
 continues. That is the whole resume story.
 
+**Local Linux — RTX 3090, 24GB (`--micro-batch-size 1 --grad-ckpt`).** See [docs/RTX_3090_SETUP.md](docs/RTX_3090_SETUP.md) for setup, smoke test, and seamless Colab G4 handoff.
+
 **Modal — B200, metered, no session cap.**
 
 ```bash

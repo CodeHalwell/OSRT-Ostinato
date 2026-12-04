@@ -5,13 +5,18 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from osrt.data import FORMAT_FN_PRETRAIN
+from osrt.train import _training_recipe_metadata, assert_no_resume_drift
 from osrt.train_config import KnowledgeMidtrainConfig, MidtrainV5Config
 from osrt.train_main import (
     CONFIGS,
     PRETRAIN_V5_FAMILY,
     V5_LINEAGE,
     _parse_args,
+    apply_micro_batch_size,
+    apply_runtime_overrides,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -201,3 +206,105 @@ def test_knowledge_midtrain_colab_notebook_structure() -> None:
     assert "HallD/OSRT-Ostinato-knowledge-cooldown" in active_code
     assert "--stop-step" in active_code
     assert "--cooldown-steps" in active_code
+
+
+@pytest.mark.parametrize("ckpt_flag", ["--grad-ckpt", "--gradient-checkpointing"])
+def test_rtx3090_grad_ckpt_and_exact_micro_batch_size_one(ckpt_flag: str) -> None:
+    args = _parse_args([
+        "--config", "knowledge_midtrain",
+        "--micro-batch-size", "1",
+        ckpt_flag,
+        "--stop-step", "18500",
+    ])
+    assert args.grad_ckpt is True
+    assert args.micro_batch_size == 1
+    assert args.micro_batch_scale is None
+
+    cfg = CONFIGS[args.config]()
+    apply_runtime_overrides(cfg, args)
+    ph = cfg.phases["knowledge_midtrain"]
+    assert ph["batch_size"] == 1
+    assert ph["grad_accum_steps"] == 66
+    assert ph["seq_len"] == 4096
+    assert ph["batch_size"] * ph["grad_accum_steps"] * ph["seq_len"] == 270_336
+    assert cfg.total_tokens() == 250_000 * 270_336
+    assert cfg.gradient_checkpointing is True
+    assert cfg.eval_batch_size == 1
+    assert cfg.eval_steps == 120
+
+
+@pytest.mark.parametrize(("micro_bs", "expected_ga", "expected_eval_bs"), [
+    (2, 33, 2),
+    (3, 22, 3),
+    (6, 11, 6),
+])
+def test_micro_batch_size_divisors_preserve_tokens_and_eval_budget(
+    micro_bs: int, expected_ga: int, expected_eval_bs: int,
+) -> None:
+    cfg = KnowledgeMidtrainConfig()
+    orig_eval_seqs = cfg.eval_batch_size * cfg.eval_steps
+    apply_micro_batch_size(cfg, micro_bs)
+    ph = cfg.phases["knowledge_midtrain"]
+    assert ph["batch_size"] == micro_bs
+    assert ph["grad_accum_steps"] == expected_ga
+    assert ph["batch_size"] * ph["grad_accum_steps"] * ph["seq_len"] == 270_336
+    assert cfg.eval_batch_size == expected_eval_bs
+    assert cfg.eval_batch_size * cfg.eval_steps == orig_eval_seqs
+
+
+@pytest.mark.parametrize("bad_micro_bs", [0, -1, 4, 5, 7, 12])
+def test_micro_batch_size_rejects_invalid_or_non_divisible(bad_micro_bs: int) -> None:
+    cfg = KnowledgeMidtrainConfig()
+    orig_phase = dict(cfg.phases["knowledge_midtrain"])
+    with pytest.raises(ValueError):
+        apply_micro_batch_size(cfg, bad_micro_bs)
+    assert cfg.phases["knowledge_midtrain"] == orig_phase
+
+
+def test_micro_batch_size_and_scale_are_mutually_exclusive() -> None:
+    with pytest.raises(SystemExit):
+        _parse_args([
+            "--config", "knowledge_midtrain",
+            "--micro-batch-size", "1",
+            "--micro-batch-scale", "0.5",
+        ])
+    args = _parse_args(["--config", "knowledge_midtrain", "--micro-batch-size", "1"])
+    args.micro_batch_scale = 0.5
+    with pytest.raises(ValueError, match="only one"):
+        apply_runtime_overrides(KnowledgeMidtrainConfig(), args)
+
+
+def test_rtx3090_and_colab_g4_resume_handoff_is_drift_free(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OSRT_ALLOW_RECIPE_DRIFT", raising=False)
+    tok_dir = str(ROOT / "tokenizer")
+
+    cfg_3090 = KnowledgeMidtrainConfig()
+    apply_runtime_overrides(
+        cfg_3090,
+        _parse_args([
+            "--config", "knowledge_midtrain",
+            "--micro-batch-size", "1",
+            "--grad-ckpt",
+        ]),
+    )
+    cfg_g4 = KnowledgeMidtrainConfig()
+    apply_runtime_overrides(
+        cfg_g4,
+        _parse_args([
+            "--config", "knowledge_midtrain",
+            "--micro-batch-scale", "0.5",
+        ]),
+    )
+
+    ckpt_3090 = {"training_recipe": _training_recipe_metadata(cfg_3090, tok_dir)}
+    ckpt_g4 = {"training_recipe": _training_recipe_metadata(cfg_g4, tok_dir)}
+    assert_no_resume_drift(ckpt_3090, train_cfg=cfg_g4, tokenizer_name=tok_dir)
+    assert_no_resume_drift(ckpt_g4, train_cfg=cfg_3090, tokenizer_name=tok_dir)
+
+    drifted = KnowledgeMidtrainConfig()
+    apply_micro_batch_size(drifted, 1)
+    drifted.phases["knowledge_midtrain"]["grad_accum_steps"] = 65
+    with pytest.raises(RuntimeError, match="phase_plan"):
+        assert_no_resume_drift(ckpt_3090, train_cfg=drifted, tokenizer_name=tok_dir)

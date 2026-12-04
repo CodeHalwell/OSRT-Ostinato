@@ -166,6 +166,84 @@ def _default_micro_batch_scale(total_memory_bytes: int) -> float:
     return 0.25
 
 
+def apply_micro_batch_size(train_cfg, micro_batch_size: int) -> None:
+    if micro_batch_size < 1:
+        raise ValueError(f"--micro-batch-size must be >= 1, got {micro_batch_size}")
+    updated: dict[str, tuple[int, int]] = {}
+    for name, ph in train_cfg.phases.items():
+        orig_bs = ph.get("batch_size", train_cfg.batch_size)
+        orig_ga = ph.get("grad_accum_steps", train_cfg.grad_accum_steps)
+        seqs_per_step = orig_bs * orig_ga
+        if seqs_per_step % micro_batch_size != 0:
+            raise ValueError(
+                f"phase {name!r}: orig_bs * orig_ga ({orig_bs} * {orig_ga} = "
+                f"{seqs_per_step}) is not divisible by --micro-batch-size "
+                f"{micro_batch_size}"
+            )
+        updated[name] = (micro_batch_size, seqs_per_step // micro_batch_size)
+    for name, (new_bs, new_ga) in updated.items():
+        train_cfg.phases[name]["batch_size"] = new_bs
+        train_cfg.phases[name]["grad_accum_steps"] = new_ga
+    eval_bs = getattr(train_cfg, "eval_batch_size", None)
+    eval_steps = getattr(train_cfg, "eval_steps", None)
+    if eval_bs is not None and eval_steps is not None and eval_bs > micro_batch_size:
+        total_eval_seqs = eval_bs * eval_steps
+        new_eval_bs = next(
+            d for d in range(micro_batch_size, 0, -1) if total_eval_seqs % d == 0
+        )
+        train_cfg.eval_batch_size = new_eval_bs
+        train_cfg.eval_steps = total_eval_seqs // new_eval_bs
+
+
+def _resolve_micro_batch_scale(
+    scale: float | None,
+    total_memory_bytes: int | None = None,
+) -> float:
+    if scale is not None:
+        print(f"micro-batch scale {scale} (explicit)", flush=True)
+        return scale
+    mem = (
+        torch.cuda.get_device_properties(0).total_memory
+        if total_memory_bytes is None
+        else total_memory_bytes
+    )
+    resolved = _default_micro_batch_scale(mem)
+    print(
+        f"micro-batch scale {resolved} (auto: {mem / 2**30:.0f} GiB card; "
+        "--micro-batch-scale or --micro-batch-size overrides)",
+        flush=True,
+    )
+    return resolved
+
+
+def apply_runtime_overrides(
+    train_cfg,
+    args: argparse.Namespace,
+    total_memory_bytes: int | None = None,
+) -> None:
+    if args.micro_batch_size is not None and args.micro_batch_scale is not None:
+        raise ValueError("Pass only one of --micro-batch-size or --micro-batch-scale")
+    if args.total_steps is not None:
+        train_cfg.total_steps = args.total_steps
+    if args.grad_ckpt:
+        train_cfg.gradient_checkpointing = True
+    if args.micro_batch_size is not None:
+        apply_micro_batch_size(train_cfg, args.micro_batch_size)
+        print(
+            f"micro-batch size {args.micro_batch_size} (exact; "
+            f"eval_batch_size={train_cfg.eval_batch_size}, "
+            f"eval_steps={train_cfg.eval_steps})",
+            flush=True,
+        )
+    else:
+        scale = _resolve_micro_batch_scale(args.micro_batch_scale, total_memory_bytes)
+        train_cfg.scale_micro_batches(scale)
+    if args.wandb_run_name is not None:
+        train_cfg.wandb_run_name = args.wandb_run_name
+    if args.no_wandb:
+        train_cfg.wandb_log = False
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Pretrain OSRT v7 outside Modal (Colab, on-prem, etc.)",
@@ -259,7 +337,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Disable W&B logging (still prints to stdout).",
     )
-    p.add_argument(
+    mb_group = p.add_mutually_exclusive_group()
+    mb_group.add_argument(
         "--micro-batch-scale",
         type=float,
         default=None,
@@ -267,7 +346,30 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Scale every phase's micro-batch (accumulation adjusts to hold "
             "tokens/step). Default: chosen from the card's memory — 1.0 at "
             ">= 150 GiB (B200), 0.5 at >= 90 GiB (RTX PRO 6000), else 0.25 "
-            "(80 GB H100). An explicit value wins."
+            "(80 GB H100). Mutually exclusive with --micro-batch-size."
+        ),
+    )
+    mb_group.add_argument(
+        "--micro-batch-size",
+        type=int,
+        default=None,
+        help=(
+            "Exact integer micro-batch size for every phase; sets "
+            "grad_accum_steps = (orig_bs * orig_ga) // micro_batch_size and "
+            "fails closed if not evenly divisible (zero float-rounding drift). "
+            "Also caps eval_batch_size while preserving total eval tokens. "
+            "Mutually exclusive with --micro-batch-scale."
+        ),
+    )
+    p.add_argument(
+        "--grad-ckpt",
+        "--gradient-checkpointing",
+        dest="grad_ckpt",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable activation/gradient checkpointing on the recursive blocks "
+            "(required on 24 GB GPUs such as RTX 3090)."
         ),
     )
     p.add_argument(
@@ -286,7 +388,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--rope-scaling-json",
         type=str,
         default=None,
-        help="Override rope_scaling as JSON string (e.g. '{\"type\":\"yarn\",\"factor\":4.0}').",
+        help=(
+            "Override rope_scaling as JSON string "
+            "(e.g. '{\"type\":\"yarn\",\"factor\":4.0}')."
+        ),
     )
     p.add_argument(
         "--attn-mscale",
@@ -480,21 +585,7 @@ def main(argv: list[str] | None = None) -> None:
         loop_sliding_window=loop_sw,
         fused_cross_entropy_chunks=fce_chunks,
     )
-    if args.total_steps is not None:
-        train_cfg.total_steps = args.total_steps
-    scale = args.micro_batch_scale
-    if scale is None:
-        mem = torch.cuda.get_device_properties(0).total_memory
-        scale = _default_micro_batch_scale(mem)
-        print(f"micro-batch scale {scale} (auto: {mem / 2**30:.0f} GiB card; "
-              f"--micro-batch-scale overrides)", flush=True)
-    else:
-        print(f"micro-batch scale {scale} (explicit)", flush=True)
-    train_cfg.scale_micro_batches(scale)
-    if args.wandb_run_name is not None:
-        train_cfg.wandb_run_name = args.wandb_run_name
-    if args.no_wandb:
-        train_cfg.wandb_log = False
+    apply_runtime_overrides(train_cfg, args)
 
     os.makedirs(args.ckpt_dir, exist_ok=True)
 
