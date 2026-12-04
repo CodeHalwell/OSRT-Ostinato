@@ -919,8 +919,13 @@ def run_eval_long_ctx(
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     os.environ["HF_HUB_DISABLE_XET"] = "1"
     from huggingface_hub import HfApi, hf_hub_download
-    ckpt_path = hf_hub_download(
-        init_hf_repo, init_hf_file, local_dir="/root/eval_ckpt",
+    vol.reload()
+    ckpt_path = _resolve_vol_or_hf_file(
+        init_hf_repo,
+        init_hf_file,
+        "/root/eval_ckpt",
+        "checkpoint",
+        hf_hub_download,
     )
     out_json = "/tmp/eval_long_ctx.json"
     cmd = [
@@ -2297,12 +2302,24 @@ def _dispatch_eval_and_star(
         print(res)
         return True
     if eval_long_ctx:
-        res = run_eval_long_ctx.remote(
-            init_hf_repo, init_hf_file, eval_lengths, eval_max_pos,
-            eval_yarn_factor, eval_window, eval_kv_quant, eval_longwriter,
-            eval_n_per_task, eval_chat_format, eval_weaknesses, hf_repo,
-        )
-        print(res)
+        if spawn:
+            call = run_eval_long_ctx.spawn(
+                init_hf_repo, init_hf_file, eval_lengths, eval_max_pos,
+                eval_yarn_factor, eval_window, eval_kv_quant, eval_longwriter,
+                eval_n_per_task, eval_chat_format, eval_weaknesses, hf_repo,
+            )
+            print(
+                f"spawned eval-long-ctx: {call.object_id} "
+                f"(init={init_hf_repo}/{init_hf_file}, lengths={eval_lengths}, "
+                f"upload={hf_repo or init_hf_repo})"
+            )
+        else:
+            res = run_eval_long_ctx.remote(
+                init_hf_repo, init_hf_file, eval_lengths, eval_max_pos,
+                eval_yarn_factor, eval_window, eval_kv_quant, eval_longwriter,
+                eval_n_per_task, eval_chat_format, eval_weaknesses, hf_repo,
+            )
+            print(res)
         return True
     if eval_agent_harness:
         if spawn:
