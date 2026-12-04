@@ -368,7 +368,9 @@ class StaticLatentMLXCache:
         buf = self.c[layer_idx]
         if buf is not None and buf.shape[1] >= needed:
             return
-        new_cap = ((needed + self.step_alloc - 1) // self.step_alloc) * self.step_alloc
+        cur_cap = buf.shape[1] if buf is not None else 0
+        target = max(needed, cur_cap * 2) if cur_cap > 0 else needed
+        new_cap = ((target + self.step_alloc - 1) // self.step_alloc) * self.step_alloc
         if self.kv_quant == "int8":
             new_c = mx.zeros((self.batch_size, new_cap, self.kv_dim), dtype=mx.int8)
             new_s = mx.ones((self.batch_size, new_cap), dtype=mx.float16)
@@ -385,6 +387,11 @@ class StaticLatentMLXCache:
                 new_c[:, : buf.shape[1], :] = buf
             self.c[layer_idx] = new_c
         self.capacity = max(self.capacity, new_cap)
+
+    def reserve(self, needed: int) -> None:
+        """Pre-allocate exact latent cache capacity once to avoid chunk-by-chunk Metal reallocs."""
+        for layer_idx in range(self.num_layers):
+            self._ensure_capacity(layer_idx, needed)
 
     def update(self, layer_idx: int, c_new: mx.array) -> tuple[mx.array, mx.array | None, int]:
         """Append `c_new` `(B, S, kv_dim)` at `self.offset` and return full storage buffer."""
@@ -978,6 +985,9 @@ class OSRTMLXEngine:
             rms_eps=rms_eps,
         )
         mx.eval(engine.embedding_w, engine.norm_loop_w, engine.norm_out_w, engine.rope_cos, engine.rope_sin)
+        # Cap MLX Metal buffer pool so long prefills (32K-256K) never starve macOS WindowServer
+        if hasattr(mx, "set_cache_limit"):
+            mx.set_cache_limit(2 * 1024 * 1024 * 1024)
         return engine
 
     @classmethod
@@ -1116,8 +1126,10 @@ class OSRTMLXEngine:
             cached_tokens = []
 
         t0 = time.perf_counter()
-        # Chunked prefill bounds peak activation memory even on 32K-256K agentic prompts
-        chunk_sz = 2048
+        # Reserve full prompt + decode headroom once (prevents O(L^2) Metal realloc buckets)
+        # and chunk at 512 tokens to bound peak MoE/SDPA activation memory on macOS.
+        cache.reserve(len(prompt_ids) + min(max_new_tokens, 512))
+        chunk_sz = 512
         logits = None
         suffix = prompt_ids[common:]
         for start in range(0, len(suffix), chunk_sz):
@@ -1126,6 +1138,8 @@ class OSRTMLXEngine:
             logits = self.step(p_arr, cache, num_loops=eff_loops)
             cached_tokens.extend(sub)
             mx.eval(logits, *[c for c in cache.c if c is not None])
+            if len(suffix) >= 2048 and hasattr(mx, "clear_cache"):
+                mx.clear_cache()
         assert logits is not None
         next_tok = self._sample(logits, temperature=temperature, top_p=top_p)
         mx.eval(next_tok)
