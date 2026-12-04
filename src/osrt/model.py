@@ -2062,6 +2062,7 @@ class StaticLatentCache:
         )
         self.cursor = torch.zeros(1, dtype=torch.long, device=device)
         self.py_cursor: int = 0
+        self._written_len: int = 0
         self.kpos = torch.arange(alloc_len, device=device)
         self.key_valid = torch.ones(
             batch, 1, 1, alloc_len, dtype=torch.bool, device=device,
@@ -2104,7 +2105,7 @@ class StaticLatentCache:
             )
         new_len = self._pick_slab(required_len)
         storage_dtype = self._storage_dtype()
-        used = self.py_cursor
+        used = min(self.max_len, max(self.py_cursor, self._written_len))
         new_c: list[Tensor] = []
         for buf in self.c:
             nb = torch.zeros(
@@ -2144,6 +2145,7 @@ class StaticLatentCache:
         self.ensure_capacity(prompt_len)
         self.cursor.fill_(prompt_len)
         self.py_cursor = int(prompt_len)
+        self._written_len = int(prompt_len)
         self.key_valid.fill_(True)
         if attention_mask is not None:
             if attention_mask.shape[0] != self.batch or attention_mask.shape[1] != prompt_len:
@@ -2167,6 +2169,8 @@ class StaticLatentCache:
             self.c[layer_idx][:, start:end] = q
             assert self.c_scale is not None
             self.c_scale[layer_idx][:, start:end] = scale
+        if end > self._written_len:
+            self._written_len = int(end)
 
     def advance(self) -> None:
         """Advance past the token just written. Call once per decode forward."""
@@ -2658,10 +2662,12 @@ class RecursiveBlock(nn.Module):
                 and nk_weight is not None
                 and view.key_valid is not None
             ):
+                # nn.RMSNorm(eps=None) runs internally in fp32 with finfo(float32).eps
+                # even on bf16 inputs; finfo(bfloat16).eps (0.0078) distorts small keys.
                 rms_eps = (
                     float(self.norm_k.eps)
                     if getattr(self.norm_k, "eps", None) is not None
-                    else float(torch.finfo(cdtype).eps)
+                    else float(torch.finfo(torch.float32).eps)
                 )
                 bar_c = fused_static_latent_decode(
                     q_g,

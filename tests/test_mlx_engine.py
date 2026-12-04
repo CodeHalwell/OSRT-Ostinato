@@ -382,3 +382,91 @@ def test_unified_openai_server_mlx_and_parsing(tmp_path) -> None:
     )
     decoded_prompt = engine.tokenizer.decode(ids_tool, skip_special_tokens=False)
     assert "<|/tool_call|><|tool_result|>print(1)<|/tool_result|><|assistant|>" in decoded_prompt
+
+
+def _pt_greedy(pt_model: OSRTForCausalLM, prompt: list[int], n_new: int) -> list[int]:
+    real_vocab = pt_model.config.real_vocab_size
+    with torch.no_grad():
+        out = pt_model(torch.tensor([prompt], dtype=torch.long), use_cache=True)
+        past = out.past_key_values
+        tok = int(out.logits[0, -1, :real_vocab].argmax().item())
+        seq = [tok]
+        for _ in range(n_new - 1):
+            out = pt_model(torch.tensor([[tok]], dtype=torch.long), past_key_values=past, use_cache=True)
+            past = out.past_key_values
+            tok = int(out.logits[0, -1, :real_vocab].argmax().item())
+            seq.append(tok)
+    return seq
+
+
+def test_mlx_chunk_multiples_and_len_suffix_one_parity() -> None:
+    """Verify exact chunk_sz=512 multiples, 513 (S=1 tail chunk), and len(suffix)==1 prefix hits."""
+    torch.manual_seed(17)
+    cfg = _make_cfg(sliding_window=128, max_pos=1024)
+    pt_model = OSRTForCausalLM(cfg).eval()
+    pt_model.set_moe_telemetry(False)
+
+    eng = OSRTMLXEngine.from_torch_state_dict(
+        cfg, pt_model.state_dict(), dtype=mx.float32, quant_bits=0, max_rope_len=1024,
+    )
+    p512 = [int((i * 19 + 5) % 200) + 3 for i in range(512)]
+    p513 = p512 + [77]
+
+    # Exact chunk multiple (512)
+    mx_512 = list(eng.generate_stream(p512, max_new_tokens=4, temperature=0.0, stop_ids={999999}))
+    assert mx_512 == _pt_greedy(pt_model, p512, 4)
+
+    # Prefix-hit with len(suffix) == 1 (exact same 512 prompt -> common=511, suffix=[p512[-1]])
+    mx_same = list(eng.generate_stream(p512, max_new_tokens=4, temperature=0.0, stop_ids={999999}))
+    assert mx_same == mx_512
+
+    # Prefix-hit extending by 1 token (513 -> common=512, suffix=[77], hits S==1 Metal decode!)
+    mx_513_hit = list(eng.generate_stream(p513, max_new_tokens=4, temperature=0.0, stop_ids={999999}))
+    pt_513 = _pt_greedy(pt_model, p513, 4)
+    assert mx_513_hit == pt_513
+
+    # Cold 513 (chunk 0 = 512, chunk 1 = 1 -> hits S==1 Metal decode during prefill!)
+    eng._prefix_cache = None
+    eng._prefix_tokens = []
+    mx_513_cold = list(eng.generate_stream(p513, max_new_tokens=4, temperature=0.0, stop_ids={999999}))
+    assert mx_513_cold == pt_513
+
+
+def test_mlx_multi_chunk_sliding_window_boundary_and_early_close() -> None:
+    """Verify multi-chunk sliding-window crossing and safe early generator close while async_eval runs."""
+    torch.manual_seed(31)
+    cfg = _make_cfg(sliding_window=96, max_pos=1024)
+    pt_model = OSRTForCausalLM(cfg).eval()
+    pt_model.set_moe_telemetry(False)
+
+    eng = OSRTMLXEngine.from_torch_state_dict(
+        cfg, pt_model.state_dict(), dtype=mx.float32, quant_bits=0, max_rope_len=1024,
+    )
+    # 600 tokens spans chunk 0 (0..512) and chunk 1 (512..600) across window=96
+    p600 = [int((i * 23 + 11) % 200) + 3 for i in range(600)]
+    stats: dict = {}
+    gen = eng.generate_stream(p600, max_new_tokens=16, temperature=0.0, stop_ids={999999}, stats_out=stats)
+    first_two = [next(gen), next(gen)]
+    gen.close()
+
+    assert "stats" in stats and stats["stats"].generated_tokens == 2
+    assert eng._prefix_cache is not None
+    assert eng._prefix_cache.offset == len(eng._prefix_tokens)
+    assert first_two == _pt_greedy(pt_model, p600, 2)
+
+    # Next turn reuses prefix from the early-closed stream and crosses another window boundary
+    p700 = p600 + [int((i * 7 + 9) % 200) + 3 for i in range(100)]
+    mx_700 = list(eng.generate_stream(p700, max_new_tokens=5, temperature=0.0, stop_ids={999999}))
+    assert mx_700 == _pt_greedy(pt_model, p700, 5)
+
+    # Aborted prefill must never leave a corrupted prefix cache behind
+    orig_step = eng.step
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("simulated prefill abort")
+
+    eng.step = _boom  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="simulated prefill abort"):
+        list(eng.generate_stream(p700 + [1, 2, 3], max_new_tokens=2))
+    eng.step = orig_step  # type: ignore[method-assign]
+    assert eng._prefix_cache is None and eng._prefix_tokens == []

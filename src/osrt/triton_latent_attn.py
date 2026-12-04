@@ -43,17 +43,49 @@ def can_use_triton_latent_decode(q_rot: Tensor, c_buf: Tensor) -> bool:
     """Return True when the fused Triton single-latent kernel supports this shape."""
     if not TRITON_AVAILABLE or not q_rot.is_cuda or not c_buf.is_cuda:
         return False
+    if q_rot.ndim != 4 or c_buf.ndim != 3:
+        return False
+    if q_rot.shape[0] != c_buf.shape[0]:
+        return False
     if q_rot.dtype not in (torch.bfloat16, torch.float16):
         return False
+    kv_heads = int(q_rot.shape[1])
     head_dim = int(q_rot.shape[-1])
     kv_dim = int(c_buf.shape[-1])
-    # HALF_D = head_dim // 2 must be >= 16 for native TensorCore tl.dot
+    # HALF_D = head_dim // 2 must be >= 16 for native TensorCore tl.dot, and
+    # kv_heads * head_dim must match kv_dim so head_col + offs_half stays in bounds.
     return (
-        head_dim >= 32
+        kv_heads >= 1
+        and head_dim >= 32
+        and kv_dim >= 16
+        and kv_heads * head_dim == kv_dim
         and _is_power_of_two(head_dim)
         and _is_power_of_two(kv_dim)
         and kv_dim <= 512
     )
+
+
+def _combine_splitk_lse(
+    part_acc: Tensor,
+    part_lse: Tensor,
+    out_dtype: torch.dtype,
+) -> Tensor:
+    """Numerically stable log-sum-exp combine across Split-K partial outputs.
+
+    Handles empty or all-masked splits (`-inf` LSE) without generating `NaN`.
+    """
+    finite = torch.isfinite(part_lse)
+    lse_clean = torch.where(finite, part_lse, torch.full_like(part_lse, float("-inf")))
+    max_lse = lse_clean.max(dim=2, keepdim=True).values
+    max_safe = torch.where(torch.isfinite(max_lse), max_lse, torch.zeros_like(max_lse))
+    w = torch.where(
+        finite,
+        torch.exp(lse_clean - max_safe),
+        torch.zeros_like(lse_clean),
+    )
+    denom = w.sum(dim=2, keepdim=True).clamp_min(1e-30)
+    probs_s = (w / denom).unsqueeze(-1)
+    return (part_acc * probs_s).sum(dim=2).to(out_dtype)
 
 
 if TRITON_AVAILABLE:
@@ -87,8 +119,8 @@ if TRITON_AVAILABLE:
         WINDOW: tl.constexpr,
         HAS_SCALE: tl.constexpr,
     ):
-        pid_b = tl.program_id(0)
-        pid_h = tl.program_id(1)
+        pid_b = tl.program_id(0).to(tl.int64)
+        pid_h = tl.program_id(1).to(tl.int64)
 
         cur = tl.load(cursor_ptr).to(tl.int32)
         cur = tl.minimum(cur, MAX_LEN - 1)
@@ -135,32 +167,34 @@ if TRITON_AVAILABLE:
         start_n = tile_start
         while start_n < end_pos:
             offs_n = start_n + tl.arange(0, BLOCK_N)
+            offs_n64 = offs_n.to(tl.int64)
             in_bounds = (offs_n <= cur) & (offs_n < MAX_LEN)
             if WINDOW > 0:
                 in_bounds = in_bounds & (offs_n >= start_pos)
             kv_ok = tl.load(
-                kv_b_ptr + offs_n * stride_kvn, mask=offs_n < MAX_LEN, other=0,
+                kv_b_ptr + offs_n64 * stride_kvn, mask=in_bounds, other=0,
             ).to(tl.int1)
             valid = in_bounds & kv_ok
 
-            # Load this KV head's 2 halves from c_buf (fused FP8/INT8 dequant if enabled)
+            # Load this KV head's 2 halves from c_buf (masked by valid so left-pad slots
+            # never leak stale NaN/Inf into RMSNorm_k or tl.dot)
             c1_raw = tl.load(
-                c_b_ptr + offs_n[:, None] * stride_cn + (head_col + offs_half[None, :]) * stride_cd,
-                mask=in_bounds[:, None],
+                c_b_ptr + offs_n64[:, None] * stride_cn + (head_col + offs_half[None, :]) * stride_cd,
+                mask=valid[:, None],
                 other=0.0,
             ).to(tl.float32)
             c2_raw = tl.load(
                 c_b_ptr
-                + offs_n[:, None] * stride_cn
+                + offs_n64[:, None] * stride_cn
                 + (head_col + HALF_D + offs_half[None, :]) * stride_cd,
-                mask=in_bounds[:, None],
+                mask=valid[:, None],
                 other=0.0,
             ).to(tl.float32)
 
             if HAS_SCALE:
                 tok_scale = tl.load(
-                    s_b_ptr + offs_n * stride_sn,
-                    mask=in_bounds,
+                    s_b_ptr + offs_n64 * stride_sn,
+                    mask=valid,
                     other=1.0,
                 ).to(tl.float32)
                 c1_f = c1_raw * tok_scale[:, None]
@@ -178,27 +212,27 @@ if TRITON_AVAILABLE:
 
             # Half-split RoPE in registers (exact match to apply_rope)
             cos1 = tl.load(
-                cos_ptr + offs_n[:, None] * stride_cos_n + offs_half[None, :] * stride_cos_d,
-                mask=in_bounds[:, None],
+                cos_ptr + offs_n64[:, None] * stride_cos_n + offs_half[None, :] * stride_cos_d,
+                mask=valid[:, None],
                 other=1.0,
             ).to(tl.float32)
             cos2 = tl.load(
                 cos_ptr
-                + offs_n[:, None] * stride_cos_n
+                + offs_n64[:, None] * stride_cos_n
                 + (HALF_D + offs_half[None, :]) * stride_cos_d,
-                mask=in_bounds[:, None],
+                mask=valid[:, None],
                 other=1.0,
             ).to(tl.float32)
             sin1 = tl.load(
-                sin_ptr + offs_n[:, None] * stride_cos_n + offs_half[None, :] * stride_cos_d,
-                mask=in_bounds[:, None],
+                sin_ptr + offs_n64[:, None] * stride_cos_n + offs_half[None, :] * stride_cos_d,
+                mask=valid[:, None],
                 other=0.0,
             ).to(tl.float32)
             sin2 = tl.load(
                 sin_ptr
-                + offs_n[:, None] * stride_cos_n
+                + offs_n64[:, None] * stride_cos_n
                 + (HALF_D + offs_half[None, :]) * stride_cos_d,
-                mask=in_bounds[:, None],
+                mask=valid[:, None],
                 other=0.0,
             ).to(tl.float32)
 
@@ -220,8 +254,8 @@ if TRITON_AVAILABLE:
 
             # Load full KV_DIM latent tile (hot in L1) and accumulate bar_c
             c_full = tl.load(
-                c_b_ptr + offs_n[:, None] * stride_cn + offs_d[None, :] * stride_cd,
-                mask=in_bounds[:, None],
+                c_b_ptr + offs_n64[:, None] * stride_cn + offs_d[None, :] * stride_cd,
+                mask=valid[:, None],
                 other=0.0,
             )
             if HAS_SCALE:
@@ -273,9 +307,10 @@ if TRITON_AVAILABLE:
         HAS_SCALE: tl.constexpr,
         NUM_SPLITS: tl.constexpr,
     ):
-        pid_b = tl.program_id(0)
-        pid_h = tl.program_id(1)
-        pid_s = tl.program_id(2)
+        pid_b = tl.program_id(0).to(tl.int64)
+        pid_h = tl.program_id(1).to(tl.int64)
+        pid_s = tl.program_id(2).to(tl.int64)
+        pid_s_i32 = tl.program_id(2)
 
         cur = tl.load(cursor_ptr).to(tl.int32)
         cur = tl.minimum(cur, MAX_LEN - 1)
@@ -287,7 +322,7 @@ if TRITON_AVAILABLE:
 
         total_tiles = (end_pos - tile_start_all + BLOCK_N - 1) // BLOCK_N
         tiles_per_split = (total_tiles + NUM_SPLITS - 1) // NUM_SPLITS
-        my_first_tile = pid_s * tiles_per_split
+        my_first_tile = pid_s_i32 * tiles_per_split
         my_last_tile = tl.minimum(total_tiles, my_first_tile + tiles_per_split)
 
         offs_g = tl.arange(0, BLOCK_G)
@@ -351,29 +386,30 @@ if TRITON_AVAILABLE:
         while t_idx < my_last_tile:
             start_n = tile_start_all + t_idx * BLOCK_N
             offs_n = start_n + tl.arange(0, BLOCK_N)
+            offs_n64 = offs_n.to(tl.int64)
             in_bounds = (offs_n <= cur) & (offs_n < MAX_LEN)
             if WINDOW > 0:
                 in_bounds = in_bounds & (offs_n >= start_pos)
             kv_ok = tl.load(
-                kv_b_ptr + offs_n * stride_kvn, mask=offs_n < MAX_LEN, other=0,
+                kv_b_ptr + offs_n64 * stride_kvn, mask=in_bounds, other=0,
             ).to(tl.int1)
             valid = in_bounds & kv_ok
 
             c1_raw = tl.load(
-                c_b_ptr + offs_n[:, None] * stride_cn + (head_col + offs_half[None, :]) * stride_cd,
-                mask=in_bounds[:, None],
+                c_b_ptr + offs_n64[:, None] * stride_cn + (head_col + offs_half[None, :]) * stride_cd,
+                mask=valid[:, None],
                 other=0.0,
             ).to(tl.float32)
             c2_raw = tl.load(
                 c_b_ptr
-                + offs_n[:, None] * stride_cn
+                + offs_n64[:, None] * stride_cn
                 + (head_col + HALF_D + offs_half[None, :]) * stride_cd,
-                mask=in_bounds[:, None],
+                mask=valid[:, None],
                 other=0.0,
             ).to(tl.float32)
             if HAS_SCALE:
                 tok_scale = tl.load(
-                    s_b_ptr + offs_n * stride_sn, mask=in_bounds, other=1.0,
+                    s_b_ptr + offs_n64 * stride_sn, mask=valid, other=1.0,
                 ).to(tl.float32)
                 c1_f = c1_raw * tok_scale[:, None]
                 c2_f = c2_raw * tok_scale[:, None]
@@ -388,20 +424,20 @@ if TRITON_AVAILABLE:
             n2 = c2_f * inv_rms[:, None] * w2[None, :]
 
             cos1 = tl.load(
-                cos_ptr + offs_n[:, None] * stride_cos_n + offs_half[None, :] * stride_cos_d,
-                mask=in_bounds[:, None], other=1.0,
+                cos_ptr + offs_n64[:, None] * stride_cos_n + offs_half[None, :] * stride_cos_d,
+                mask=valid[:, None], other=1.0,
             ).to(tl.float32)
             cos2 = tl.load(
-                cos_ptr + offs_n[:, None] * stride_cos_n + (HALF_D + offs_half[None, :]) * stride_cos_d,
-                mask=in_bounds[:, None], other=1.0,
+                cos_ptr + offs_n64[:, None] * stride_cos_n + (HALF_D + offs_half[None, :]) * stride_cos_d,
+                mask=valid[:, None], other=1.0,
             ).to(tl.float32)
             sin1 = tl.load(
-                sin_ptr + offs_n[:, None] * stride_cos_n + offs_half[None, :] * stride_cos_d,
-                mask=in_bounds[:, None], other=0.0,
+                sin_ptr + offs_n64[:, None] * stride_cos_n + offs_half[None, :] * stride_cos_d,
+                mask=valid[:, None], other=0.0,
             ).to(tl.float32)
             sin2 = tl.load(
-                sin_ptr + offs_n[:, None] * stride_cos_n + (HALF_D + offs_half[None, :]) * stride_cos_d,
-                mask=in_bounds[:, None], other=0.0,
+                sin_ptr + offs_n64[:, None] * stride_cos_n + (HALF_D + offs_half[None, :]) * stride_cos_d,
+                mask=valid[:, None], other=0.0,
             ).to(tl.float32)
 
             k1 = (n1 * cos1 - n2 * sin1).to(q1.dtype)
@@ -418,8 +454,8 @@ if TRITON_AVAILABLE:
             m_i = m_new
 
             c_full = tl.load(
-                c_b_ptr + offs_n[:, None] * stride_cn + offs_d[None, :] * stride_cd,
-                mask=in_bounds[:, None], other=0.0,
+                c_b_ptr + offs_n64[:, None] * stride_cn + offs_d[None, :] * stride_cd,
+                mask=valid[:, None], other=0.0,
             )
             if HAS_SCALE:
                 c_full = (c_full.to(tl.float32) * tok_scale[:, None]).to(q1.dtype)
@@ -461,6 +497,18 @@ def _static_latent_decode_op(
     B, kv_heads, group_size, head_dim = q_rot.shape
     max_len = c_buf.shape[1]
     kv_dim = c_buf.shape[2]
+    if kv_heads * head_dim != kv_dim:
+        raise ValueError(f"kv_heads*head_dim ({kv_heads}*{head_dim}) != kv_dim ({kv_dim})")
+    if norm_k_weight.shape != (head_dim,):
+        raise ValueError(f"norm_k_weight shape {tuple(norm_k_weight.shape)} != ({head_dim},)")
+    if rope_cos.shape[0] < max_len or rope_sin.shape[0] < max_len:
+        raise ValueError(f"RoPE tables shorter than max_len={max_len}")
+    if rope_cos.shape[1] != head_dim or rope_sin.shape[1] != head_dim:
+        raise ValueError(f"RoPE head_dim mismatch: expected {head_dim}")
+    if key_valid.shape != (B, max_len):
+        raise ValueError(f"key_valid shape {tuple(key_valid.shape)} != ({B}, {max_len})")
+    if cursor.numel() != 1:
+        raise ValueError(f"cursor must be a 1-element tensor, got shape {tuple(cursor.shape)}")
     out = q_rot.new_empty((B, kv_heads, group_size, kv_dim))
 
     if not TRITON_AVAILABLE:
@@ -476,12 +524,16 @@ def _static_latent_decode_op(
     sin_c = rope_sin.contiguous()
     kv_c = key_valid.contiguous()
     s_c = c_scale.contiguous()
+    if has_scale:
+        if s_c.ndim not in (2, 3) or s_c.shape[0] != B or s_c.shape[1] < max_len or (s_c.ndim == 3 and s_c.shape[2] != 1):
+            raise ValueError(f"c_scale shape {tuple(s_c.shape)} incompatible with (B={B}, max_len={max_len})")
     stride_sb = s_c.stride(0) if has_scale else 0
     stride_sn = s_c.stride(1) if has_scale else 0
 
     # Split-K Flash-Decoding for small-batch long-context serving (B*kv_heads < 32);
     # single-pass zero-overhead grid for batched decode (e.g. RLVR B=32 -> 128 CTAs).
-    use_splitk = (B * kv_heads < 32) and (max_len >= 1024)
+    eff_span = min(max_len, int(window)) if window > 0 else max_len
+    use_splitk = (B * kv_heads < 32) and (eff_span >= 1024)
     if not use_splitk:
         grid = (B, kv_heads)
         _static_latent_decode_single_kernel[grid](
@@ -508,7 +560,7 @@ def _static_latent_decode_op(
         )
         return out
 
-    num_splits = 16 if max_len >= 4096 else 8
+    num_splits = 16 if eff_span >= 4096 else 8
     part_acc = torch.empty(
         (B, kv_heads, num_splits, group_size, kv_dim),
         device=q_c.device, dtype=torch.float32,
@@ -543,17 +595,7 @@ def _static_latent_decode_op(
         num_warps=4,
         num_stages=2,
     )
-    # Log-sum-exp combine across splits (tiny tensor, 100% CUDA-graph safe)
-    max_lse = part_lse.max(dim=2, keepdim=True).values
-    max_safe = torch.where(torch.isinf(max_lse), torch.zeros_like(max_lse), max_lse)
-    w = torch.where(
-        torch.isinf(part_lse),
-        torch.zeros_like(part_lse),
-        torch.exp(part_lse - max_safe),
-    )
-    denom = w.sum(dim=2, keepdim=True).clamp_min(1e-30)
-    probs_s = (w / denom).unsqueeze(-1)
-    return (part_acc * probs_s).sum(dim=2).to(q_c.dtype)
+    return _combine_splitk_lse(part_acc, part_lse, q_c.dtype)
 
 
 @_static_latent_decode_op.register_fake
