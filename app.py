@@ -1684,6 +1684,29 @@ def _upload_hf_artifact(
     return path_in_repo
 
 
+def _resolve_vol_or_hf_file(
+    hf_repo: str,
+    hf_file: str,
+    local_dir: str,
+    label: str,
+    download_fn,
+) -> str:
+    import os
+
+    vol_cached = (
+        hf_file
+        if hf_file.startswith("/vol/")
+        else f"/vol/base_ckpts/{os.path.basename(hf_file)}"
+    )
+    if os.path.isfile(vol_cached):
+        print(f"[star] using Modal volume {label} -> {vol_cached}", flush=True)
+        return vol_cached
+    print(f"[star] downloading {hf_repo}/{hf_file}...", flush=True)
+    path = download_fn(hf_repo, hf_file, local_dir=local_dir)
+    print(f"[star] downloaded -> {path}", flush=True)
+    return path
+
+
 def _evaluate_star_candidate(
     *,
     ckpt_path: str,
@@ -1707,6 +1730,7 @@ def _evaluate_star_candidate(
     harness_json = os.path.join(eval_dir, f"{stem}_agent_harness.json")
     weak_json = os.path.join(eval_dir, f"{stem}_weaknesses.json")
 
+    print(f"[star] eval {stem}: running 40-task harness on {ckpt_path}...", flush=True)
     subprocess.run(
         _build_eval_harness_cmd(
             ckpt_path,
@@ -1718,6 +1742,7 @@ def _evaluate_star_candidate(
         env=env,
         check=True,
     )
+    print(f"[star] eval {stem}: running weakness probes...", flush=True)
     subprocess.run(
         _build_eval_weaknesses_cmd(ckpt_path, weak_json),
         env=env,
@@ -1727,6 +1752,16 @@ def _evaluate_star_candidate(
         harness_raw = json.load(fh)
     with open(weak_json, encoding="utf-8") as fh:
         weak_raw = json.load(fh)
+
+    harness_summary = _summarise_harness_report(harness_raw)
+    weak_summary = _summarise_weaknesses_report(weak_raw)
+    print(
+        f"[star] eval {stem} done: harness={harness_summary.get('overall_pass_rate')} "
+        f"({harness_summary.get('passed_tasks')}/{harness_summary.get('total_tasks')}, "
+        f"viols={harness_summary.get('total_violations')}) "
+        f"weak={weak_summary.get('pass_rate')}",
+        flush=True,
+    )
 
     harness_hf = _upload_hf_artifact(
         api,
@@ -1746,8 +1781,8 @@ def _evaluate_star_candidate(
         "label": label or round_tag,
         "ckpt_path": ckpt_path,
         "hf_filename": hf_filename,
-        "harness": _summarise_harness_report(harness_raw),
-        "weaknesses": _summarise_weaknesses_report(weak_raw),
+        "harness": harness_summary,
+        "weaknesses": weak_summary,
         "harness_eval_hf": harness_hf,
         "weaknesses_eval_hf": weak_hf,
     }
@@ -1810,6 +1845,11 @@ def _run_star_round(
 
     self_star_traj = os.path.join(r_dir, f"{r_tag}_self_star_trajectories.jsonl")
     self_star_stats_path = os.path.join(r_dir, f"{r_tag}_self_star_stats.json")
+    print(
+        f"[star {r_tag}] start | ckpt={current_best_ckpt} steps={steps} lr={lr} "
+        f"| collecting self-STaR rollouts ({rollout_tasks}x{samples_per_task})...",
+        flush=True,
+    )
     subprocess.run(
         _build_collect_rollouts_cmd(
             mode="self_star",
@@ -1845,11 +1885,16 @@ def _run_star_round(
     if os.path.isfile(self_star_stats_path):
         with open(self_star_stats_path, encoding="utf-8") as fh:
             rollout_stats = json.load(fh)
+    print(f"[star {r_tag}] rollouts done: {rollout_stats}", flush=True)
 
     traj_inputs = [scripted_traj, *acc_self_star_trajs]
     if extra_traces_path:
         traj_inputs.append(extra_traces_path)
     run_id = f"star-v1-{r_tag}"
+    print(
+        f"[star {r_tag}] training {run_id} ({steps} steps, {len(traj_inputs)} trajectory files)...",
+        flush=True,
+    )
     subprocess.run(
         _build_train_star_cmd(
             ckpt_path=current_best_ckpt,
@@ -1875,6 +1920,11 @@ def _run_star_round(
     summary_path = os.path.join(ckpt_dir, f"osrt_star_{run_id}_summary.json")
     with open(summary_path, encoding="utf-8") as fh:
         train_summary = json.load(fh)
+    print(
+        f"[star {r_tag}] training done: val_loss {train_summary.get('val_loss_start')} -> "
+        f"{train_summary.get('val_loss_end')} | evaluating candidates...",
+        flush=True,
+    )
     _upload_hf_artifact(
         api,
         summary_path,
@@ -1911,6 +1961,7 @@ def _run_star_round(
         evaluated.append(ev)
 
     winner = _select_best_star_candidate(evaluated, baseline_weak_rate=baseline_weak_rate)
+    print(f"[star {r_tag}] winner -> {winner['label']} ({winner['hf_filename']})", flush=True)
     round_report = {
         "round": round_idx,
         "run_id": run_id,
@@ -1963,8 +2014,12 @@ def run_eval_agent_harness(
     out_json = "/tmp/agent_harness_eval.json"
     env = {**os.environ, "PYTHONPATH": "/root/src:/root"}
     try:
-        ckpt_path = hf_hub_download(
-            init_hf_repo, init_hf_file, local_dir="/root/eval_agent_harness_ckpt",
+        ckpt_path = _resolve_vol_or_hf_file(
+            init_hf_repo,
+            init_hf_file,
+            "/root/eval_agent_harness_ckpt",
+            "checkpoint",
+            hf_hub_download,
         )
         subprocess.run(
             _build_eval_harness_cmd(
@@ -2059,11 +2114,14 @@ def run_star_agent(
     env = {**os.environ, "PYTHONPATH": "/root/src:/root"}
 
     try:
-        print(f"[star] downloading {init_hf_repo}/{init_hf_file}...", flush=True)
-        base_ckpt = hf_hub_download(
-            init_hf_repo, init_hf_file, local_dir="/root/base_star",
+        base_ckpt = _resolve_vol_or_hf_file(
+            init_hf_repo,
+            init_hf_file,
+            "/root/base_star",
+            "checkpoint",
+            hf_hub_download,
         )
-        print(f"[star] downloaded -> {base_ckpt}", flush=True)
+        print(f"[star] baseline eval start ({base_ckpt})...", flush=True)
         baseline = _evaluate_star_candidate(
             ckpt_path=base_ckpt,
             label="",
@@ -2075,10 +2133,16 @@ def run_star_agent(
             round_tag="baseline",
         )
         baseline_weak_rate = baseline["weaknesses"]["pass_rate"]
+        print(
+            f"[star] baseline eval done: harness={baseline['harness'].get('overall_pass_rate')} "
+            f"weak={baseline_weak_rate}",
+            flush=True,
+        )
 
         scripted_traj = os.path.join(data_dir, "scripted_trajectories.jsonl")
         replay_jsonl = os.path.join(data_dir, "general_replay.jsonl")
         scripted_stats = os.path.join(data_dir, "scripted_stats.json")
+        print("[star] collecting scripted seeds...", flush=True)
         subprocess.run(
             _build_collect_rollouts_cmd(
                 mode="scripted",
@@ -2090,6 +2154,7 @@ def run_star_agent(
             env=env,
             check=True,
         )
+        print(f"[star] scripted seeds done -> {scripted_traj}", flush=True)
         _upload_hf_artifact(
             api,
             scripted_stats,
@@ -2100,10 +2165,12 @@ def run_star_agent(
 
         extra_traces_path = ""
         if extra_traces_hf_repo and extra_traces_hf_file:
-            extra_traces_path = hf_hub_download(
+            extra_traces_path = _resolve_vol_or_hf_file(
                 extra_traces_hf_repo,
                 extra_traces_hf_file,
-                local_dir=os.path.join(data_dir, "extra_traces"),
+                os.path.join(data_dir, "extra_traces"),
+                "extra traces",
+                hf_hub_download,
             )
 
         current_best_ckpt = base_ckpt
@@ -2168,6 +2235,10 @@ def run_star_agent(
             "evals/star_flywheel_summary.json",
             hf_repo,
             "Add STaR flywheel comparison summary",
+        )
+        print(
+            f"[star] flywheel complete | overall winner -> {overall_winner['hf_filename']}",
+            flush=True,
         )
         return result
     finally:
