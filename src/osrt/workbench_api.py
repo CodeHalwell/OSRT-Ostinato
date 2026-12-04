@@ -511,6 +511,13 @@ class WorkbenchEngineManager:
             "telemetry": self.get_telemetry(),
         }
 
+    @staticmethod
+    def _run_on_engine_thread(engine: Any, fn: Callable[[], Any]) -> Any:
+        executor = getattr(engine, "_executor", None)
+        if executor is not None:
+            return executor.submit(fn).result()
+        return fn()
+
     def clear_cache(
         self,
         *,
@@ -528,7 +535,10 @@ class WorkbenchEngineManager:
             if clear_prefix and engine is not None:
                 self._clear_engine_prefix_cache(engine)
             if clear_metal:
-                _clear_backend_caches()
+                if engine is not None:
+                    self._run_on_engine_thread(engine, _clear_backend_caches)
+                else:
+                    _clear_backend_caches()
         finally:
             self._gen_lock.release()
         return {"ok": True, "telemetry": self.get_telemetry()}
@@ -544,6 +554,23 @@ class WorkbenchEngineManager:
         if callable(clear_fn):
             clear_fn()
 
+    @classmethod
+    def _dispose_engine(cls, engine: Any) -> None:
+        cls._clear_engine_prefix_cache(engine)
+        for attr in ("_mlx_engine", "_pt_model", "_pt_cache"):
+            if hasattr(engine, attr):
+                setattr(engine, attr, None)
+        executor = getattr(engine, "_executor", None)
+        if executor is not None:
+            try:
+                executor.submit(_clear_backend_caches).result(timeout=5.0)
+            except Exception:  # noqa: BLE001
+                pass
+            if hasattr(executor, "shutdown"):
+                executor.shutdown(wait=True, cancel_futures=True)
+        del engine
+        _clear_backend_caches()
+
     def _unload_engine_locked(self) -> None:
         with self._state_lock:
             old = self._engine
@@ -552,15 +579,7 @@ class WorkbenchEngineManager:
             self._model_info = None
         if old is None:
             return
-        self._clear_engine_prefix_cache(old)
-        executor = getattr(old, "_executor", None)
-        if executor is not None and hasattr(executor, "shutdown"):
-            executor.shutdown(wait=False, cancel_futures=True)
-        for attr in ("_mlx_engine", "_pt_model", "_pt_cache"):
-            if hasattr(old, attr):
-                setattr(old, attr, None)
-        del old
-        _clear_backend_caches()
+        self._dispose_engine(old)
 
     def load_model(
         self,
@@ -676,9 +695,7 @@ class WorkbenchEngineManager:
                 self._error = None
                 self._last_stats = None
         if stale is not None:
-            self._clear_engine_prefix_cache(stale)
-            del stale
-            _clear_backend_caches()
+            self._dispose_engine(stale)
 
     @staticmethod
     def _build_model_info(
@@ -777,6 +794,40 @@ class WorkbenchEngineManager:
         )
 
     def stream_turn(
+        self,
+        engine: Any,
+        *,
+        prompt_ids: list[int],
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        temperature: float,
+        top_p: float,
+        max_tokens: int,
+        num_loops: int,
+        strict_tool_names: bool,
+        max_repeat_tool_calls: int,
+        on_delta: Callable[[dict[str, Any]], None] | None = None,
+        on_tool_call: Callable[[dict[str, Any]], None] | None = None,
+    ) -> TurnOutcome:
+        return self._run_on_engine_thread(
+            engine,
+            lambda: self._stream_turn_on_thread(
+                engine,
+                prompt_ids=prompt_ids,
+                messages=messages,
+                tools=tools,
+                temperature=temperature,
+                top_p=top_p,
+                max_tokens=max_tokens,
+                num_loops=num_loops,
+                strict_tool_names=strict_tool_names,
+                max_repeat_tool_calls=max_repeat_tool_calls,
+                on_delta=on_delta,
+                on_tool_call=on_tool_call,
+            ),
+        )
+
+    def _stream_turn_on_thread(
         self,
         engine: Any,
         *,

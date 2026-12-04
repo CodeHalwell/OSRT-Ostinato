@@ -21,7 +21,7 @@ import type {
 } from '../types';
 import { abortActiveStream, streamSse, workbenchApi } from '../api';
 import { applyAgentSseEvent } from '../streamReducers';
-import { formatStatsParts } from '../format';
+import { formatSafetyDowngrade, formatStatsParts } from '../format';
 import { MarkdownView } from '../components/MarkdownView';
 import { ThinkingBlock } from '../components/ThinkingBlock';
 import { ToolCallCard } from '../components/ToolCallCard';
@@ -65,10 +65,11 @@ function TurnItem({ turn }: { turn: AgentTurnRecord }) {
           {turn.safety_downgrades.map((note, idx) => (
             <span
               key={idx}
+              title={typeof note === 'string' ? note : note.raw ?? note.reason}
               className="inline-flex items-center gap-1 rounded-full bg-[var(--warn-soft)] px-2.5 py-0.5 text-[11px] text-[var(--warn)]"
             >
               <ShieldAlert className="h-3 w-3" />
-              {note}
+              {formatSafetyDowngrade(note)}
             </span>
           ))}
         </div>

@@ -145,6 +145,7 @@ class FakeEngine:
                 "messages": list(self._last_messages),
                 "tools": self._last_tools,
                 "num_loops": eff_loops,
+                "thread_name": threading.current_thread().name,
             }
         )
         chunks = self._responder(self._last_messages, self._last_tools, eff_loops)
@@ -832,3 +833,18 @@ def test_serve_workbench_cli_and_checkpoint_resolution(tmp_path: Path) -> None:
     )
     assert explicit is not None
     assert explicit[1] == "star_v1/r1_final.pt"
+
+
+def test_stream_turn_runs_on_engine_executor_thread(tmp_path: Path) -> None:
+    client, _mgr, created = make_test_client(
+        tmp_path, lambda _m, _t, _l: ["<|answer|>", "ok", "<|/answer|>"]
+    )
+    resp = client.post(
+        "/api/chat/stream",
+        json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 16},
+    )
+    assert resp.status_code == 200
+    events = parse_sse_events(resp.text)
+    assert events[-1][0] == "done"
+    assert created[0].calls[-1]["thread_name"].startswith("fake-osrt")
+

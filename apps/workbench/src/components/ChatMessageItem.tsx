@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Code2, RotateCcw, ShieldAlert, Wrench } from 'lucide-react';
-import type { ChatMessage, ToolCallPayload } from '../types';
-import { formatStatsParts, stringifyArgs } from '../format';
+import type { ChatMessage, SafetyDowngrade, ToolCallPayload } from '../types';
+import { formatSafetyDowngrade, formatStatsParts, stringifyArgs } from '../format';
 import { CopyButton } from './CopyButton';
 import { MarkdownView } from './MarkdownView';
 import { ThinkingBlock } from './ThinkingBlock';
@@ -14,17 +14,18 @@ interface ChatMessageItemProps {
   onRegenerate: () => void;
 }
 
-function SafetyDowngradePills({ items }: { items?: string[] }) {
+function SafetyDowngradePills({ items }: { items?: Array<SafetyDowngrade | string> }) {
   if (!items || items.length === 0) return null;
   return (
     <div className="mb-2 flex flex-wrap gap-1.5">
       {items.map((note, idx) => (
         <span
           key={idx}
+          title={typeof note === 'string' ? note : note.raw ?? note.reason}
           className="inline-flex items-center gap-1 rounded-full bg-[var(--warn-soft)] px-2.5 py-0.5 text-[11px] text-[var(--warn)]"
         >
           <ShieldAlert className="h-3 w-3" />
-          {note}
+          {formatSafetyDowngrade(note)}
         </span>
       ))}
     </div>

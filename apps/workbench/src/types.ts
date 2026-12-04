@@ -84,6 +84,12 @@ export interface ToolCallPayload {
   raw_arguments?: string;
 }
 
+export interface SafetyDowngrade {
+  name: string;
+  reason: string;
+  raw?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -91,7 +97,7 @@ export interface ChatMessage {
   reasoning_content?: string;
   raw_text?: string;
   tool_calls?: ToolCallPayload[];
-  safety_downgrades?: string[];
+  safety_downgrades?: Array<SafetyDowngrade | string>;
   finish_reason?: string;
   stats?: GenerationStats | null;
   streaming?: boolean;
@@ -152,7 +158,7 @@ export interface AgentTurnRecord {
   tool_executions: AgentToolExecution[];
   finish_reason?: string;
   stats?: GenerationStats | null;
-  safety_downgrades?: string[];
+  safety_downgrades?: Array<SafetyDowngrade | string>;
   streaming?: boolean;
 }
 

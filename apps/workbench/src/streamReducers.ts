@@ -6,11 +6,30 @@ import type {
   GenerationStats,
   HarnessLiveTurn,
   LoopDepthRun,
+  SafetyDowngrade,
   ToolCallPayload,
 } from './types';
 
 function readStr(obj: Record<string, unknown>, key: string): string | undefined {
   return typeof obj[key] === 'string' ? (obj[key] as string) : undefined;
+}
+
+function normaliseSafetyDowngrades(raw: unknown): Array<SafetyDowngrade | string> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: Array<SafetyDowngrade | string> = [];
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      out.push(item);
+    } else if (item && typeof item === 'object') {
+      const obj = item as Record<string, unknown>;
+      out.push({
+        name: String(obj.name ?? ''),
+        reason: String(obj.reason ?? 'blocked'),
+        raw: typeof obj.raw === 'string' ? obj.raw : undefined,
+      });
+    }
+  }
+  return out;
 }
 
 function appendChatDelta(msg: ChatMessage, payload: Record<string, unknown>): ChatMessage {
@@ -33,9 +52,7 @@ function finaliseChatDone(msg: ChatMessage, payload: Record<string, unknown>): C
     reasoning_content: readStr(payload, 'reasoning_content') ?? msg.reasoning_content,
     raw_text: readStr(payload, 'raw_text') ?? msg.raw_text,
     tool_calls: Array.isArray(payload.tool_calls) ? (payload.tool_calls as ToolCallPayload[]) : msg.tool_calls,
-    safety_downgrades: Array.isArray(payload.safety_downgrades)
-      ? (payload.safety_downgrades as string[])
-      : msg.safety_downgrades,
+    safety_downgrades: normaliseSafetyDowngrades(payload.safety_downgrades) ?? msg.safety_downgrades,
     finish_reason: readStr(payload, 'finish_reason'),
     stats: (payload.stats as GenerationStats | null) ?? msg.stats,
     streaming: false,
@@ -129,9 +146,7 @@ function applyAgentTurnPayload(
       tool_calls: Array.isArray(payload.tool_calls) ? (payload.tool_calls as ToolCallPayload[]) : turn.tool_calls,
       finish_reason: readStr(payload, 'finish_reason'),
       stats: (payload.stats as GenerationStats | null) ?? turn.stats,
-      safety_downgrades: Array.isArray(payload.safety_downgrades)
-        ? (payload.safety_downgrades as string[])
-        : turn.safety_downgrades,
+      safety_downgrades: normaliseSafetyDowngrades(payload.safety_downgrades) ?? turn.safety_downgrades,
       streaming: false,
     };
   }

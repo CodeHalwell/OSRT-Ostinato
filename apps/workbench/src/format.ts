@@ -1,4 +1,4 @@
-import type { GenerationStats, LoadedModelInfo } from './types';
+import type { GenerationStats, LoadedModelInfo, SafetyDowngrade } from './types';
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -71,4 +71,10 @@ export function formatPct(val: number | null | undefined, digits = 1): string {
 export function formatRatioPct(val: number | null | undefined, digits = 1): string {
   if (val === null || val === undefined || Number.isNaN(val)) return '—';
   return `${(val * 100).toFixed(digits)}%`;
+}
+
+export function formatSafetyDowngrade(item: SafetyDowngrade | string): string {
+  if (typeof item === 'string') return item;
+  const reason = item.reason.replace(/_/g, ' ');
+  return item.name ? `${item.name}: ${reason}` : reason;
 }
