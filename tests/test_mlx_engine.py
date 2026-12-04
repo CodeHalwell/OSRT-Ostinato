@@ -234,6 +234,39 @@ def test_mlx_q4_quantized_moe_and_streaming_generate() -> None:
     assert stats["stats"].decode_tok_s > 0
 
 
+def test_mlx_prefix_cache_and_windowed_chunked_prefill_parity() -> None:
+    """Verify prefix KV reuse & windowed chunked prefill match cold PyTorch."""
+    torch.manual_seed(99)
+    cfg = _make_cfg(sliding_window=8, max_pos=256)
+    pt_model = OSRTForCausalLM(cfg).eval()
+    pt_model.set_moe_telemetry(False)
+
+    eng = OSRTMLXEngine.from_torch_state_dict(
+        cfg, pt_model.state_dict(), dtype=mx.float32, quant_bits=0, max_rope_len=256,
+    )
+    prefix = [int((i * 13 + 5) % 200) + 3 for i in range(40)]
+    turn1 = prefix + [10, 11, 12]
+    turn2 = prefix + [10, 11, 12, 20, 21, 22, 23]
+
+    # Cold reference for turn2 via PyTorch
+    with torch.no_grad():
+        out = pt_model(torch.tensor([turn2], dtype=torch.long), use_cache=True)
+        past = out.past_key_values
+        tok = int(out.logits[0, -1, : cfg.real_vocab_size].argmax().item())
+        pt_toks = [tok]
+        for _ in range(5):
+            out = pt_model(torch.tensor([[tok]], dtype=torch.long), past_key_values=past, use_cache=True)
+            past = out.past_key_values
+            tok = int(out.logits[0, -1, : cfg.real_vocab_size].argmax().item())
+            pt_toks.append(tok)
+
+    # Turn 1 populates prefix cache; Turn 2 reuses prefix across sliding window!
+    _ = list(eng.generate_stream(turn1, max_new_tokens=4, temperature=0.0, stop_ids={999999}))
+    assert eng._prefix_cache is not None and len(eng._prefix_tokens) == len(turn1) + 3
+    mx_toks = list(eng.generate_stream(turn2, max_new_tokens=6, temperature=0.0, stop_ids={999999}))
+    assert mx_toks == pt_toks, f"Prefix-reused tokens mismatch: {mx_toks} vs {pt_toks}"
+
+
 def test_unified_openai_server_mlx_and_parsing(tmp_path) -> None:
     from fastapi.testclient import TestClient
     from transformers import AutoTokenizer

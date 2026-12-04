@@ -777,31 +777,41 @@ class _MLXRecursiveBlock(nn.Module):
         else:
             q_norm = _rms_norm(q, self.norm_q_w, self.rms_eps)
             q_rot = _apply_rope_mlx(q_norm, cos_q, sin_q)
-            # Prefill path: exact sliding-window causal FlashAttention via MLX SDPA
-            c_slice = c_buf[:, :total_len, :]
+            # Prefill path: slice K/V to the active sliding window when windowed
+            # so chunked prefill stays O(L * window) up to 256K context.
+            k_start = (
+                max(0, past_len - (window - 1))
+                if (window is not None and total_len > window)
+                else 0
+            )
+            c_slice = c_buf[:, k_start:total_len, :]
             if c_scale is not None:
-                c_slice = (c_slice.astype(mx.float32) * c_scale[:, :total_len, None].astype(mx.float32)).astype(x.dtype)
+                c_slice = (
+                    c_slice.astype(mx.float32)
+                    * c_scale[:, k_start:total_len, None].astype(mx.float32)
+                ).astype(x.dtype)
+            k_len = total_len - k_start
             k = _rms_norm(
-                c_slice.reshape(B, total_len, self.kv_heads, self.head_dim),
+                c_slice.reshape(B, k_len, self.kv_heads, self.head_dim),
                 self.norm_k_w,
                 self.rms_eps,
             )
             k = _apply_rope_mlx(
                 k,
-                rope_cos[:total_len][None, :, None, :],
-                rope_sin[:total_len][None, :, None, :],
+                rope_cos[k_start:total_len][None, :, None, :],
+                rope_sin[k_start:total_len][None, :, None, :],
             )
             v = c_slice @ self.v_from_k_w.T.astype(c_slice.dtype)
             if self.v_from_k_b is not None:
                 v = v + self.v_from_k_b.astype(c_slice.dtype)
-            v = v.reshape(B, total_len, self.kv_heads, self.head_dim)
+            v = v.reshape(B, k_len, self.kv_heads, self.head_dim)
 
-            # Transpose to (B, H, L, hd) for mx.fast.scaled_dot_product_attention (zero-mask fused Metal FlashAttention!)
+            # Transpose to (B, H, L, hd) for mx.fast.scaled_dot_product_attention
             q_sdpa = mx.transpose(q_rot, (0, 2, 1, 3))
             k_sdpa = mx.transpose(k, (0, 2, 1, 3))
             v_sdpa = mx.transpose(v, (0, 2, 1, 3))
 
-            if window is not None and total_len > window:
+            if window is not None and k_len > window:
                 attn_h = mx.fast.scaled_dot_product_attention(
                     q_sdpa, k_sdpa, v_sdpa, scale=self.scale, mask="causal", window_size=window,
                 )
@@ -866,6 +876,9 @@ class OSRTMLXEngine:
         self.norm_out_w = norm_out_w
         self.rope_cos = rope_cos
         self.rope_sin = rope_sin
+        self._prefix_tokens: list[int] = []
+        self._prefix_cache: StaticLatentMLXCache | None = None
+        self._prefix_key: tuple[int, str | None] | None = None
 
     @classmethod
     def from_torch_state_dict(
@@ -1079,16 +1092,39 @@ class OSRTMLXEngine:
         import time
 
         stops = stop_ids or {int(self.cfg.eos_token_id)}
-        cache = self.make_cache(batch_size=1, num_loops=num_loops, kv_quant=kv_quant)
+        eff_loops = int(num_loops or self.cfg.recursive_loops)
+        cache_key = (eff_loops, kv_quant)
+
+        # Exact-prefix single-latent KV reuse (turns 2..N in pi skip the 37K+ system prompt!)
+        common = 0
+        if (
+            self._prefix_cache is not None
+            and self._prefix_key == cache_key
+            and self._prefix_cache.offset == len(self._prefix_tokens)
+            and len(prompt_ids) > 1
+        ):
+            lim = min(len(self._prefix_tokens), len(prompt_ids) - 1)
+            while common < lim and self._prefix_tokens[common] == prompt_ids[common]:
+                common += 1
+
+        if common > 0 and self._prefix_cache is not None:
+            cache = self._prefix_cache
+            cache.offset = common
+            cached_tokens = self._prefix_tokens[:common]
+        else:
+            cache = self.make_cache(batch_size=1, num_loops=eff_loops, kv_quant=kv_quant)
+            cached_tokens = []
 
         t0 = time.perf_counter()
-        # Chunked prefill bounds peak activation memory even on 32K-128K agentic prompts
+        # Chunked prefill bounds peak activation memory even on 32K-256K agentic prompts
         chunk_sz = 2048
         logits = None
-        for start in range(0, len(prompt_ids), chunk_sz):
-            sub = prompt_ids[start : start + chunk_sz]
+        suffix = prompt_ids[common:]
+        for start in range(0, len(suffix), chunk_sz):
+            sub = suffix[start : start + chunk_sz]
             p_arr = mx.array([sub], dtype=mx.int32)
-            logits = self.step(p_arr, cache, num_loops=num_loops)
+            logits = self.step(p_arr, cache, num_loops=eff_loops)
+            cached_tokens.extend(sub)
             mx.eval(logits, *[c for c in cache.c if c is not None])
         assert logits is not None
         next_tok = self._sample(logits, temperature=temperature, top_p=top_p)
@@ -1097,18 +1133,34 @@ class OSRTMLXEngine:
 
         t_dec0 = time.perf_counter()
         gen_count = 0
-        for step_i in range(max_new_tokens):
-            tok_val = int(next_tok[0].item())
-            if tok_val in stops:
-                break
-            gen_count += 1
-            # Async double-buffering: enqueue next GPU step BEFORE yielding current token
-            if step_i + 1 < max_new_tokens:
-                cur_in = next_tok[:, None]
-                next_logits = self.step(cur_in, cache, num_loops=num_loops)
-                next_tok = self._sample(next_logits, temperature=temperature, top_p=top_p)
-                mx.async_eval(next_tok)
-            yield tok_val
+        pending_async = False
+        try:
+            for step_i in range(max_new_tokens):
+                tok_val = int(next_tok[0].item())
+                pending_async = False
+                if tok_val in stops:
+                    break
+                gen_count += 1
+                # Async double-buffering: enqueue next GPU step BEFORE yielding current token
+                if step_i + 1 < max_new_tokens:
+                    cur_in = next_tok[:, None]
+                    next_logits = self.step(cur_in, cache, num_loops=eff_loops)
+                    cached_tokens.append(tok_val)
+                    next_tok = self._sample(next_logits, temperature=temperature, top_p=top_p)
+                    mx.async_eval(next_tok)
+                    pending_async = True
+                yield tok_val
+        finally:
+            if pending_async:
+                mx.eval(next_tok)
+            if cache.offset == len(cached_tokens):
+                self._prefix_cache = cache
+                self._prefix_tokens = cached_tokens
+                self._prefix_key = cache_key
+            else:
+                self._prefix_cache = None
+                self._prefix_tokens = []
+                self._prefix_key = None
 
         t_dec = time.perf_counter() - t_dec0
         if stats_out is not None:
