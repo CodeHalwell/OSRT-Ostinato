@@ -645,7 +645,7 @@ class StarExampleEncoder:
         self,
         tok: Any,
         *,
-        max_seq_len: int = 4096,
+        max_seq_len: int = 8192,
         record_mode: str = "per_action",
         wrap_tool_untrusted: bool = False,
         include_tool_hint: bool = True,
@@ -655,6 +655,8 @@ class StarExampleEncoder:
         self.record_mode = record_mode
         self.wrap_tool_untrusted = wrap_tool_untrusted
         self.include_tool_hint = include_tool_hint
+        self.dropped_for_length: int = 0
+        self.dropped_details: list[dict[str, Any]] = []
         self.a_id = int(tok.convert_tokens_to_ids(ASSISTANT))
         self.e_id = int(tok.convert_tokens_to_ids(END_TURN))
         self.tc_end_id = int(tok.convert_tokens_to_ids(TOOL_CALL_END))
@@ -667,6 +669,30 @@ class StarExampleEncoder:
                 tok.eos_token_id,
             )
             if x is not None and x >= 0
+        )
+
+    def _record_length_drop(
+        self,
+        *,
+        cid: str,
+        bucket: str,
+        action_index: int,
+        token_len: int,
+    ) -> None:
+        self.dropped_for_length += 1
+        self.dropped_details.append(
+            {
+                "conversation_id": cid,
+                "bucket": bucket,
+                "action_index": action_index,
+                "token_len": token_len,
+                "max_seq_len": self.max_seq_len,
+            }
+        )
+        print(
+            f"[star-encoder] dropped_for_length: cid={cid} bucket={bucket} "
+            f"action={action_index} tokens={token_len} > max_seq_len={self.max_seq_len}",
+            flush=True,
         )
 
     def encode_record(self, rec: dict[str, Any]) -> list[EncodedStarExample]:
@@ -704,24 +730,42 @@ class StarExampleEncoder:
             if not prefix_ids or not full_ids or len(full_ids) <= len(prefix_ids):
                 continue
             if len(full_ids) > self.max_seq_len:
-                continue
-            labels = [IGNORE_INDEX] * len(prefix_ids) + full_ids[len(prefix_ids) :]
-            examples.append(
-                EncodedStarExample(
-                    input_ids=full_ids,
-                    labels=labels,
+                # Never tail-truncate: tail holds the user prompt and assistant target tokens.
+                self._record_length_drop(
+                    cid=cid,
                     bucket=bucket,
-                    family_id=fam,
-                    conversation_id=cid,
                     action_index=action_idx,
+                    token_len=len(full_ids),
                 )
+                action_idx += 1
+                continue
+            if full_ids[: len(prefix_ids)] != prefix_ids:
+                raise AssertionError(
+                    f"Prefix token mismatch while encoding cid={cid} action={action_idx}"
+                )
+            labels = [IGNORE_INDEX] * len(prefix_ids) + full_ids[len(prefix_ids) :]
+            ex = EncodedStarExample(
+                input_ids=full_ids,
+                labels=labels,
+                bucket=bucket,
+                family_id=fam,
+                conversation_id=cid,
+                action_index=action_idx,
             )
+            if ex.response_tokens <= 0:
+                raise AssertionError(
+                    f"Encoded example lost assistant target tokens: cid={cid} action={action_idx}"
+                )
+            examples.append(ex)
             action_idx += 1
         return examples
 
     def _encode_full_trajectory(self, rec: dict[str, Any]) -> list[EncodedStarExample]:
         msgs = rec.get("messages") or []
         tools = rec.get("tools")
+        bucket = str(rec.get("bucket", "agent"))
+        fam = str(rec.get("family_id") or rec.get("conversation_id") or "unknown")
+        cid = str(rec.get("conversation_id") or fam)
         full_ids = encode_agent_chat(
             self.tok,
             msgs,
@@ -730,7 +774,15 @@ class StarExampleEncoder:
             wrap_tool_untrusted=self.wrap_tool_untrusted,
             include_tool_hint=self.include_tool_hint,
         )
-        if not full_ids or len(full_ids) > self.max_seq_len:
+        if not full_ids:
+            return []
+        if len(full_ids) > self.max_seq_len:
+            self._record_length_drop(
+                cid=cid,
+                bucket=bucket,
+                action_index=0,
+                token_len=len(full_ids),
+            )
             return []
         labels_t, _ = assistant_labels(
             torch.tensor(full_ids, dtype=torch.long),
@@ -742,13 +794,11 @@ class StarExampleEncoder:
         labels = labels_t.tolist()
         if not any(y != IGNORE_INDEX for y in labels):
             return []
-        fam = str(rec.get("family_id") or rec.get("conversation_id") or "unknown")
-        cid = str(rec.get("conversation_id") or fam)
         return [
             EncodedStarExample(
                 input_ids=full_ids,
                 labels=labels,
-                bucket=str(rec.get("bucket", "agent")),
+                bucket=bucket,
                 family_id=fam,
                 conversation_id=cid,
                 action_index=0,
@@ -881,8 +931,18 @@ class StarDatasetBuilder:
         if overlap:
             raise AssertionError(f"Family leakage across train/val split: {sorted(overlap)[:5]}")
 
+        dropped_before = self.encoder.dropped_for_length
         train_encoded = self._encode_all(train_raw)
         val_encoded = self._encode_all(val_raw)
+        dropped_len = self.encoder.dropped_for_length - dropped_before
+        if dropped_len > 0:
+            rej["dropped_for_length"] = rej.get("dropped_for_length", 0) + dropped_len
+        for ex in (*train_encoded, *val_encoded):
+            if ex.response_tokens <= 0 or len(ex.input_ids) > self.encoder.max_seq_len:
+                raise AssertionError(
+                    f"Invalid encoded example {ex.conversation_id}: "
+                    f"len={len(ex.input_ids)} response_tokens={ex.response_tokens}"
+                )
         train_balanced = upsample_train_by_response_tokens(
             train_encoded,
             replay_ratio=self.replay_ratio,
@@ -990,6 +1050,41 @@ def _zero_gumbel_tau(model: torch.nn.Module) -> None:
             gt.zero_()
 
 
+def parse_wiseft_alphas(wiseft_alphas: str = "", wiseft_alpha: float = 0.0) -> list[float]:
+    """Parse comma-separated WiSE-FT blend alphas plus optional legacy single alpha."""
+    parsed: list[float] = []
+    seen: set[float] = set()
+
+    def _add(raw_val: float) -> None:
+        if not (0.0 < raw_val < 1.0):
+            raise ValueError(f"WiSE-FT alpha must lie strictly in (0, 1), got {raw_val}")
+        key = round(raw_val, 6)
+        if key not in seen:
+            seen.add(key)
+            parsed.append(raw_val)
+
+    for token in (wiseft_alphas or "").split(","):
+        s = token.strip()
+        if s:
+            _add(float(s))
+    if wiseft_alpha != 0.0:
+        _add(float(wiseft_alpha))
+    return parsed
+
+
+def _cast_state_dict_bf16(sd: dict[str, Tensor]) -> dict[str, Tensor]:
+    return {
+        k: (v.to(torch.bfloat16).contiguous() if v.is_floating_point() else v.clone())
+        for k, v in sd.items()
+    }
+
+
+def _save_torch_atomic(payload: dict[str, Any], path: Path) -> None:
+    tmp_path = path.with_suffix(".pt.tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="STaR + scripted-seed agentic SFT trainer.")
     p.add_argument("--ckpt", type=str, required=True)
@@ -1004,7 +1099,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--val-fraction", type=float, default=0.20)
     p.add_argument("--replay-ratio", type=float, default=0.25)
     p.add_argument("--max-upsample-factor", type=int, default=8)
-    p.add_argument("--max-seq-len", type=int, default=4096)
+    p.add_argument("--max-seq-len", type=int, default=8192)
     p.add_argument("--steps", type=int, default=100)
     p.add_argument("--warmup-steps", type=int, default=10)
     p.add_argument("--batch-size", type=int, default=2)
@@ -1013,7 +1108,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--min-lr-ratio", type=float, default=0.10)
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument("--eval-interval", type=int, default=25)
-    p.add_argument("--wiseft-alpha", type=float, default=0.0, help="If in (0, 1), also save WiSE-FT blend (1-a)*base + a*trained")
+    p.add_argument("--log-interval", type=int, default=10)
+    p.add_argument("--wiseft-alpha", type=float, default=0.0, help="Legacy single WiSE-FT blend alpha in (0, 1)")
+    p.add_argument("--wiseft-alphas", type=str, default="", help="Comma-separated WiSE-FT blend alphas in (0, 1), e.g. '0.5,0.7'")
+    p.add_argument("--save-bf16", action="store_true", default=False, help="Save model weights in bfloat16")
+    p.add_argument("--hf-repo", type=str, default="", help="Optional HF model repo to upload checkpoints and summary")
+    p.add_argument("--hf-subdir", type=str, default="", help="Optional path prefix inside --hf-repo")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args(argv)
 
@@ -1024,6 +1124,9 @@ class StarAgentTrainer:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if self.device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
         self.out_dir = Path(args.out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.ckpt_prefix = _star_ckpt_prefix(args.run_id)
@@ -1056,6 +1159,19 @@ class StarAgentTrainer:
         model.set_moe_telemetry(False)
         return model, cfg, base_sd_cpu
 
+    def _build_optimizer(self, model: OSRTForCausalLM) -> torch.optim.Optimizer:
+        opt_kw = {
+            "lr": self.args.lr,
+            "betas": (0.9, 0.95),
+            "weight_decay": self.args.weight_decay,
+        }
+        if self.device.type == "cuda":
+            try:
+                return torch.optim.AdamW(model.parameters(), fused=True, **opt_kw)
+            except (TypeError, RuntimeError):
+                pass
+        return torch.optim.AdamW(model.parameters(), **opt_kw)
+
     def _build_split(self) -> StarDatasetSplit:
         seed_bank = ScriptedSeedBank()
         agent_records: list[dict[str, Any]] = []
@@ -1086,7 +1202,10 @@ class StarAgentTrainer:
         )
         split = builder.build(agent_records, replay_records)
         if not split.train_examples:
-            raise RuntimeError("StarDatasetBuilder produced 0 training examples")
+            dropped = split.rejection_counts.get("dropped_for_length", 0)
+            raise RuntimeError(
+                f"StarDatasetBuilder produced 0 training examples (dropped_for_length={dropped})"
+            )
         return split
 
     @torch.no_grad()
@@ -1112,25 +1231,165 @@ class StarAgentTrainer:
         model.train()
         return tot_loss / max(tot_toks, 1)
 
+    def _save_checkpoints(
+        self,
+        *,
+        cfg: OSRTConfig,
+        split: StarDatasetSplit,
+        base_sd_cpu: dict[str, Tensor],
+        trained_sd_cpu: dict[str, Tensor],
+    ) -> tuple[Path, dict[str, Path]]:
+        saved_dtype = "bfloat16" if self.args.save_bf16 else "float32"
+        base_meta = {
+            "step": self.args.steps,
+            "run_id": self.args.run_id,
+            "training_stage": "star_agent_sft",
+            "saved_dtype": saved_dtype,
+            "base_ckpt": str(self.args.ckpt),
+            "base_ckpt_sha256_head": self.base_ckpt_sha,
+            "star_args": vars(self.args),
+            "train_mix": split.train_mix,
+            "val_mix": split.val_mix,
+            "config": copy.deepcopy(cfg).to_dict(),
+        }
+        final_sd = _cast_state_dict_bf16(trained_sd_cpu) if self.args.save_bf16 else trained_sd_cpu
+        final_path = self.out_dir / f"{self.ckpt_prefix}_final.pt"
+        _save_torch_atomic({**base_meta, "model_state_dict": final_sd}, final_path)
+
+        alphas = parse_wiseft_alphas(
+            getattr(self.args, "wiseft_alphas", ""),
+            getattr(self.args, "wiseft_alpha", 0.0),
+        )
+        legacy_single = not (getattr(self.args, "wiseft_alphas", "") or "").strip() and len(alphas) == 1
+        wiseft_paths: dict[str, Path] = {}
+        for alpha in alphas:
+            blended = average_state_dicts(
+                [base_sd_cpu, trained_sd_cpu],
+                weights=[1.0 - alpha, alpha],
+            )
+            blended_out = _cast_state_dict_bf16(blended) if self.args.save_bf16 else blended
+            label = f"{alpha:.2f}"
+            filename = (
+                f"{self.ckpt_prefix}_wiseft.pt"
+                if legacy_single
+                else f"{self.ckpt_prefix}_wiseft_{label}.pt"
+            )
+            w_path = self.out_dir / filename
+            _save_torch_atomic(
+                {
+                    **base_meta,
+                    "training_stage": "star_agent_wiseft",
+                    "wiseft_alpha": alpha,
+                    "model_state_dict": blended_out,
+                },
+                w_path,
+            )
+            wiseft_paths[label] = w_path
+        return final_path, wiseft_paths
+
+    def _upload_to_hf(
+        self,
+        *,
+        final_path: Path,
+        wiseft_paths: dict[str, Path],
+        summary_path: Path,
+    ) -> list[str]:
+        hf_repo = (getattr(self.args, "hf_repo", "") or "").strip()
+        if not hf_repo:
+            return []
+        os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+        from huggingface_hub import HfApi
+
+        api = HfApi()
+        api.create_repo(hf_repo, private=True, exist_ok=True)
+        subdir = (getattr(self.args, "hf_subdir", "") or "").strip("/")
+        uploaded: list[str] = []
+        for path in [final_path, *wiseft_paths.values(), summary_path]:
+            repo_path = f"{subdir}/{path.name}" if subdir else path.name
+            api.upload_file(
+                path_or_fileobj=str(path),
+                path_in_repo=repo_path,
+                repo_id=hf_repo,
+                repo_type="model",
+                commit_message=f"Upload STaR artifact {repo_path}",
+            )
+            uploaded.append(repo_path)
+        return uploaded
+
+    def _sample_microbatch(
+        self,
+        examples: list[EncodedStarExample],
+        order: list[int],
+        cursor: int,
+        rng: random.Random,
+    ) -> tuple[list[EncodedStarExample], int]:
+        batch: list[EncodedStarExample] = []
+        for _ in range(self.args.batch_size):
+            if cursor >= len(order):
+                rng.shuffle(order)
+                cursor = 0
+            batch.append(examples[order[cursor]])
+            cursor += 1
+        return batch, cursor
+
+    def _run_train_step(
+        self,
+        *,
+        model: OSRTForCausalLM,
+        cfg: OSRTConfig,
+        opt: torch.optim.Optimizer,
+        examples: list[EncodedStarExample],
+        order: list[int],
+        cursor: int,
+        rng: random.Random,
+        lr: float,
+    ) -> tuple[float, int, bool]:
+        for pg in opt.param_groups:
+            pg["lr"] = lr
+        opt.zero_grad(set_to_none=True)
+        step_loss_sum = 0.0
+        step_toks = 0
+        for _ in range(self.args.grad_accum):
+            batch, cursor = self._sample_microbatch(examples, order, cursor, rng)
+            x, y = collate_star_batch(batch, pad_id=self.pad_id, device=self.device)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
+                out = model(x, return_logits=True)
+                loss, valid = compute_masked_ce_loss(out.logits, y, real_vocab_size=cfg.real_vocab_size)
+            if valid > 0:
+                (loss / self.args.grad_accum).backward()
+                step_loss_sum += float(loss.detach().item()) * valid
+                step_toks += valid
+        gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        skipped = not bool(torch.isfinite(gn))
+        if skipped:
+            opt.zero_grad(set_to_none=True)
+        else:
+            opt.step()
+        return step_loss_sum / max(step_toks, 1), cursor, skipped
+
     def run(self) -> dict[str, Any]:
         torch.manual_seed(self.args.seed)
         split = self._build_split()
         model, cfg, base_sd_cpu = self._load_model()
-        opt = torch.optim.AdamW(
-            model.parameters(),
-            lr=self.args.lr,
-            betas=(0.9, 0.95),
-            weight_decay=self.args.weight_decay,
-        )
+        opt = self._build_optimizer(model)
         rng = random.Random(self.args.seed)
         order = list(range(len(split.train_examples)))
         cursor = 0
         nonfinite_skips = 0
         t0 = time.time()
 
+        print(
+            f"[star] run={self.args.run_id or 'default'} | train={len(split.train_examples)} "
+            f"val={len(split.val_examples)} dropped_len={split.rejection_counts.get('dropped_for_length', 0)} "
+            f"| steps={self.args.steps} max_seq_len={self.args.max_seq_len} "
+            f"bf16={self.args.save_bf16} device={self.device}",
+            flush=True,
+        )
+
         val_start = self._eval_loss(model, cfg, split.val_examples)
         last_train_loss = 0.0
         last_val_loss = val_start
+        log_interval = int(getattr(self.args, "log_interval", 10))
 
         for step in range(1, self.args.steps + 1):
             lr = _cosine_lr(
@@ -1140,82 +1399,49 @@ class StarAgentTrainer:
                 self.args.warmup_steps,
                 self.args.min_lr_ratio,
             )
-            for pg in opt.param_groups:
-                pg["lr"] = lr
-            opt.zero_grad(set_to_none=True)
-            step_loss_sum = 0.0
-            step_toks = 0
-            for _ in range(self.args.grad_accum):
-                batch: list[EncodedStarExample] = []
-                for _ in range(self.args.batch_size):
-                    if cursor >= len(order):
-                        rng.shuffle(order)
-                        cursor = 0
-                    batch.append(split.train_examples[order[cursor]])
-                    cursor += 1
-                x, y = collate_star_batch(batch, pad_id=self.pad_id, device=self.device)
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
-                    out = model(x, return_logits=True)
-                    loss, valid = compute_masked_ce_loss(out.logits, y, real_vocab_size=cfg.real_vocab_size)
-                if valid > 0:
-                    (loss / self.args.grad_accum).backward()
-                    step_loss_sum += float(loss.detach().item()) * valid
-                    step_toks += valid
-            gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            if torch.isfinite(gn):
-                opt.step()
-            else:
-                opt.zero_grad(set_to_none=True)
-                nonfinite_skips += 1
-            last_train_loss = step_loss_sum / max(step_toks, 1)
-            if self.args.eval_interval > 0 and (step % self.args.eval_interval == 0 or step == self.args.steps):
+            last_train_loss, cursor, skipped = self._run_train_step(
+                model=model,
+                cfg=cfg,
+                opt=opt,
+                examples=split.train_examples,
+                order=order,
+                cursor=cursor,
+                rng=rng,
+                lr=lr,
+            )
+            nonfinite_skips += int(skipped)
+            did_eval = self.args.eval_interval > 0 and (
+                step % self.args.eval_interval == 0 or step == self.args.steps
+            )
+            if did_eval:
                 last_val_loss = self._eval_loss(model, cfg, split.val_examples)
+            if step == 1 or step == self.args.steps or did_eval or (log_interval > 0 and step % log_interval == 0):
+                val_str = f"{last_val_loss:.4f}" if last_val_loss is not None else "n/a"
+                print(
+                    f"[star] step {step}/{self.args.steps} | train_loss {last_train_loss:.4f} "
+                    f"| val_loss {val_str} | lr {lr:.2e} | elapsed {time.time() - t0:.1f}s",
+                    flush=True,
+                )
 
-        final_path = self.out_dir / f"{self.ckpt_prefix}_final.pt"
         trained_sd_cpu = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-        payload = {
-            "step": self.args.steps,
-            "run_id": self.args.run_id,
-            "training_stage": "star_agent_sft",
-            "base_ckpt": str(self.args.ckpt),
-            "base_ckpt_sha256_head": self.base_ckpt_sha,
-            "star_args": vars(self.args),
-            "train_mix": split.train_mix,
-            "val_mix": split.val_mix,
-            "config": copy.deepcopy(cfg).to_dict(),
-            "model_state_dict": trained_sd_cpu,
-        }
-        tmp_path = final_path.with_suffix(".pt.tmp")
-        torch.save(payload, tmp_path)
-        os.replace(tmp_path, final_path)
-
-        wiseft_path: Path | None = None
-        if 0.0 < self.args.wiseft_alpha < 1.0:
-            blended = average_state_dicts(
-                [base_sd_cpu, trained_sd_cpu],
-                weights=[1.0 - self.args.wiseft_alpha, self.args.wiseft_alpha],
-            )
-            wiseft_path = self.out_dir / f"{self.ckpt_prefix}_wiseft.pt"
-            w_tmp = wiseft_path.with_suffix(".pt.tmp")
-            torch.save(
-                {
-                    **payload,
-                    "training_stage": "star_agent_wiseft",
-                    "wiseft_alpha": self.args.wiseft_alpha,
-                    "model_state_dict": blended,
-                },
-                w_tmp,
-            )
-            os.replace(w_tmp, wiseft_path)
-
+        final_path, wiseft_paths = self._save_checkpoints(
+            cfg=cfg,
+            split=split,
+            base_sd_cpu=base_sd_cpu,
+            trained_sd_cpu=trained_sd_cpu,
+        )
+        first_wiseft = next(iter(wiseft_paths.values()), None)
         summary = {
             "final_ckpt": str(final_path),
-            "wiseft_ckpt": str(wiseft_path) if wiseft_path else None,
+            "wiseft_ckpt": str(first_wiseft) if first_wiseft else None,
+            "wiseft_ckpts": {k: str(v) for k, v in wiseft_paths.items()},
+            "saved_dtype": "bfloat16" if self.args.save_bf16 else "float32",
             "steps": self.args.steps,
             "train_loss": round(last_train_loss, 4),
             "val_loss_start": round(val_start, 4) if val_start is not None else None,
             "val_loss_end": round(last_val_loss, 4) if last_val_loss is not None else None,
             "nonfinite_skips": nonfinite_skips,
+            "dropped_for_length": int(split.rejection_counts.get("dropped_for_length", 0)),
             "train_families": len(split.train_families),
             "val_families": len(split.val_families),
             "train_examples": len(split.train_examples),
@@ -1233,6 +1459,14 @@ class StarAgentTrainer:
         }
         summary_path = self.out_dir / f"{self.ckpt_prefix}_summary.json"
         summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        uploaded = self._upload_to_hf(
+            final_path=final_path,
+            wiseft_paths=wiseft_paths,
+            summary_path=summary_path,
+        )
+        if uploaded:
+            summary["hf_uploads"] = uploaded
+            summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         return summary
 
 
