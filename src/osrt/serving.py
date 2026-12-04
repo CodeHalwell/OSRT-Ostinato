@@ -368,9 +368,96 @@ class OSRTUnifiedEngine:
 def create_openai_app(engine: OSRTUnifiedEngine):
     """Build an OpenAI-compatible FastAPI application over `OSRTUnifiedEngine`."""
     from fastapi import FastAPI
-    from fastapi.responses import JSONResponse, StreamingResponse
+    from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
     app = FastAPI(title="OSRT-Ostinato Single-Latent OpenAI Server", version="0.7.0")
+
+    @app.get("/", response_class=HTMLResponse)
+    async def chat_ui() -> str:
+        return """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OSRT-Ostinato v7 (Single-Latent)</title>
+<style>
+:root{color-scheme:dark;--bg:#0b0e14;--panel:#121722;--border:#232b3b;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;}
+*{box-sizing:border-box;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;}
+body{margin:0;background:var(--bg);color:var(--text);display:flex;flex-direction:column;height:100vh;}
+header{padding:10px 16px;border-bottom:1px solid var(--border);display:flex;gap:14px;align-items:center;flex-wrap:wrap;background:var(--panel);}
+header h1{margin:0;font-size:15px;font-weight:600;}
+.badge{font-size:12px;padding:3px 8px;border-radius:999px;background:#1c2433;border:1px solid var(--border);color:var(--muted);}
+.controls{margin-left:auto;display:flex;gap:10px;align-items:center;font-size:12px;color:var(--muted);}
+.controls input,.controls select{background:#0b0e14;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 6px;font-size:12px;}
+#log{flex:1;overflow-y:auto;padding:18px;display:flex;flex-direction:column;gap:14px;max-width:900px;width:100%;margin:0 auto;}
+.msg{padding:12px 14px;border-radius:10px;border:1px solid var(--border);white-space:pre-wrap;line-height:1.5;font-size:14px;}
+.user{background:#162033;align-self:flex-end;max-width:85%;}
+.assistant{background:var(--panel);align-self:flex-start;max-width:92%;}
+.think{font-size:12px;color:var(--muted);border-left:2px solid #384661;padding-left:10px;margin-bottom:8px;}
+.meta{font-size:11px;color:var(--muted);margin-top:6px;}
+form{padding:12px 16px;border-top:1px solid var(--border);background:var(--panel);display:flex;gap:10px;max-width:900px;width:100%;margin:0 auto;}
+textarea{flex:1;resize:none;height:52px;background:#0b0e14;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:10px;font-size:14px;}
+button{background:var(--accent);color:#04101f;border:none;border-radius:8px;padding:0 18px;font-weight:600;cursor:pointer;}
+button.sec{background:#1c2433;color:var(--text);border:1px solid var(--border);}
+</style></head><body>
+<header>
+  <h1>OSRT-Ostinato v7</h1>
+  <span id="info" class="badge">loading...</span>
+  <div class="controls">
+    <label>Temp <input id="temp" type="number" step="0.1" min="0" max="1.5" value="0.0" style="width:52px"></label>
+    <label>Max tok <input id="maxtok" type="number" step="64" min="32" max="4096" value="512" style="width:66px"></label>
+    <label>Loops <select id="loops"><option value="6" selected>6 (full)</option><option value="4">4 (fast)</option><option value="3">3</option><option value="2">2</option></select></label>
+    <button type="button" class="sec" onclick="clearChat()">Clear</button>
+  </div>
+</header>
+<div id="log"></div>
+<form id="f"><textarea id="inp" placeholder="Ask OSRT-Ostinato v7 anything... (Enter to send, Shift+Enter for newline)"></textarea><button type="submit">Send</button></form>
+<script>
+const log=document.getElementById('log'),inp=document.getElementById('inp'),info=document.getElementById('info');
+let history=[];
+fetch('/health').then(r=>r.json()).then(d=>{info.textContent=`${d.backend.toUpperCase()} · ${d.kv_cache} · ${d.quant_bits?('Q'+d.quant_bits):'BF16'} · kv=${d.kv_quant}`;});
+function clearChat(){history=[];log.innerHTML='';}
+function renderRaw(el,raw,metaText){
+  el.innerHTML='';
+  const tm=raw.match(/<\\|think\\|>([\\s\\S]*?)(<\\|\\/think\\|>|$)/);
+  let body=raw.replace(/<\\|think\\|>[\\s\\S]*?(<\\|\\/think\\|>|$)/,'').replace(/<\\|answer\\|>/g,'').replace(/<\\|\\/answer\\|>/g,'').replace(/<\\|end_turn\\|>/g,'').trim();
+  if(tm && tm[1].trim()){
+    const d=document.createElement('details');d.className='think';d.open=!tm[2];
+    const s=document.createElement('summary');s.textContent=tm[2]?'Reasoning':'Thinking...';
+    const p=document.createElement('div');p.textContent=tm[1].trim();
+    d.append(s,p);el.append(d);
+  }
+  const c=document.createElement('div');c.textContent=body;el.append(c);
+  if(metaText){const m=document.createElement('div');m.className='meta';m.textContent=metaText;el.append(m);}
+}
+inp.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();document.getElementById('f').requestSubmit();}});
+document.getElementById('f').addEventListener('submit',async e=>{
+  e.preventDefault();const text=inp.value.trim();if(!text)return;inp.value='';
+  history.push({role:'user',content:text});
+  const udiv=document.createElement('div');udiv.className='msg user';udiv.textContent=text;log.append(udiv);
+  const adiv=document.createElement('div');adiv.className='msg assistant';adiv.textContent='...';log.append(adiv);
+  log.scrollTop=log.scrollHeight;
+  const t0=performance.now();let raw='',chunks=0;
+  const resp=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+    model:'osrt-ostinato-v7',messages:history,stream:true,
+    temperature:parseFloat(document.getElementById('temp').value||'0'),
+    max_tokens:parseInt(document.getElementById('maxtok').value||'512',10),
+    num_loops:parseInt(document.getElementById('loops').value||'6',10)
+  })});
+  const reader=resp.body.getReader(),dec=new TextDecoder();let buf='';
+  while(true){
+    const {value,done}=await reader.read();if(done)break;
+    buf+=dec.decode(value,{stream:true});
+    for(const line of buf.split('\\n')){
+      if(!line.startsWith('data: '))continue;
+      const p=line.slice(6).trim();if(p==='[DONE]')continue;
+      try{const j=JSON.parse(p);const d=j.choices?.[0]?.delta?.content||'';if(d){raw+=d;chunks++;renderRaw(adiv,raw,'');log.scrollTop=log.scrollHeight;}}catch{}
+    }
+    buf=buf.slice(buf.lastIndexOf('\\n')+1);
+  }
+  const dt=(performance.now()-t0)/1000;
+  renderRaw(adiv,raw,`${chunks} tok · ${(chunks/Math.max(dt,0.01)).toFixed(1)} tok/s · ${dt.toFixed(2)}s`);
+  const clean=raw.replace(/<\\|think\\|>[\\s\\S]*?<\\|\\/think\\|>/g,'').replace(/<\\|answer\\|>/g,'').replace(/<\\|\\/answer\\|>/g,'').replace(/<\\|end_turn\\|>/g,'').trim();
+  history.push({role:'assistant',content:clean||raw});
+});
+</script></body></html>"""
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
