@@ -7,6 +7,8 @@ import type {
   SandboxFileEntry,
   SandboxPreset,
   SandboxSessionInfo,
+  SkillDetail,
+  SkillSummary,
   StatusResponse,
 } from './types';
 
@@ -157,6 +159,7 @@ export const workbenchApi = {
     preset_id?: string;
     files?: Record<string, string>;
     system_prompt?: string;
+    skill_ids?: string[];
   }) =>
     requestJson<SandboxSessionInfo>('/api/sandbox/sessions', {
       method: 'POST',
@@ -198,7 +201,17 @@ export const workbenchApi = {
   getHarnessTasks: () => requestJson<{ tasks: HarnessTask[] }>('/api/harness/tasks'),
 
   getBenchmarks: () => requestJson<BenchmarksPayload>('/api/benchmarks'),
+
+  fetchSkills: () => requestJson<{ skills: SkillSummary[] }>('/api/skills'),
+
+  getSkill: (skillId: string) =>
+    requestJson<SkillDetail>(`/api/skills/${encodeURIComponent(skillId)}`),
 };
+
+export async function fetchSkills(): Promise<SkillSummary[]> {
+  const res = await workbenchApi.fetchSkills();
+  return res.skills;
+}
 
 export async function abortActiveStream(controller: AbortController | null): Promise<void> {
   if (controller) controller.abort();

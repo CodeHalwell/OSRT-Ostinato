@@ -1,5 +1,6 @@
 import { useEffect, useRef, type KeyboardEvent } from 'react';
-import { ArrowUp, Layers, SlidersHorizontal, Square } from 'lucide-react';
+import { ArrowUp, BookOpen, Layers, SlidersHorizontal, Square } from 'lucide-react';
+import { formatApproxTokens } from './SkillsPicker';
 
 interface ChatComposerProps {
   value: string;
@@ -8,12 +9,16 @@ interface ChatComposerProps {
   numLoops: number;
   maxLoops: number;
   systemOpen: boolean;
+  skillsOpen?: boolean;
+  activeSkillsCount?: number;
+  activeSkillsTokens?: number;
   placeholder?: string;
   onChange: (value: string) => void;
   onSend: () => void;
   onAbort: () => void;
   onCycleLoops: () => void;
   onToggleSystem: () => void;
+  onToggleSkills?: () => void;
 }
 
 export function ChatComposer({
@@ -23,12 +28,16 @@ export function ChatComposer({
   numLoops,
   maxLoops,
   systemOpen,
+  skillsOpen = false,
+  activeSkillsCount = 0,
+  activeSkillsTokens = 0,
   placeholder = 'Message OSRT-Ostinato v7…',
   onChange,
   onSend,
   onAbort,
   onCycleLoops,
   onToggleSystem,
+  onToggleSkills,
 }: ChatComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -90,6 +99,25 @@ export function ChatComposer({
             <SlidersHorizontal className="h-3 w-3" />
             <span>System prompt</span>
           </button>
+          {onToggleSkills ? (
+            <button
+              type="button"
+              onClick={onToggleSkills}
+              title="Attach local skills to the system prompt"
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
+                skillsOpen || activeSkillsCount > 0
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <BookOpen className="h-3 w-3" />
+              <span>
+                {activeSkillsCount > 0
+                  ? `Skills (${activeSkillsCount} · ${formatApproxTokens(activeSkillsTokens)})`
+                  : 'Skills'}
+              </span>
+            </button>
+          ) : null}
         </div>
 
         <div className="flex items-center gap-2">

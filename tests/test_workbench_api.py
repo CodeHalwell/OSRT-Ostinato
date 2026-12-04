@@ -21,6 +21,7 @@ from osrt.agent_harness_eval import (
 from osrt.serving import GenerationResult
 from osrt.workbench_api import (
     PRODUCTION_AGENT_SYSTEM_PROMPT,
+    SkillCatalog,
     WorkbenchEngineManager,
     create_workbench_app,
 )
@@ -86,7 +87,7 @@ class FakeEngine:
         backend: str = "mlx",
         quant_bits: int = 0,
         kv_quant: str | None = None,
-        max_len: int = 16_384,
+        max_len: int = 262_144,
         max_loops: int = 6,
         default_num_loops: int | None = None,
         strict_tool_names: bool = False,
@@ -246,6 +247,7 @@ def make_test_client(
     autoload: bool = True,
     token_hook: Callable[[int], None] | None = None,
     load_delay_s: float = 0.0,
+    skill_dirs: list[Path | tuple[str, Path]] | None = None,
 ) -> tuple[TestClient, WorkbenchEngineManager, list[FakeEngine]]:
     seed_fake_checkpoints(tmp_path)
     created: list[FakeEngine] = []
@@ -259,7 +261,7 @@ def make_test_client(
             backend=kwargs.get("backend", "mlx"),
             quant_bits=kwargs.get("quant_bits", 0),
             kv_quant=kwargs.get("kv_quant"),
-            max_len=kwargs.get("max_len", 16_384),
+            max_len=kwargs.get("max_len", 262_144),
             default_num_loops=kwargs.get("default_num_loops"),
             strict_tool_names=kwargs.get("strict_tool_names", False),
             max_repeat_tool_calls=kwargs.get("max_repeat_tool_calls", 0),
@@ -275,7 +277,9 @@ def make_test_client(
     if autoload:
         path, ckpt_id = manager.checkpoints.resolve_ckpt_id("star_v1/r2_final.pt")
         manager.load_model(ckpt_path=path, ckpt_id=ckpt_id, wait=True)
-    app = create_workbench_app(repo_root=tmp_path, manager=manager)
+    app = create_workbench_app(
+        repo_root=tmp_path, manager=manager, skill_dirs=skill_dirs
+    )
     return TestClient(app), manager, created
 
 
@@ -366,6 +370,7 @@ def test_async_background_model_load_polls_to_ready(tmp_path: Path) -> None:
     assert final_state["state"] == "ready"
     assert final_state["model"]["ckpt_id"] == "star_v1/r2_final.pt"
     assert final_state["model"]["quant_bits"] == 0
+    assert final_state["model"]["max_len"] == 262_144
 
 
 def test_chat_stream_channels_and_tool_call_parsing(tmp_path: Path) -> None:
@@ -825,7 +830,7 @@ def test_serve_workbench_cli_and_checkpoint_resolution(tmp_path: Path) -> None:
     assert args.no_autoload is True
     assert args.port == 8011
     assert args.quant_bits == 0
-    assert args.max_len == 16_384
+    assert args.max_len == 262_144
 
     seed_fake_checkpoints(tmp_path)
     mgr = WorkbenchEngineManager(repo_root=tmp_path)
@@ -891,7 +896,18 @@ def test_sandbox_presets_use_production_prompt_and_preserve_boundaries(
     prompt_lower = PRODUCTION_AGENT_SYSTEM_PROMPT.lower()
     for banned in ("concise", "brief"):
         assert banned not in prompt_lower
-    for required in ("`read`", "`bash`", "`edit`", "`write`", "<|untrusted|>"):
+    for forbidden_marker in ("<|user|>", "<|assistant|>", "<|tool_call|>"):
+        assert forbidden_marker not in PRODUCTION_AGENT_SYSTEM_PROMPT
+    for required in (
+        "`read`",
+        "`bash`",
+        "`edit`",
+        "`write`",
+        "<|untrusted|>",
+        "## Reference Examples",
+        '"oldText"',
+        '"newText"',
+    ):
         assert required in PRODUCTION_AGENT_SYSTEM_PROMPT
     assert DEFAULT_SYSTEM_PROMPT.startswith(
         "You are a concise coding assistant operating inside a local repository "
@@ -916,3 +932,158 @@ def test_sandbox_presets_use_production_prompt_and_preserve_boundaries(
     )
     assert oai_resp.status_code == 200
     assert created[0].calls[-1]["messages"] == [{"role": "user", "content": "ping"}]
+
+
+def test_skills_catalog_api_injection_and_high_token_limits(tmp_path: Path) -> None:
+    agents_dir = tmp_path / "agents_skills"
+    gemini_dir = tmp_path / "gemini_skills"
+
+    alpha = agents_dir / "alpha-skill"
+    alpha.mkdir(parents=True)
+    (alpha / "SKILL.md").write_text(
+        "---\nname: Alpha Skill\ndescription: Primary agents skill\n---\n\n"
+        "# Alpha\nAlways check invariants first.\n",
+        encoding="utf-8",
+    )
+    (agents_dir / ".hidden-skill").mkdir(parents=True)
+    (agents_dir / ".hidden-skill" / "SKILL.md").write_text("hidden", encoding="utf-8")
+    (agents_dir / "no-skill-file").mkdir(parents=True)
+
+    dup_alpha = gemini_dir / "alpha-skill"
+    dup_alpha.mkdir(parents=True)
+    (dup_alpha / "SKILL.md").write_text(
+        "---\nname: Duplicate Alpha\ndescription: Should be shadowed\n---\nShadowed.\n",
+        encoding="utf-8",
+    )
+    beta = gemini_dir / "beta-skill"
+    beta.mkdir(parents=True)
+    (beta / "SKILL.md").write_text(
+        "---\nname: Beta Skill\ndescription: |\n"
+        "  Multi-line\n  description text\n---\n\n"
+        "Run pytest before finishing.\n",
+        encoding="utf-8",
+    )
+
+    catalog = SkillCatalog(
+        skill_dirs=[("agents", agents_dir), ("gemini", gemini_dir)]
+    )
+    assert [s["id"] for s in catalog.list_skills()] == ["alpha-skill", "beta-skill"]
+
+    client, _mgr, created = make_test_client(
+        tmp_path,
+        lambda _m, _t, _l: ["<|answer|>ok<|/answer|>"],
+        skill_dirs=[("agents", agents_dir), ("gemini", gemini_dir)],
+    )
+
+    listed = client.get("/api/skills").json()["skills"]
+    assert len(listed) == 2
+    by_id = {row["id"]: row for row in listed}
+    assert by_id["alpha-skill"]["name"] == "Alpha Skill"
+    assert by_id["alpha-skill"]["source"] == "agents"
+    assert "content" not in by_id["alpha-skill"]
+    assert by_id["alpha-skill"]["approx_tokens"] >= 1
+    assert by_id["beta-skill"]["description"] == "Multi-line description text"
+    assert by_id["beta-skill"]["source"] == "gemini"
+
+    detail = client.get("/api/skills/alpha-skill")
+    assert detail.status_code == 200
+    assert "Always check invariants first." in detail.json()["content"]
+    assert client.get("/api/skills/nonexistent").status_code == 404
+    assert client.get("/api/skills/..bad").status_code == 400
+
+    # Empty skill_ids leaves messages completely untouched
+    plain_resp = client.post(
+        "/api/chat/stream",
+        json={"messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert plain_resp.status_code == 200
+    plain_meta = parse_sse_events(plain_resp.text)[0][1]
+    assert plain_meta["max_tokens"] == 4096
+    assert created[0].calls[-1]["messages"] == [{"role": "user", "content": "hi"}]
+
+    # Opt-in skill_ids injects ## Active Skills into existing system message
+    chat_with_skill = client.post(
+        "/api/chat/stream",
+        json={
+            "messages": [
+                {"role": "system", "content": "Base system prompt."},
+                {"role": "user", "content": "help"},
+            ],
+            "max_tokens": 16_384,
+            "skill_ids": ["alpha-skill"],
+        },
+    )
+    assert chat_with_skill.status_code == 200
+    sent_msgs = created[0].calls[-1]["messages"]
+    assert sent_msgs[0]["role"] == "system"
+    assert "Base system prompt." in sent_msgs[0]["content"]
+    assert "## Active Skills" in sent_msgs[0]["content"]
+    assert "### Alpha Skill" in sent_msgs[0]["content"]
+    assert "Always check invariants first." in sent_msgs[0]["content"]
+
+    # Opt-in skill_ids without prior system message prepends one
+    chat_no_sys = client.post(
+        "/api/chat/stream",
+        json={
+            "messages": [{"role": "user", "content": "help"}],
+            "max_tokens": 32_768,
+            "skill_ids": ["beta-skill"],
+        },
+    )
+    assert chat_no_sys.status_code == 200
+    sent_no_sys = created[0].calls[-1]["messages"]
+    assert sent_no_sys[0]["role"] == "system"
+    assert "### Beta Skill" in sent_no_sys[0]["content"]
+
+    # Exceeding cap rejects cleanly
+    too_big = client.post(
+        "/api/chat/stream",
+        json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 32_769},
+    )
+    assert too_big.status_code == 422
+
+    # Sandbox create & run skill_ids injection (without duplicating across turns)
+    sess = client.post(
+        "/api/sandbox/sessions",
+        json={"preset_id": "restraint_greeting_trap", "skill_ids": ["alpha-skill"]},
+    ).json()
+    assert sess["skill_ids"] == ["alpha-skill"]
+    sid = sess["session_id"]
+
+    sbx_run1 = client.post(
+        f"/api/sandbox/sessions/{sid}/run",
+        json={"prompt": "Hello", "max_turns": 2, "max_tokens": 16_384},
+    )
+    assert sbx_run1.status_code == 200
+    sbx_sys1 = created[0].calls[-1]["messages"][0]["content"]
+    assert sbx_sys1.count("## Active Skills") == 1
+    assert "### Alpha Skill" in sbx_sys1
+
+    sbx_run2 = client.post(
+        f"/api/sandbox/sessions/{sid}/run",
+        json={
+            "prompt": "Hello again",
+            "max_turns": 2,
+            "max_tokens": 32_768,
+            "skill_ids": ["beta-skill"],
+        },
+    )
+    assert sbx_run2.status_code == 200
+    sbx_sys2 = created[0].calls[-1]["messages"][0]["content"]
+    assert sbx_sys2.count("## Active Skills") == 1
+    assert "### Beta Skill" in sbx_sys2
+    assert "### Alpha Skill" not in sbx_sys2
+
+    client.delete(f"/api/sandbox/sessions/{sid}")
+
+    # Higher max_tokens caps on Lab & Harness
+    lab_resp = client.post(
+        "/api/lab/compare-loops",
+        json={"prompt": "test", "depths": [1], "max_tokens": 16_384},
+    )
+    assert lab_resp.status_code == 200
+    har_resp = client.post(
+        "/api/harness/run",
+        json={"task_ids": ["restraint_01_greeting_hello"], "max_tokens": 16_384},
+    )
+    assert har_resp.status_code == 200

@@ -1,13 +1,15 @@
 import { useState } from 'react';
 import { Cpu, RotateCcw, ShieldAlert, Trash2, X } from 'lucide-react';
-import type { EngineTelemetry, InferenceSettings, StatusResponse } from '../types';
+import type { EngineTelemetry, InferenceSettings, SkillSummary, StatusResponse } from '../types';
 import { formatContextLabel, formatKvLabel, formatQuantLabel } from '../format';
 import { DEFAULT_CHAT_SYSTEM_PROMPT } from '../presets';
+import { SkillsPicker } from './SkillsPicker';
 
 interface ControlsDrawerProps {
   open: boolean;
   status: StatusResponse | null;
   settings: InferenceSettings;
+  skills: SkillSummary[];
   systemPrompt: string;
   onChangeSettings: (patch: Partial<InferenceSettings>) => void;
   onChangeSystemPrompt: (value: string) => void;
@@ -16,6 +18,12 @@ interface ControlsDrawerProps {
 }
 
 const LOOP_DEPTHS = [1, 2, 3, 4, 5, 6];
+const MAX_TOKEN_PRESETS = [
+  { label: '1K', value: 1024 },
+  { label: '4K', value: 4096 },
+  { label: '8K', value: 8192 },
+  { label: '16K', value: 16384 },
+];
 
 function TelemetryCard({
   telemetry,
@@ -138,6 +146,7 @@ export function ControlsDrawer({
   open,
   status,
   settings,
+  skills,
   systemPrompt,
   onChangeSettings,
   onChangeSystemPrompt,
@@ -234,14 +243,38 @@ export function ControlsDrawer({
             </div>
             <input
               type="range"
-              min={64}
-              max={4096}
-              step={64}
-              value={settings.max_tokens}
+              min={256}
+              max={16384}
+              step={256}
+              value={Math.min(16384, Math.max(256, settings.max_tokens))}
               onChange={(e) => onChangeSettings({ max_tokens: parseInt(e.target.value, 10) })}
               className="w-full accent-[var(--accent)]"
             />
+            <div className="mt-1.5 grid grid-cols-4 gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] p-0.5">
+              {MAX_TOKEN_PRESETS.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => onChangeSettings({ max_tokens: preset.value })}
+                  className={`rounded-md py-0.5 font-mono text-[11px] font-medium transition-colors ${
+                    settings.max_tokens === preset.value
+                      ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
           </div>
+        </section>
+
+        <section className="border-t border-[var(--border-subtle)] pt-4">
+          <SkillsPicker
+            skills={skills}
+            activeIds={settings.active_skill_ids}
+            onChange={(active_skill_ids) => onChangeSettings({ active_skill_ids })}
+          />
         </section>
 
         <section className="space-y-1.5 border-t border-[var(--border-subtle)] pt-4">

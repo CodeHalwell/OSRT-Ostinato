@@ -6,6 +6,7 @@ import type {
   CheckpointInfo,
   EngineTelemetry,
   InferenceSettings,
+  SkillSummary,
   StatusResponse,
 } from '../types';
 import { abortActiveStream, streamSse } from '../api';
@@ -15,15 +16,18 @@ import { deriveThreadTitle } from '../storage';
 import { formatModelBadge } from '../format';
 import { ChatComposer } from '../components/ChatComposer';
 import { ChatMessageItem } from '../components/ChatMessageItem';
+import { SkillsPicker } from '../components/SkillsPicker';
 
 interface ChatViewProps {
   thread: ChatThread;
   status: StatusResponse | null;
   checkpoints: CheckpointInfo[];
   settings: InferenceSettings;
+  skills: SkillSummary[];
   onUpdateThread: (updater: (prev: ChatThread) => ChatThread) => void;
   onUpdateTelemetry: (telemetry: EngineTelemetry) => void;
   onChangeLoops: (loops: number) => void;
+  onChangeActiveSkills: (skillIds: string[]) => void;
 }
 
 function buildApiMessages(systemPrompt: string, messages: ChatMessage[]): Array<{ role: string; content: string }> {
@@ -92,13 +96,16 @@ export function ChatView({
   status,
   checkpoints,
   settings,
+  skills,
   onUpdateThread,
   onUpdateTelemetry,
   onChangeLoops,
+  onChangeActiveSkills,
 }: ChatViewProps) {
   const [draft, setDraft] = useState('');
   const [streaming, setStreaming] = useState(false);
   const [systemOpen, setSystemOpen] = useState(false);
+  const [skillsOpen, setSkillsOpen] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
 
@@ -178,6 +185,7 @@ export function ChatView({
           tools: null,
           strict_tool_names: settings.strict_tool_names,
           max_repeat_tool_calls: settings.max_repeat_tool_calls,
+          skill_ids: settings.active_skill_ids,
         },
         ({ event, data }) => {
           const payload = (data ?? {}) as Record<string, unknown>;
@@ -249,6 +257,11 @@ export function ChatView({
     onChangeLoops(settings.num_loops >= maxLoops ? 1 : settings.num_loops + 1);
   };
 
+  const activeSkillSet = new Set(settings.active_skill_ids);
+  const activeSkillsTokens = skills.reduce(
+    (sum, s) => (activeSkillSet.has(s.id) ? sum + s.approx_tokens : sum),
+    0,
+  );
   const isEmpty = thread.messages.length === 0;
   const lastAssistantIdx = thread.messages.reduce(
     (acc, m, idx) => (m.role === 'assistant' ? idx : acc),
@@ -278,6 +291,15 @@ export function ChatView({
             />
           ) : null}
 
+          {skillsOpen ? (
+            <SkillsPicker
+              compact
+              skills={skills}
+              activeIds={settings.active_skill_ids}
+              onChange={onChangeActiveSkills}
+            />
+          ) : null}
+
           <ChatComposer
             value={draft}
             streaming={streaming}
@@ -285,11 +307,15 @@ export function ChatView({
             numLoops={settings.num_loops}
             maxLoops={maxLoops}
             systemOpen={systemOpen}
+            skillsOpen={skillsOpen}
+            activeSkillsCount={settings.active_skill_ids.length}
+            activeSkillsTokens={activeSkillsTokens}
             onChange={setDraft}
             onSend={() => void handleSendText()}
             onAbort={() => void handleAbort()}
             onCycleLoops={handleCycleLoops}
             onToggleSystem={() => setSystemOpen((v) => !v)}
+            onToggleSkills={() => setSkillsOpen((v) => !v)}
           />
 
           <div className="flex flex-wrap justify-center gap-2 pt-1">
@@ -366,7 +392,15 @@ export function ChatView({
       </div>
 
       <div className="shrink-0 px-4 pt-2 pb-4">
-        <div className="mx-auto max-w-3xl">
+        <div className="mx-auto max-w-3xl space-y-2">
+          {skillsOpen ? (
+            <SkillsPicker
+              compact
+              skills={skills}
+              activeIds={settings.active_skill_ids}
+              onChange={onChangeActiveSkills}
+            />
+          ) : null}
           <ChatComposer
             value={draft}
             streaming={streaming}
@@ -374,11 +408,15 @@ export function ChatView({
             numLoops={settings.num_loops}
             maxLoops={maxLoops}
             systemOpen={systemOpen}
+            skillsOpen={skillsOpen}
+            activeSkillsCount={settings.active_skill_ids.length}
+            activeSkillsTokens={activeSkillsTokens}
             onChange={setDraft}
             onSend={() => void handleSendText()}
             onAbort={() => void handleAbort()}
             onCycleLoops={handleCycleLoops}
             onToggleSystem={() => setSystemOpen((v) => !v)}
+            onToggleSkills={() => setSkillsOpen((v) => !v)}
           />
         </div>
       </div>

@@ -11,16 +11,18 @@ function upgradeLegacySystemPrompt(value: unknown): string {
 const KEYS = {
   theme: 'osrt_workbench_theme',
   threads: 'osrt_workbench_threads_v1',
-  settings: 'osrt_workbench_settings_v1',
+  settings: 'osrt_workbench_settings_v2',
+  legacySettingsV1: 'osrt_workbench_settings_v1',
 };
 
 export const DEFAULT_SETTINGS: InferenceSettings = {
   num_loops: 6,
   temperature: 0.6,
   top_p: 0.95,
-  max_tokens: 1024,
+  max_tokens: 4096,
   strict_tool_names: false,
   max_repeat_tool_calls: 0,
+  active_skill_ids: [],
 };
 
 export function loadTheme(): ThemeMode {
@@ -33,11 +35,36 @@ export function saveTheme(theme: ThemeMode): void {
   document.documentElement.setAttribute('data-theme', theme);
 }
 
+function normaliseSkillIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+}
+
 export function loadInferenceSettings(): InferenceSettings {
   try {
-    const raw = localStorage.getItem(KEYS.settings);
-    if (!raw) return DEFAULT_SETTINGS;
-    return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<InferenceSettings>) };
+    const rawV2 = localStorage.getItem(KEYS.settings);
+    if (rawV2) {
+      const parsed = JSON.parse(rawV2) as Partial<InferenceSettings>;
+      return {
+        ...DEFAULT_SETTINGS,
+        ...parsed,
+        active_skill_ids: normaliseSkillIds(parsed.active_skill_ids),
+      };
+    }
+    const rawV1 = localStorage.getItem(KEYS.legacySettingsV1);
+    if (!rawV1) return DEFAULT_SETTINGS;
+    const parsedV1 = JSON.parse(rawV1) as Partial<InferenceSettings>;
+    const migrated: InferenceSettings = {
+      ...DEFAULT_SETTINGS,
+      ...parsedV1,
+      max_tokens:
+        parsedV1.max_tokens === undefined || parsedV1.max_tokens === 1024
+          ? DEFAULT_SETTINGS.max_tokens
+          : parsedV1.max_tokens,
+      active_skill_ids: normaliseSkillIds(parsedV1.active_skill_ids),
+    };
+    localStorage.setItem(KEYS.settings, JSON.stringify(migrated));
+    return migrated;
   } catch {
     return DEFAULT_SETTINGS;
   }

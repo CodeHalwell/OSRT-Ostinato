@@ -6,6 +6,7 @@ import type {
   InferenceSettings,
   LoadModelRequest,
   NavTab,
+  SkillSummary,
   StatusResponse,
   ThemeMode,
 } from './types';
@@ -50,6 +51,7 @@ export default function App() {
 
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [checkpoints, setCheckpoints] = useState<CheckpointInfo[]>([]);
+  const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [backendOffline, setBackendOffline] = useState(false);
 
   useEffect(() => {
@@ -87,10 +89,20 @@ export default function App() {
     }
   }, []);
 
+  const refreshSkills = useCallback(async () => {
+    try {
+      const res = await workbenchApi.fetchSkills();
+      setSkills(res.skills);
+    } catch {
+      setSkills([]);
+    }
+  }, []);
+
   useEffect(() => {
     void refreshStatus();
     void refreshCheckpoints();
-  }, [refreshStatus, refreshCheckpoints]);
+    void refreshSkills();
+  }, [refreshStatus, refreshCheckpoints, refreshSkills]);
 
   useEffect(() => {
     const intervalMs = status?.state === 'loading' ? 500 : 8000;
@@ -209,9 +221,11 @@ export default function App() {
               status={status}
               checkpoints={checkpoints}
               settings={settings}
+              skills={skills}
               onUpdateThread={handleUpdateActiveThread}
               onUpdateTelemetry={handleUpdateTelemetry}
               onChangeLoops={(num_loops) => handleChangeSettings({ num_loops })}
+              onChangeActiveSkills={(active_skill_ids) => handleChangeSettings({ active_skill_ids })}
             />
           </div>
 
@@ -221,6 +235,7 @@ export default function App() {
                 status={status}
                 settings={settings}
                 onUpdateTelemetry={handleUpdateTelemetry}
+                onOpenControls={() => setControlsOpen(true)}
               />
             </div>
           ) : null}
@@ -252,6 +267,7 @@ export default function App() {
         open={controlsOpen}
         status={status}
         settings={settings}
+        skills={skills}
         systemPrompt={activeThread.system_prompt}
         onChangeSettings={handleChangeSettings}
         onChangeSystemPrompt={(system_prompt) =>

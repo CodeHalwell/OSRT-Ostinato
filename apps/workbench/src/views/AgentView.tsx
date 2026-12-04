@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import {
   ArrowUp,
+  BookOpen,
   Code2,
   FolderOpen,
   RotateCcw,
@@ -32,6 +33,7 @@ interface AgentViewProps {
   status: StatusResponse | null;
   settings: InferenceSettings;
   onUpdateTelemetry: (telemetry: EngineTelemetry) => void;
+  onOpenControls: () => void;
 }
 
 function TurnItem({ turn }: { turn: AgentTurnRecord }) {
@@ -90,7 +92,7 @@ function TurnItem({ turn }: { turn: AgentTurnRecord }) {
   );
 }
 
-export function AgentView({ status, settings, onUpdateTelemetry }: AgentViewProps) {
+export function AgentView({ status, settings, onUpdateTelemetry, onOpenControls }: AgentViewProps) {
   const [presets, setPresets] = useState<SandboxPreset[]>([]);
   const [presetId, setPresetId] = useState('');
   const [session, setSession] = useState<SandboxSessionInfo | null>(null);
@@ -230,6 +232,7 @@ export function AgentView({ status, settings, onUpdateTelemetry }: AgentViewProp
           strict_tool_names: settings.strict_tool_names,
           max_repeat_tool_calls: settings.max_repeat_tool_calls,
           enable_tools: enableTools,
+          skill_ids: settings.active_skill_ids,
         },
         ({ event, data }) => {
           const payload = (data ?? {}) as Record<string, unknown>;
@@ -397,6 +400,24 @@ export function AgentView({ status, settings, onUpdateTelemetry }: AgentViewProp
             >
               <RotateCcw className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Reset chat</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenControls}
+              title="Manage attached local skills in Controls"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                settings.active_skill_ids.length > 0
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]'
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">
+                {settings.active_skill_ids.length > 0
+                  ? `Skills (${settings.active_skill_ids.length})`
+                  : 'Skills'}
+              </span>
             </button>
 
             <button

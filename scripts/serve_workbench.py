@@ -65,7 +65,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("", "none", "bf16", "int8", "fp8"),
         help="Optional single-latent KV quantisation",
     )
-    parser.add_argument("--max-len", type=int, default=16_384)
+    parser.add_argument("--max-len", type=int, default=262_144)
     parser.add_argument(
         "--num-loops",
         type=int,

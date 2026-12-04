@@ -186,7 +186,7 @@ export function LabAndEvalsView({
           depths,
           temperature: settings.temperature,
           top_p: settings.top_p,
-          max_tokens: Math.min(settings.max_tokens, 1024),
+          max_tokens: Math.min(settings.max_tokens, 4096),
         },
         ({ event, data }) => {
           const payload = (data ?? {}) as Record<string, unknown>;

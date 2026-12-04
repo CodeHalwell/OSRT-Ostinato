@@ -27,6 +27,8 @@ const CONTEXT_OPTIONS = [
   { label: '16K', value: 16384 },
   { label: '32K', value: 32768 },
   { label: '64K', value: 65536 },
+  { label: '128K', value: 131072 },
+  { label: '256K', value: 262144 },
 ];
 
 function normaliseKv(kv: string | undefined): string {
@@ -47,7 +49,7 @@ export function ModelPickerPopover({
   const [ckptId, setCkptId] = useState(defaultCkpt);
   const [quantBits, setQuantBits] = useState(loaded?.quant_bits ?? 0);
   const [kvQuant, setKvQuant] = useState(normaliseKv(loaded?.kv_quant));
-  const [maxLen, setMaxLen] = useState(loaded?.max_len ?? 16384);
+  const [maxLen, setMaxLen] = useState(loaded?.max_len ?? 262144);
   const [submitting, setSubmitting] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -199,7 +201,7 @@ export function ModelPickerPopover({
                 key={opt.label}
                 type="button"
                 onClick={() => setMaxLen(opt.value)}
-                className={`rounded-md px-2 py-1 text-xs font-medium transition-colors ${
+                className={`rounded-md px-1.5 py-1 text-xs font-medium transition-colors ${
                   maxLen === opt.value
                     ? 'bg-[var(--bg-surface-hover)] text-[var(--text-primary)]'
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'

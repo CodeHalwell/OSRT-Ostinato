@@ -68,6 +68,19 @@ export interface LoadModelRequest {
   max_repeat_tool_calls: number;
 }
 
+export interface SkillSummary {
+  id: string;
+  name: string;
+  description: string;
+  source: string;
+  chars: number;
+  approx_tokens: number;
+}
+
+export interface SkillDetail extends SkillSummary {
+  content: string;
+}
+
 export interface InferenceSettings {
   num_loops: number;
   temperature: number;
@@ -75,6 +88,7 @@ export interface InferenceSettings {
   max_tokens: number;
   strict_tool_names: boolean;
   max_repeat_tool_calls: number;
+  active_skill_ids: string[];
 }
 
 export interface ToolCallPayload {
