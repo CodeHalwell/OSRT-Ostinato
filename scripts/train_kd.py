@@ -877,12 +877,14 @@ def main(argv: list[str] | None = None) -> None:
             _save_ckpt(ck_path, step_num, weights_only=False)
             print(f"[kd] saved {ck_path.name}", flush=True)
             if sync is not None and args.hf_repo:
-                sync.push_latest(
+                ok = sync.flush(
                     args.hf_repo,
                     str(out_dir),
                     "osrt_kd",
                     keep_remote=args.keep_remote,
                 )
+                if not ok:
+                    print(f"[kd] WARNING: HF flush returned False for {ck_path.name}", flush=True)
 
     if stop_step >= args.steps:
         final_path = out_dir / "osrt_kd_final.pt"
@@ -899,6 +901,10 @@ def main(argv: list[str] | None = None) -> None:
             )
             print(f"[kd] pushed {args.hf_repo}/osrt_kd_final.pt", flush=True)
 
+    if hasattr(know_it, "close"):
+        know_it.close()
+    if hasattr(replay_it, "close"):
+        replay_it.close()
     if wb is not None:
         wb.finish()
 
