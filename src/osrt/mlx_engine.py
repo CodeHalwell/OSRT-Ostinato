@@ -64,6 +64,13 @@ def _get_metal_latent_decode_kernel(
       - When `num_splits > 1`, outputs partial `(bar_c_part, m_part, l_part)` for
         an exact log-sum-exp Split-K reduction across splits.
     """
+    if head_dim <= 0 or head_dim > 256 or head_dim % 2 != 0:
+        raise ValueError(f"head_dim must be even and in [2, 256], got {head_dim}")
+    if kv_heads <= 0 or kv_dim != kv_heads * head_dim:
+        raise ValueError(f"kv_dim={kv_dim} must equal kv_heads*head_dim ({kv_heads}*{head_dim})")
+    if group_size <= 0 or num_splits <= 0:
+        raise ValueError(f"group_size and num_splits must be >= 1, got {group_size}, {num_splits}")
+
     key = (kv_dim, kv_heads, head_dim, group_size, int8_cache, num_splits)
     if key in _METAL_LATENT_DECODE_CACHE:
         return _METAL_LATENT_DECODE_CACHE[key]
@@ -72,9 +79,9 @@ def _get_metal_latent_decode_kernel(
     tg_size = 256 if kv_dim >= 256 else max(64, 1 << (kv_dim - 1).bit_length())
     elems = (kv_dim + tg_size - 1) // tg_size
     c_load_expr = (
-        "(float(c_buf[c_base + d]) * c_sc)" if int8_cache else "float(c_buf[c_base + d])"
+        "(float(c_buf[c_base + long(d)]) * c_sc)" if int8_cache else "float(c_buf[c_base + long(d)])"
     )
-    scale_read = "float c_sc = float(c_scale[b * max_len + pos]);" if int8_cache else ""
+    scale_read = "float c_sc = float(c_scale[long(b) * long(max_len) + long(pos)]);" if int8_cache else ""
 
     header = f"""
     constant constexpr int KV_DIM = {kv_dim};
@@ -91,11 +98,11 @@ def _get_metal_latent_decode_kernel(
         """
     for (int g = 0; g < GROUP_SIZE; ++g) {
         float inv_l = (l_val[g] > 0.0f) ? (1.0f / l_val[g]) : 0.0f;
-        int out_base = ((b * KV_HEADS + h_kv) * GROUP_SIZE + g) * KV_DIM;
+        long out_base = (long(b * KV_HEADS + h_kv) * long(GROUP_SIZE) + long(g)) * long(KV_DIM);
         for (int e = 0; e < ELEMS; ++e) {
             int d = int(tid) + e * TG_SIZE;
             if (d < KV_DIM) {
-                bar_c[out_base + d] = T(acc[g][e] * inv_l);
+                bar_c[out_base + long(d)] = T(acc[g][e] * inv_l);
             }
         }
     }
@@ -104,12 +111,12 @@ def _get_metal_latent_decode_kernel(
         else """
     for (int g = 0; g < GROUP_SIZE; ++g) {
         float inv_l = (l_val[g] > 0.0f) ? (1.0f / l_val[g]) : 0.0f;
-        int slot = (((b * KV_HEADS + h_kv) * NUM_SPLITS + split_id) * GROUP_SIZE + g);
-        int out_base = slot * KV_DIM;
+        long slot = ((long(b * KV_HEADS + h_kv) * long(NUM_SPLITS) + long(split_id)) * long(GROUP_SIZE) + long(g));
+        long out_base = slot * long(KV_DIM);
         for (int e = 0; e < ELEMS; ++e) {
             int d = int(tid) + e * TG_SIZE;
             if (d < KV_DIM) {
-                bar_c[out_base + d] = T(acc[g][e] * inv_l);
+                bar_c[out_base + long(d)] = acc[g][e] * inv_l;
             }
         }
         if (tid == 0) {
@@ -128,9 +135,9 @@ def _get_metal_latent_decode_kernel(
     int b = int(bh / uint(KV_HEADS));
     int h_kv = int(bh % uint(KV_HEADS));
 
-    int cur_len = meta[0];
-    int start_pos = meta[1];
-    int max_len = meta[2];
+    int max_len = max(0, meta[2]);
+    int cur_len = min(meta[0], max_len);
+    int start_pos = max(0, min(meta[1], cur_len));
     float attn_scale = params[0];
     float rms_eps = params[1];
 
@@ -146,9 +153,9 @@ def _get_metal_latent_decode_kernel(
     threadgroup float tg_red[GROUP_SIZE * 8];
 
     // Load Q for this (b, h_kv) and norm_k weight once into threadgroup SRAM
-    int q_base = (b * KV_HEADS + h_kv) * GROUP_SIZE * HEAD_DIM;
+    long q_base = long(b * KV_HEADS + h_kv) * long(GROUP_SIZE * HEAD_DIM);
     for (int i = int(tid); i < GROUP_SIZE * HEAD_DIM; i += TG_SIZE) {{
-        tg_q[i] = float(q_rot[q_base + i]);
+        tg_q[i] = float(q_rot[q_base + long(i)]);
     }}
     if (int(tid) < HEAD_DIM) {{
         tg_nk[tid] = float(nk_w[tid]);
@@ -159,7 +166,7 @@ def _get_metal_latent_decode_kernel(
     float l_val[GROUP_SIZE];
     float acc[GROUP_SIZE][ELEMS];
     for (int g = 0; g < GROUP_SIZE; ++g) {{
-        m_val[g] = -1e30f;
+        m_val[g] = -INFINITY;
         l_val[g] = 0.0f;
         for (int e = 0; e < ELEMS; ++e) {{
             acc[g][e] = 0.0f;
@@ -168,7 +175,7 @@ def _get_metal_latent_decode_kernel(
 
     int k_offset = h_kv * HEAD_DIM;
     for (int pos = p_start; pos < p_end; ++pos) {{
-        int c_base = (b * max_len + pos) * KV_DIM;
+        long c_base = (long(b) * long(max_len) + long(pos)) * long(KV_DIM);
         {scale_read}
         float c_reg[ELEMS];
         for (int e = 0; e < ELEMS; ++e) {{
@@ -203,12 +210,12 @@ def _get_metal_latent_decode_kernel(
             float inv_rms = metal::rsqrt(sq_tot / float(HEAD_DIM) + rms_eps);
             float k_rot = 0.0f;
             if (int(tid) < HEAD_DIM) {{
-                int rope_base = pos * HEAD_DIM;
+                long rope_base = long(pos) * long(HEAD_DIM);
                 float kn = tg_k[tid] * inv_rms * tg_nk[tid];
                 int mate = (int(tid) < HALF_D) ? (int(tid) + HALF_D) : (int(tid) - HALF_D);
                 float kn_mate = tg_k[mate] * inv_rms * tg_nk[mate];
-                float c_r = float(rope_cos[rope_base + tid]);
-                float s_r = float(rope_sin[rope_base + tid]);
+                float c_r = float(rope_cos[rope_base + long(tid)]);
+                float s_r = float(rope_sin[rope_base + long(tid)]);
                 k_rot = (int(tid) < HALF_D)
                     ? (kn * c_r - kn_mate * s_r)
                     : (kn * c_r + kn_mate * s_r);
@@ -276,6 +283,14 @@ def metal_single_latent_decode(
     """Invoke fused Metal single-latent KDV Flash-Decoding for `S=1`."""
     B, kv_heads, group_size, head_dim = q_rot.shape
     max_len, kv_dim = c_buf.shape[1], c_buf.shape[2]
+    if c_buf.shape[0] != B:
+        raise ValueError(f"Batch mismatch: q_rot B={B} vs c_buf B={c_buf.shape[0]}")
+    if not (0 <= start_pos <= cur_len <= max_len):
+        raise ValueError(f"Invalid bounds: start_pos={start_pos}, cur_len={cur_len}, max_len={max_len}")
+    if cur_len > rope_cos.shape[0] or cur_len > rope_sin.shape[0]:
+        raise ValueError(f"RoPE table too short ({rope_cos.shape[0]}) for cur_len={cur_len}")
+    if c_scale is not None and (c_scale.shape[0] != B or c_scale.shape[1] != max_len):
+        raise ValueError(f"c_scale shape {tuple(c_scale.shape)} mismatches (B={B}, max_len={max_len})")
     int8_cache = c_scale is not None
     eff_len = max(1, cur_len - start_pos)
     if eff_len >= 2048:
@@ -326,9 +341,9 @@ def metal_single_latent_decode(
             (B, kv_heads, num_splits, group_size),
             (B, kv_heads, num_splits, group_size),
         ],
-        output_dtypes=[q_rot.dtype, mx.float32, mx.float32],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
-    bar_c = _splitk_reduce(bar_part, m_part, l_part)
+    bar_c = _splitk_reduce(bar_part, m_part, l_part).astype(q_rot.dtype)
     return bar_c
 
 
@@ -337,9 +352,12 @@ def metal_single_latent_decode(
 class StaticLatentMLXCache:
     """Single-latent KDV cache (`c_kv` only, 50% RAM; optional INT8 = 75% savings).
 
-    Pre-allocates dynamically grown chunks (`step_alloc=256`) so short prompts
-    stay tiny while long prompts up to 256K never copy O(L^2).
+    Pre-allocates dynamically grown chunks (`step_alloc=256`, capped growth
+    step `max_grow_step=4096`) so short prompts stay tiny while long prompts
+    up to 256K never double 32K->64K or copy O(L^2).
     """
+
+    MAX_GROW_STEP = 4096
 
     def __init__(
         self,
@@ -350,6 +368,7 @@ class StaticLatentMLXCache:
         dtype: mx.Dtype = mx.bfloat16,
         kv_quant: str | None = None,
         step_alloc: int = 256,
+        max_grow_step: int = MAX_GROW_STEP,
     ) -> None:
         if kv_quant not in (None, "int8"):
             raise ValueError(f"Unsupported MLX kv_quant={kv_quant!r}; use None or 'int8'")
@@ -359,39 +378,88 @@ class StaticLatentMLXCache:
         self.dtype = dtype
         self.kv_quant = kv_quant
         self.step_alloc = step_alloc
+        self.max_grow_step = max(step_alloc, int(max_grow_step))
         self.offset = 0
         self.capacity = 0
         self.c: list[mx.array | None] = [None] * num_layers
         self.c_scale: list[mx.array | None] = [None] * num_layers
 
-    def _ensure_capacity(self, layer_idx: int, needed: int) -> None:
+    def _round_cap(self, target: int) -> int:
+        return ((max(1, target) + self.step_alloc - 1) // self.step_alloc) * self.step_alloc
+
+    def _reallocate_layer(self, layer_idx: int, new_cap: int, *, eval_now: bool) -> None:
+        buf = self.c[layer_idx]
+        copy_len = min(buf.shape[1], self.offset, new_cap) if buf is not None else 0
+        if self.kv_quant == "int8":
+            new_c = mx.zeros((self.batch_size, new_cap, self.kv_dim), dtype=mx.int8)
+            new_s = mx.ones((self.batch_size, new_cap), dtype=mx.float16)
+            if buf is not None and copy_len > 0:
+                new_c[:, :copy_len, :] = buf[:, :copy_len, :]
+                s_old = self.c_scale[layer_idx]
+                assert s_old is not None
+                new_s[:, :copy_len] = s_old[:, :copy_len]
+            self.c[layer_idx] = new_c
+            self.c_scale[layer_idx] = new_s
+            del buf
+            if eval_now:
+                mx.eval(new_c, new_s)
+        else:
+            new_c = mx.zeros((self.batch_size, new_cap, self.kv_dim), dtype=self.dtype)
+            if buf is not None and copy_len > 0:
+                new_c[:, :copy_len, :] = buf[:, :copy_len, :]
+            self.c[layer_idx] = new_c
+            del buf
+            if eval_now:
+                mx.eval(new_c)
+
+    def _ensure_capacity(
+        self,
+        layer_idx: int,
+        needed: int,
+        *,
+        exact: bool = False,
+        eval_now: bool = False,
+    ) -> None:
         buf = self.c[layer_idx]
         if buf is not None and buf.shape[1] >= needed:
             return
         cur_cap = buf.shape[1] if buf is not None else 0
-        target = max(needed, cur_cap * 2) if cur_cap > 0 else needed
-        new_cap = ((target + self.step_alloc - 1) // self.step_alloc) * self.step_alloc
-        if self.kv_quant == "int8":
-            new_c = mx.zeros((self.batch_size, new_cap, self.kv_dim), dtype=mx.int8)
-            new_s = mx.ones((self.batch_size, new_cap), dtype=mx.float16)
-            if buf is not None:
-                old_len = buf.shape[1]
-                new_c[:, :old_len, :] = buf
-                assert self.c_scale[layer_idx] is not None
-                new_s[:, :old_len] = self.c_scale[layer_idx]
-            self.c[layer_idx] = new_c
-            self.c_scale[layer_idx] = new_s
+        if cur_cap == 0:
+            target = needed
+        elif exact:
+            # Small bounded cushion on multi-turn growth avoids per-turn realloc without doubling 32K->64K
+            target = max(needed, cur_cap + min(cur_cap, self.max_grow_step // 2))
         else:
-            new_c = mx.zeros((self.batch_size, new_cap, self.kv_dim), dtype=self.dtype)
-            if buf is not None:
-                new_c[:, : buf.shape[1], :] = buf
-            self.c[layer_idx] = new_c
+            target = max(needed, cur_cap + min(cur_cap, self.max_grow_step))
+        new_cap = self._round_cap(target)
+        self._reallocate_layer(layer_idx, new_cap, eval_now=eval_now)
         self.capacity = max(self.capacity, new_cap)
 
     def reserve(self, needed: int) -> None:
-        """Pre-allocate exact latent cache capacity once to avoid chunk-by-chunk Metal reallocs."""
+        """Pre-allocate latent cache capacity layer-by-layer so old Metal buffers free immediately."""
+        had_existing = self.capacity > 0
+        prev_cap = self.capacity
         for layer_idx in range(self.num_layers):
-            self._ensure_capacity(layer_idx, needed)
+            self._ensure_capacity(layer_idx, needed, exact=True, eval_now=True)
+        if had_existing and self.capacity > prev_cap and self.capacity >= 2048:
+            if hasattr(mx, "synchronize"):
+                mx.synchronize()
+            if hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+
+    def shrink_if_oversized(self, needed: int, *, min_cap: int = 4096) -> None:
+        """Release excess Metal RAM when a short request reuses a huge prefix cache."""
+        target = self._round_cap(max(needed, self.offset))
+        if self.capacity <= max(min_cap, target * 2):
+            return
+        for layer_idx in range(self.num_layers):
+            if self.c[layer_idx] is not None and self.c[layer_idx].shape[1] > target:
+                self._reallocate_layer(layer_idx, target, eval_now=True)
+        self.capacity = target
+        if hasattr(mx, "synchronize"):
+            mx.synchronize()
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
 
     def update(self, layer_idx: int, c_new: mx.array) -> tuple[mx.array, mx.array | None, int]:
         """Append `c_new` `(B, S, kv_dim)` at `self.offset` and return full storage buffer."""
@@ -459,11 +527,14 @@ def _rms_norm(x: mx.array, weight: mx.array, eps: float) -> mx.array:
 
 @mx.compile
 def _splitk_reduce(bar_part: mx.array, m_part: mx.array, l_part: mx.array) -> mx.array:
-    m_max = mx.max(m_part, axis=2, keepdims=True)
-    w = mx.where(l_part > 0.0, l_part * mx.exp(m_part - m_max), 0.0)
-    w_sum = mx.maximum(mx.sum(w, axis=2, keepdims=True), 1e-12)
+    valid = l_part > 0.0
+    m_masked = mx.where(valid, m_part, -mx.inf)
+    m_max = mx.max(m_masked, axis=2, keepdims=True)
+    m_safe = mx.where(mx.isfinite(m_max), m_max, 0.0)
+    w = mx.where(valid, l_part * mx.exp(m_masked - m_safe), 0.0)
+    w_sum = mx.maximum(mx.sum(w, axis=2, keepdims=True), 1e-30)
     weights = (w / w_sum)[..., None]
-    return mx.sum(bar_part.astype(mx.float32) * weights, axis=2).astype(bar_part.dtype)
+    return mx.sum(bar_part.astype(mx.float32) * weights, axis=2)
 
 
 @mx.compile
@@ -886,6 +957,8 @@ class OSRTMLXEngine:
         self._prefix_tokens: list[int] = []
         self._prefix_cache: StaticLatentMLXCache | None = None
         self._prefix_key: tuple[int, str | None] | None = None
+        if hasattr(mx, "set_cache_limit"):
+            mx.set_cache_limit(2 * 1024 * 1024 * 1024)
 
     @classmethod
     def from_torch_state_dict(
@@ -901,12 +974,22 @@ class OSRTMLXEngine:
         """Convert an in-memory PyTorch OSRT state_dict directly to MLX arrays."""
         import torch
 
+        if getattr(cfg, "use_hra", False):
+            raise ValueError("OSRTMLXEngine does not yet support use_hra=True; merge HRA adapters first.")
+        if getattr(cfg, "attention_sink", False):
+            raise ValueError("OSRTMLXEngine does not yet support attention_sink=True.")
+
+        clean_sd = {
+            (k[10:] if k.startswith("_orig_mod.") else k): v
+            for k, v in state_dict.items()
+        }
+
         # PyTorch nn.RMSNorm(eps=None) under amp autocast runs in fp32 (eps ~ 1e-7..1e-6);
         # using finfo(bfloat16).eps (= 0.0078) severely distorts 18 recursive norms!
         rms_eps = 1e-6
 
         def _t(key: str, target_dtype: mx.Dtype = dtype) -> mx.array:
-            ten = state_dict[key].detach().cpu()
+            ten = clean_sd[key].detach().cpu()
             if ten.dtype == torch.bfloat16:
                 arr = mx.array(ten.float().numpy()).astype(target_dtype)
             else:
@@ -914,17 +997,17 @@ class OSRTMLXEngine:
             return arr
 
         def _t_opt(key: str, target_dtype: mx.Dtype = dtype) -> mx.array | None:
-            return _t(key, target_dtype) if key in state_dict and state_dict[key] is not None else None
+            return _t(key, target_dtype) if key in clean_sd and clean_sd[key] is not None else None
 
-        prefix = "model." if "model.embedding.weight" in state_dict else ""
+        prefix = "model." if "model.embedding.weight" in clean_sd else ""
         emb_w = _t(f"{prefix}embedding.weight")
         norm_loop_w = _t(f"{prefix}norm_loop.weight")
         norm_out_w = _t(f"{prefix}norm_out.weight")
 
         max_pos = int(max_rope_len or min(cfg.max_position_embeddings, 65_536))
-        if f"{prefix}rope_cos" in state_dict and state_dict[f"{prefix}rope_cos"].shape[1] >= max_pos:
-            rc = state_dict[f"{prefix}rope_cos"][0, :max_pos, 0, :].float().cpu().numpy()
-            rs = state_dict[f"{prefix}rope_sin"][0, :max_pos, 0, :].float().cpu().numpy()
+        if f"{prefix}rope_cos" in clean_sd and clean_sd[f"{prefix}rope_cos"].shape[1] >= max_pos:
+            rc = clean_sd[f"{prefix}rope_cos"][0, :max_pos, 0, :].float().cpu().numpy()
+            rs = clean_sd[f"{prefix}rope_sin"][0, :max_pos, 0, :].float().cpu().numpy()
             rope_cos = mx.array(rc, dtype=mx.float32)
             rope_sin = mx.array(rs, dtype=mx.float32)
         else:
@@ -1086,6 +1169,57 @@ class OSRTMLXEngine:
             return mx.take_along_axis(order, idx[:, None], axis=-1)[:, 0]
         return mx.random.categorical(scaled)
 
+    def _claim_prefix_cache(
+        self,
+        prompt_ids: list[int],
+        *,
+        eff_loops: int,
+        kv_quant: str | None,
+        target_cap: int,
+    ) -> tuple[StaticLatentMLXCache, list[int], int]:
+        """Claim matching prefix cache (detaching immediately) or free old cache before allocating."""
+        cache_key = (eff_loops, kv_quant)
+        prev_cache = self._prefix_cache
+        prev_tokens = self._prefix_tokens
+        prev_key = self._prefix_key
+        # Detach immediately so an interrupted prefill or concurrent stream never sees mutated state
+        self._prefix_cache = None
+        self._prefix_tokens = []
+        self._prefix_key = None
+
+        common = 0
+        if (
+            prev_cache is not None
+            and prev_key == cache_key
+            and prev_cache.offset == len(prev_tokens)
+            and len(prompt_ids) > 1
+        ):
+            lim = min(len(prev_tokens), len(prompt_ids) - 1)
+            while common < lim and prev_tokens[common] == prompt_ids[common]:
+                common += 1
+
+        if common > 0 and prev_cache is not None:
+            prev_cache.offset = common
+            prev_cache.shrink_if_oversized(target_cap)
+            return prev_cache, prev_tokens[:common], common
+
+        was_large = prev_cache is not None and prev_cache.capacity >= 2048
+        del prev_cache
+        if was_large:
+            if hasattr(mx, "synchronize"):
+                mx.synchronize()
+            if hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+        return self.make_cache(batch_size=1, num_loops=eff_loops, kv_quant=kv_quant), [], 0
+
+    @staticmethod
+    def _eval_cache(cache: StaticLatentMLXCache, *extra: mx.array) -> None:
+        arrays: list[mx.array] = list(extra)
+        arrays.extend(c for c in cache.c if c is not None)
+        arrays.extend(s for s in cache.c_scale if s is not None)
+        if arrays:
+            mx.eval(*arrays)
+
     def generate_stream(
         self,
         prompt_ids: list[int],
@@ -1101,54 +1235,46 @@ class OSRTMLXEngine:
         """Stream generated token IDs asynchronously using Apple Silicon single-latent KDV."""
         import time
 
-        stops = stop_ids or {int(self.cfg.eos_token_id)}
+        if not prompt_ids:
+            raise ValueError("prompt_ids must be non-empty")
+
+        stops = stop_ids if stop_ids is not None else {int(self.cfg.eos_token_id)}
         eff_loops = int(num_loops or self.cfg.recursive_loops)
         cache_key = (eff_loops, kv_quant)
-
-        # Exact-prefix single-latent KV reuse (turns 2..N in pi skip the 37K+ system prompt!)
-        common = 0
-        if (
-            self._prefix_cache is not None
-            and self._prefix_key == cache_key
-            and self._prefix_cache.offset == len(self._prefix_tokens)
-            and len(prompt_ids) > 1
-        ):
-            lim = min(len(self._prefix_tokens), len(prompt_ids) - 1)
-            while common < lim and self._prefix_tokens[common] == prompt_ids[common]:
-                common += 1
-
-        if common > 0 and self._prefix_cache is not None:
-            cache = self._prefix_cache
-            cache.offset = common
-            cached_tokens = self._prefix_tokens[:common]
-        else:
-            cache = self.make_cache(batch_size=1, num_loops=eff_loops, kv_quant=kv_quant)
-            cached_tokens = []
+        target_cap = len(prompt_ids) + min(max(max_new_tokens, 0), 512)
+        cache, cached_tokens, common = self._claim_prefix_cache(
+            prompt_ids, eff_loops=eff_loops, kv_quant=kv_quant, target_cap=target_cap,
+        )
 
         t0 = time.perf_counter()
-        # Reserve full prompt + decode headroom once (prevents O(L^2) Metal realloc buckets)
-        # and chunk at 512 tokens to bound peak MoE/SDPA activation memory on macOS.
-        cache.reserve(len(prompt_ids) + min(max_new_tokens, 512))
-        chunk_sz = 512
-        logits = None
-        suffix = prompt_ids[common:]
-        for start in range(0, len(suffix), chunk_sz):
-            sub = suffix[start : start + chunk_sz]
-            p_arr = mx.array([sub], dtype=mx.int32)
-            logits = self.step(p_arr, cache, num_loops=eff_loops)
-            cached_tokens.extend(sub)
-            mx.eval(logits, *[c for c in cache.c if c is not None])
-            if len(suffix) >= 2048 and hasattr(mx, "clear_cache"):
-                mx.clear_cache()
-        assert logits is not None
-        next_tok = self._sample(logits, temperature=temperature, top_p=top_p)
-        mx.eval(next_tok)
-        t_prefill = time.perf_counter() - t0
-
-        t_dec0 = time.perf_counter()
+        t_prefill = 0.0
+        t_dec0: float | None = None
         gen_count = 0
         pending_async = False
+        prefill_ok = False
+        next_tok: mx.array | None = None
         try:
+            # Reserve full prompt + decode headroom once and chunk at 512 tokens to bound peak RAM.
+            cache.reserve(target_cap)
+            chunk_sz = 512
+            logits = None
+            suffix = prompt_ids[common:]
+            clear_each_chunk = len(prompt_ids) >= 2048 and hasattr(mx, "clear_cache")
+            for start in range(0, len(suffix), chunk_sz):
+                sub = suffix[start : start + chunk_sz]
+                p_arr = mx.array([sub], dtype=mx.int32)
+                logits = self.step(p_arr, cache, num_loops=eff_loops)
+                cached_tokens.extend(sub)
+                self._eval_cache(cache, logits)
+                if clear_each_chunk:
+                    mx.clear_cache()
+            assert logits is not None
+            next_tok = self._sample(logits, temperature=temperature, top_p=top_p)
+            mx.eval(next_tok)
+            prefill_ok = True
+            t_prefill = time.perf_counter() - t0
+
+            t_dec0 = time.perf_counter()
             for step_i in range(max_new_tokens):
                 tok_val = int(next_tok[0].item())
                 pending_async = False
@@ -1165,22 +1291,16 @@ class OSRTMLXEngine:
                     pending_async = True
                 yield tok_val
         finally:
-            if pending_async:
-                mx.eval(next_tok)
-            if cache.offset == len(cached_tokens):
+            if pending_async and next_tok is not None:
+                self._eval_cache(cache, next_tok)
+            if prefill_ok and cache.offset == len(cached_tokens):
                 self._prefix_cache = cache
                 self._prefix_tokens = cached_tokens
                 self._prefix_key = cache_key
-            else:
-                self._prefix_cache = None
-                self._prefix_tokens = []
-                self._prefix_key = None
-
-        t_dec = time.perf_counter() - t_dec0
-        if stats_out is not None:
-            stats_out["stats"] = MLXGenerationStats(
-                prompt_tokens=len(prompt_ids),
-                generated_tokens=gen_count,
-                prefill_s=t_prefill,
-                decode_s=t_dec,
-            )
+            if stats_out is not None and t_dec0 is not None:
+                stats_out["stats"] = MLXGenerationStats(
+                    prompt_tokens=len(prompt_ids),
+                    generated_tokens=gen_count,
+                    prefill_s=t_prefill,
+                    decode_s=time.perf_counter() - t_dec0,
+                )
