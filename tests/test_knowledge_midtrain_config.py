@@ -4,12 +4,24 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import torch
+import torch.nn as nn
 
-from osrt.data import FORMAT_FN_PRETRAIN
-from osrt.train import _training_recipe_metadata, assert_no_resume_drift
-from osrt.train_config import KnowledgeMidtrainConfig, MidtrainV5Config
+from osrt import train as train_mod
+from osrt.data import FORMAT_FN_PRETRAIN, DataSourceDead
+from osrt.train import (
+    _EVAL_SUITE_BATCH_CACHE,
+    _STRICT_TRAIN_RECIPE_KEYS,
+    _format_eval_summary,
+    _run_configured_eval,
+    _training_recipe_metadata,
+    assert_no_resume_drift,
+    run_eval_suites,
+)
+from osrt.train_config import KnowledgeMidtrainConfig, MidtrainV5Config, PretrainConfig
 from osrt.train_main import (
     CONFIGS,
     PRETRAIN_V5_FAMILY,
@@ -231,6 +243,7 @@ def test_rtx3090_grad_ckpt_and_exact_micro_batch_size_one(ckpt_flag: str) -> Non
     assert cfg.gradient_checkpointing is True
     assert cfg.eval_batch_size == 1
     assert cfg.eval_steps == 120
+    assert cfg.eval_suite_steps == 48
 
 
 @pytest.mark.parametrize(("micro_bs", "expected_ga", "expected_eval_bs"), [
@@ -243,6 +256,7 @@ def test_micro_batch_size_divisors_preserve_tokens_and_eval_budget(
 ) -> None:
     cfg = KnowledgeMidtrainConfig()
     orig_eval_seqs = cfg.eval_batch_size * cfg.eval_steps
+    orig_suite_seqs = cfg.eval_batch_size * cfg.eval_suite_steps
     apply_micro_batch_size(cfg, micro_bs)
     ph = cfg.phases["knowledge_midtrain"]
     assert ph["batch_size"] == micro_bs
@@ -250,6 +264,7 @@ def test_micro_batch_size_divisors_preserve_tokens_and_eval_budget(
     assert ph["batch_size"] * ph["grad_accum_steps"] * ph["seq_len"] == 270_336
     assert cfg.eval_batch_size == expected_eval_bs
     assert cfg.eval_batch_size * cfg.eval_steps == orig_eval_seqs
+    assert cfg.eval_batch_size * cfg.eval_suite_steps == orig_suite_seqs
 
 
 @pytest.mark.parametrize("bad_micro_bs", [0, -1, 4, 5, 7, 12])
@@ -308,3 +323,322 @@ def test_rtx3090_and_colab_g4_resume_handoff_is_drift_free(
     drifted.phases["knowledge_midtrain"]["grad_accum_steps"] = 65
     with pytest.raises(RuntimeError, match="phase_plan"):
         assert_no_resume_drift(ckpt_3090, train_cfg=drifted, tokenizer_name=tok_dir)
+
+
+_BANNED_BENCHMARKS = (
+    "gsm8k",
+    "hendrycks",
+    "competition_math",
+    "math-500",
+    "aime",
+    "humaneval",
+    "mbpp",
+    "mmlu",
+    "arc_challenge",
+    "arc_easy",
+    "ai2_arc",
+    "gpqa",
+    "hellaswag",
+    "winogrande",
+    "piqa",
+    "ifeval",
+)
+
+
+def _source_identity(entry: dict) -> tuple:
+    return (
+        entry["hf_id"],
+        entry.get("hf_config"),
+        entry.get("split", "train"),
+        json.dumps(entry.get("data_files"), sort_keys=True),
+        json.dumps(entry.get("jsonl_files"), sort_keys=True),
+    )
+
+
+def test_knowledge_eval_suites_pillars_weights_disjoint_and_uncontaminated() -> None:
+    assert PretrainConfig().eval_suites == {}
+    assert MidtrainV5Config().eval_suites == {}
+
+    cfg = KnowledgeMidtrainConfig()
+    cfg.validate()
+    assert cfg.eval_suite_steps == 8
+    assert cfg.eval_on_resume is False
+    assert set(cfg.eval_suites) == {"math", "code", "science", "uk_regulated"}
+
+    train_identities = {
+        _source_identity(d)
+        for d in cfg.phases["knowledge_midtrain"]["datasets"]
+    }
+    seen_eval_names: set[str] = set()
+    for pillar, datasets in cfg.eval_suites.items():
+        assert datasets, pillar
+        wsum = sum(d["weight"] for d in datasets)
+        assert abs(wsum - 1.0) < 1e-9, pillar
+        for d in datasets:
+            name = d["name"]
+            assert name not in seen_eval_names, name
+            seen_eval_names.add(name)
+            fmt = d.get("format")
+            assert fmt is None or fmt in FORMAT_FN_PRETRAIN, name
+            assert _source_identity(d) not in train_identities, (pillar, name)
+            haystack = " ".join(
+                str(d.get(k, "")).lower()
+                for k in ("name", "hf_id", "hf_config", "split", "data_files")
+            )
+            for banned in _BANNED_BENCHMARKS:
+                assert banned not in haystack, (pillar, name, banned)
+
+
+def test_eval_suite_fields_cause_zero_resume_drift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OSRT_ALLOW_RECIPE_DRIFT", raising=False)
+    for field in ("eval_suites", "eval_suite_steps", "eval_on_resume"):
+        assert field not in _STRICT_TRAIN_RECIPE_KEYS
+
+    tok_dir = str(ROOT / "tokenizer")
+    pre_eval_cfg = KnowledgeMidtrainConfig(eval_suites={}, eval_on_resume=False)
+    pre_ckpt = {
+        "training_recipe": _training_recipe_metadata(pre_eval_cfg, tok_dir),
+    }
+    resumed_cfg = KnowledgeMidtrainConfig(eval_on_resume=True)
+    assert (
+        _training_recipe_metadata(resumed_cfg, tok_dir)
+        == pre_ckpt["training_recipe"]
+    )
+    assert_no_resume_drift(pre_ckpt, train_cfg=resumed_cfg, tokenizer_name=tok_dir)
+
+
+class _ConstantLossModel(nn.Module):
+    """Tiny CPU model returning a deterministic loss per batch token value."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dummy = nn.Parameter(torch.zeros(1))
+
+    def forward(self, input_ids: torch.Tensor, labels: torch.Tensor):
+        assert not self.training
+        val = input_ids.float().mean()
+        return SimpleNamespace(loss=val)
+
+
+def test_run_eval_suites_caching_metrics_and_failure_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _EVAL_SUITE_BATCH_CACHE.clear()
+    suites = {
+        "math": [{"name": "m1", "hf_id": "fake/math", "weight": 1.0}],
+        "code": [{"name": "c1", "hf_id": "fake/code", "weight": 1.0}],
+        "science": [{"name": "s1", "hf_id": "fake/science", "weight": 1.0}],
+        "uk_regulated": [{"name": "u1", "hf_id": "fake/uk", "weight": 1.0}],
+    }
+    pillar_values = {
+        "fake/math": 1.5,
+        "fake/code": 2.0,
+        "fake/science": 2.5,
+        "fake/uk": 3.0,
+    }
+    loader_calls: dict[str, int] = {}
+    code_should_fail = {"flag": True}
+
+    def fake_make_loader(dataset_configs, seq_len, tokenizer_name, batch_size, **_kw):
+        hf_id = dataset_configs[0]["hf_id"]
+        loader_calls[hf_id] = loader_calls.get(hf_id, 0) + 1
+        if hf_id == "fake/code" and code_should_fail["flag"]:
+            def _dead():
+                raise DataSourceDead(["c1"])
+                yield  # pragma: no cover
+
+            return _dead()
+        val = pillar_values[hf_id]
+        batch = (
+            torch.full((batch_size, seq_len), val, dtype=torch.float32),
+            torch.ones((batch_size, seq_len), dtype=torch.long),
+        )
+        return iter([batch, batch])
+
+    monkeypatch.setattr(train_mod, "make_loader", fake_make_loader)
+    model = _ConstantLossModel().train()
+    device = torch.device("cpu")
+
+    first = run_eval_suites(
+        model, "tok-test", suites, seq_len=8, batch_size=2, eval_steps=2,
+        device=device, general_loss=4.0,
+    )
+    assert model.training is True
+    assert "eval suite 'code' unavailable" in capsys.readouterr().out
+    assert first["eval/general"] == pytest.approx(4.0)
+    assert first["eval/math"] == pytest.approx(1.5)
+    assert first["eval/science"] == pytest.approx(2.5)
+    assert first["eval/uk_regulated"] == pytest.approx(3.0)
+    assert "eval/code" not in first
+    assert first["eval/macro_loss"] == pytest.approx((4.0 + 1.5 + 2.5 + 3.0) / 4)
+    assert loader_calls == {
+        "fake/math": 1,
+        "fake/code": 1,
+        "fake/science": 1,
+        "fake/uk": 1,
+    }
+
+    code_should_fail["flag"] = False
+    second = run_eval_suites(
+        model, "tok-test", suites, seq_len=8, batch_size=2, eval_steps=2,
+        device=device, general_loss=4.0,
+    )
+    assert loader_calls == {
+        "fake/math": 1,
+        "fake/code": 2,
+        "fake/science": 1,
+        "fake/uk": 1,
+    }
+    for key in (
+        "eval/general",
+        "eval/math",
+        "eval/math_ppl",
+        "eval/code",
+        "eval/code_ppl",
+        "eval/science",
+        "eval/science_ppl",
+        "eval/uk_regulated",
+        "eval/uk_regulated_ppl",
+        "eval/macro_loss",
+        "eval/macro_perplexity",
+    ):
+        assert key in second, key
+    assert second["eval/code"] == pytest.approx(2.0)
+    assert second["eval/macro_loss"] == pytest.approx(
+        (4.0 + 1.5 + 2.0 + 2.5 + 3.0) / 5
+    )
+    _EVAL_SUITE_BATCH_CACHE.clear()
+
+
+def test_eval_on_resume_flag_and_configured_eval_summary(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    args = _parse_args([
+        "--config", "knowledge_midtrain",
+        "--eval-on-resume",
+        "--micro-batch-size", "2",
+    ])
+    assert args.eval_on_resume is True
+    cfg = KnowledgeMidtrainConfig()
+    apply_runtime_overrides(cfg, args)
+    assert cfg.eval_on_resume is True
+    assert cfg.eval_batch_size == 2
+    assert cfg.eval_steps == 60
+    assert cfg.eval_suite_steps == 24
+
+    wandb_logs: list[tuple[dict, int]] = []
+    monkeypatch.setattr(
+        train_mod,
+        "wandb",
+        SimpleNamespace(log=lambda d, step=None: wandb_logs.append((dict(d), step))),
+    )
+    monkeypatch.setattr(
+        train_mod,
+        "run_eval",
+        lambda *_a, **_kw: {
+            "eval/loss": 2.8652,
+            "eval/perplexity": 17.55,
+            "eval/tokens": 491520,
+        },
+    )
+    monkeypatch.setattr(
+        train_mod,
+        "run_eval_suites",
+        lambda *_a, general_loss=None, **_kw: {
+            "eval/general": general_loss,
+            "eval/math": 1.612,
+            "eval/code": 1.488,
+            "eval/science": 2.110,
+            "eval/uk_regulated": 2.541,
+            "eval/macro_loss": (2.8652 + 1.612 + 1.488 + 2.110 + 2.541) / 5,
+            "eval/macro_perplexity": 8.36,
+        },
+    )
+    metrics = _run_configured_eval(
+        _ConstantLossModel(),
+        cfg,
+        "tok",
+        torch.device("cpu"),
+        step=1501,
+        label="resume step 1501",
+        use_wandb=True,
+    )
+    out = capsys.readouterr().out
+    assert "EVAL resume step 1501" in out
+    assert "loss 2.8652 | ppl 17.6" in out
+    assert "gen 2.865 math 1.612 code 1.488 sci 2.110 uk 2.541" in out
+    assert len(wandb_logs) == 1
+    assert wandb_logs[0][1] == 1501
+    assert wandb_logs[0][0]["eval/general"] == pytest.approx(2.8652)
+    assert metrics["eval/macro_loss"] == pytest.approx(
+        (2.8652 + 1.612 + 1.488 + 2.110 + 2.541) / 5
+    )
+
+    plain = _format_eval_summary(
+        "step 500", {"eval/loss": 3.0, "eval/perplexity": 20.1},
+    )
+    assert plain == "  EVAL step 500 | loss 3.0000 | ppl 20.1"
+
+
+def test_configured_eval_isolates_fineweb_failure_and_validates_suites(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = KnowledgeMidtrainConfig()
+    wandb_logs: list[tuple[dict, int]] = []
+    monkeypatch.setattr(
+        train_mod,
+        "wandb",
+        SimpleNamespace(log=lambda d, step=None: wandb_logs.append((dict(d), step))),
+    )
+
+    def dead_eval(*_a, **_kw):
+        raise DataSourceDead(["fineweb-edu-eval"])
+
+    monkeypatch.setattr(train_mod, "run_eval", dead_eval)
+    monkeypatch.setattr(
+        train_mod,
+        "run_eval_suites",
+        lambda *_a, general_loss=None, **_kw: (
+            assert_none(general_loss)
+            or {"eval/math": 1.8, "eval/math_ppl": 6.05, "eval/macro_loss": 1.8}
+        ),
+    )
+
+    def assert_none(x):
+        assert x is None
+
+    res = _run_configured_eval(
+        _ConstantLossModel(),
+        cfg,
+        "tok",
+        torch.device("cpu"),
+        step=500,
+        label="step 500",
+        use_wandb=True,
+    )
+    assert "eval/loss" not in res and "eval/general" not in res
+    assert res["eval/math"] == pytest.approx(1.8)
+    assert wandb_logs[-1] == (res, 500)
+
+    monkeypatch.setattr(train_mod, "run_eval_suites", lambda *_a, **_kw: {})
+    empty = _run_configured_eval(
+        _ConstantLossModel(),
+        cfg,
+        "tok",
+        torch.device("cpu"),
+        step=1000,
+        label="step 1000",
+        use_wandb=True,
+    )
+    assert empty == {}
+    assert wandb_logs[-1] == ({"eval/skipped": 1}, 1000)
+
+    bad_cfg = KnowledgeMidtrainConfig(
+        eval_suites={"math": [{"name": "x", "hf_id": "a/b", "weight": 0.5}]},
+    )
+    with pytest.raises(ValueError, match="weights sum"):
+        bad_cfg.validate()

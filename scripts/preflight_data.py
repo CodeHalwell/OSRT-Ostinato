@@ -71,21 +71,34 @@ def preflight(
 
     tok = AutoTokenizer.from_pretrained("/root/tokenizer")
     token = os.environ.get("HF_TOKEN")
+    cfg = None
     if config_name == "knowledge_midtrain":
-        phases = KnowledgeMidtrainConfig().phases
+        cfg = KnowledgeMidtrainConfig()
+        phases = dict(cfg.phases)
     elif config_name == "midtrain_v5":
-        phases = MidtrainV5Config().phases
+        cfg = MidtrainV5Config()
+        phases = dict(cfg.phases)
     elif config_name == "full_sft":
-        phases = FullSFTConfig().phases
+        cfg = FullSFTConfig()
+        phases = dict(cfg.phases)
     elif config_name == "full_sft_v2":
-        phases = FullSFTV2Config().phases
+        cfg = FullSFTV2Config()
+        phases = dict(cfg.phases)
     elif config_name == "sft_probe" or sft:
         sc = SFTProbeConfig()
         phases = {"sft-probe": {"seq_len": sc.seq_len, "datasets": sc.train_datasets()}}
     elif config_name == "midtrain" or midtrain:
-        phases = MidtrainConfig().phases
+        cfg = MidtrainConfig()
+        phases = dict(cfg.phases)
     else:
-        phases = PretrainConfig().phases
+        cfg = PretrainConfig()
+        phases = dict(cfg.phases)
+    if cfg is not None:
+        for pillar, ds_list in (getattr(cfg, "eval_suites", None) or {}).items():
+            phases[f"eval:{pillar}"] = {
+                "seq_len": getattr(cfg, "eval_seq_len", 4096),
+                "datasets": ds_list,
+            }
     rng = random.Random(0)
     out, bad = [], 0
     for pname, ph in phases.items():

@@ -685,6 +685,277 @@ def run_eval(
     }
 
 
+_EVAL_SUITE_BATCH_CACHE: dict[tuple, list[tuple[Tensor, Tensor]]] = {}
+
+_EVAL_PILLAR_SHORT_NAMES: dict[str, str] = {
+    "general": "gen",
+    "math": "math",
+    "code": "code",
+    "science": "sci",
+    "uk_regulated": "uk",
+}
+
+
+def _suite_ds_key(dataset_configs: list[dict]) -> tuple:
+    return tuple(
+        (
+            d.get("name"),
+            d.get("hf_id"),
+            d.get("hf_config"),
+            d.get("split"),
+            json.dumps(d.get("data_files"), sort_keys=True),
+            json.dumps(d.get("jsonl_files"), sort_keys=True),
+            d.get("skip"),
+            d.get("take"),
+            d.get("format"),
+            d.get("weight"),
+            json.dumps(d.get("filter"), sort_keys=True),
+            d.get("max_tokens"),
+            d.get("shuffle_buffer_size"),
+        )
+        for d in dataset_configs
+    )
+
+
+def _materialise_suite_batches(
+    suite_name: str,
+    dataset_configs: list[dict],
+    tokenizer_name: str,
+    seq_len: int,
+    batch_size: int,
+    eval_steps: int,
+) -> list[tuple[Tensor, Tensor]]:
+    ds_key = _suite_ds_key(dataset_configs)
+    cache_key = (
+        suite_name, tokenizer_name, seq_len, batch_size, eval_steps, ds_key,
+    )
+    cached = _EVAL_SUITE_BATCH_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    loader = make_loader(
+        dataset_configs=dataset_configs,
+        seq_len=seq_len,
+        tokenizer_name=tokenizer_name,
+        batch_size=batch_size,
+        step_num=999999,
+        num_workers=0,
+    )
+    data_iter = iter(loader)
+    cached = []
+    t_mat = time.time()
+    try:
+        for _ in range(eval_steps):
+            try:
+                cached.append(next(data_iter))
+            except StopIteration:
+                break
+    finally:
+        import gc
+        del data_iter
+        del loader
+        gc.collect()
+    if not cached:
+        raise DataSourceDead(
+            [d.get("name", d.get("hf_id", suite_name)) for d in dataset_configs]
+        )
+    print(
+        f"  [eval:{suite_name}] materialised {len(cached)} held-out batches in "
+        f"{time.time() - t_mat:.1f}s (cached for the rest of the process)",
+        flush=True,
+    )
+    _EVAL_SUITE_BATCH_CACHE[cache_key] = cached
+    return cached
+
+
+def _score_cached_batches(
+    model: nn.Module,
+    cached: list[tuple[Tensor, Tensor]],
+    device: torch.device,
+) -> tuple[float, int]:
+    total_loss = 0.0
+    total_tokens = 0
+    use_cuda_amp = device.type == "cuda"
+    with torch.no_grad():
+        for input_ids, labels in cached:
+            input_ids = input_ids.to(device, non_blocking=use_cuda_amp)
+            labels = labels.to(device, non_blocking=use_cuda_amp)
+            with torch.amp.autocast(
+                "cuda", dtype=torch.bfloat16, enabled=use_cuda_amp,
+            ):
+                outputs = model(input_ids, labels=labels)
+            n_tokens = int((labels != -100).sum().item())
+            total_loss += float(outputs.loss.item()) * n_tokens
+            total_tokens += n_tokens
+    return total_loss / max(total_tokens, 1), total_tokens
+
+
+@torch.no_grad()
+def run_eval_suites(
+    model: nn.Module,
+    tokenizer_name: str,
+    eval_suites: dict[str, list[dict]],
+    seq_len: int,
+    batch_size: int,
+    eval_steps: int,
+    device: torch.device,
+    *,
+    general_loss: float | None = None,
+) -> dict[str, float]:
+    """Run held-out evaluation across named pillars with per-pillar caching
+    and failure isolation.
+
+    Mirrors `general_loss` (from `run_eval`) into `eval/general` without a
+    duplicate forward pass, evaluates each remaining pillar independently, and
+    computes unweighted `eval/macro_loss` and `eval/macro_perplexity`.
+    """
+    was_training = model.training
+    model.train(False)
+    metrics: dict[str, float] = {}
+    pillar_losses: list[float] = []
+    try:
+        if general_loss is not None:
+            g_loss = float(general_loss)
+            metrics["eval/general"] = g_loss
+            pillar_losses.append(g_loss)
+        for suite_name, dataset_configs in eval_suites.items():
+            if suite_name == "general" and general_loss is not None:
+                continue
+            try:
+                cached = _materialise_suite_batches(
+                    suite_name,
+                    dataset_configs,
+                    tokenizer_name,
+                    seq_len,
+                    batch_size,
+                    eval_steps,
+                )
+            except DataSourceDead as exc:
+                print(
+                    f"  [warn] eval suite {suite_name!r} unavailable ({exc}); "
+                    "skipping pillar",
+                    flush=True,
+                )
+                continue
+            mean_loss, _ = _score_cached_batches(model, cached, device)
+            metrics[f"eval/{suite_name}"] = mean_loss
+            metrics[f"eval/{suite_name}_ppl"] = math.exp(min(mean_loss, 20.0))
+            pillar_losses.append(mean_loss)
+    finally:
+        if was_training:
+            model.train(True)
+    if pillar_losses:
+        macro_loss = sum(pillar_losses) / len(pillar_losses)
+        metrics["eval/macro_loss"] = macro_loss
+        metrics["eval/macro_perplexity"] = math.exp(min(macro_loss, 20.0))
+    return metrics
+
+
+def _format_eval_summary(
+    label: str,
+    metrics: dict[str, float],
+    suite_names: tuple[str, ...] = (),
+) -> str:
+    parts = [f"  EVAL {label}"]
+    if "eval/loss" in metrics:
+        loss = metrics["eval/loss"]
+        ppl = metrics.get("eval/perplexity", math.exp(min(loss, 20.0)))
+        parts.append(f"loss {loss:.4f}")
+        parts.append(f"ppl {ppl:.1f}")
+    if "eval/macro_loss" in metrics:
+        parts.append(f"macro {metrics['eval/macro_loss']:.4f}")
+        ordered = ("general", *tuple(n for n in suite_names if n != "general"))
+        pillar_bits = [
+            f"{_EVAL_PILLAR_SHORT_NAMES.get(p, p)} {metrics[f'eval/{p}']:.3f}"
+            for p in ordered
+            if f"eval/{p}" in metrics
+        ]
+        if pillar_bits:
+            parts.append(" ".join(pillar_bits))
+    if "sft/holdout_loss" in metrics:
+        parts.append(f"sft_holdout {metrics['sft/holdout_loss']:.4f}")
+    return " | ".join(parts)
+
+
+def _run_configured_eval(
+    model: nn.Module,
+    train_cfg: PretrainConfig,
+    tokenizer_name: str,
+    device: torch.device,
+    *,
+    step: int,
+    label: str,
+    use_wandb: bool,
+    default_seq_len: int = 2048,
+    default_batch_size: int = 8,
+) -> dict[str, float]:
+    eval_seq_len = getattr(train_cfg, "eval_seq_len", default_seq_len)
+    eval_batch_size = getattr(train_cfg, "eval_batch_size", default_batch_size)
+    eval_metrics: dict[str, float] = {}
+    general_loss: float | None = None
+    try:
+        eval_metrics.update(run_eval(
+            model, tokenizer_name, eval_seq_len, eval_batch_size,
+            train_cfg.eval_steps, device,
+        ))
+        general_loss = eval_metrics.get("eval/loss")
+    except DataSourceDead as exc:
+        print(
+            f"  [warn] EVAL {label} held-out FineWeb-Edu unavailable ({exc})",
+            flush=True,
+        )
+
+    suites = getattr(train_cfg, "eval_suites", None) or {}
+    if suites:
+        eval_metrics.update(run_eval_suites(
+            model,
+            tokenizer_name,
+            suites,
+            eval_seq_len,
+            eval_batch_size,
+            getattr(train_cfg, "eval_suite_steps", 8),
+            device,
+            general_loss=general_loss,
+        ))
+
+    if (
+        getattr(train_cfg, "assistant_only_loss", False)
+        and callable(getattr(train_cfg, "holdout_datasets", None))
+    ):
+        try:
+            eval_metrics.update(run_sft_eval(
+                model,
+                tokenizer_name,
+                train_cfg.holdout_datasets(),
+                getattr(train_cfg, "sft_eval_seq_len", eval_seq_len),
+                getattr(train_cfg, "sft_eval_batch_size", eval_batch_size),
+                getattr(train_cfg, "sft_eval_steps", 16),
+                device,
+                pack_eos_boundaries=bool(
+                    getattr(train_cfg, "pack_doc_boundaries", False)
+                ),
+            ))
+        except DataSourceDead as exc:
+            print(
+                f"  [warn] EVAL {label} SFT holdout unavailable ({exc})",
+                flush=True,
+            )
+
+    if not eval_metrics:
+        print(
+            f"  [warn] EVAL {label} skipped: held-out data unavailable",
+            flush=True,
+        )
+        if use_wandb:
+            wandb.log({"eval/skipped": 1}, step=step)
+        return eval_metrics
+
+    print(_format_eval_summary(label, eval_metrics, tuple(suites)), flush=True)
+    if use_wandb:
+        wandb.log(eval_metrics, step=step)
+    return eval_metrics
+
+
 _SFT_EVAL_BATCH_CACHE: dict[tuple, list[tuple[torch.Tensor, torch.Tensor]]] = {}
 
 
@@ -1710,43 +1981,10 @@ def run_training(
         if getattr(train_cfg, "eval_at_start", False):
             # The first held-out point is the initial weights themselves, so
             # every later eval reads as a delta from the base (midtrain gate).
-            m0 = run_eval(
-                model, tokenizer_name,
-                getattr(train_cfg, "eval_seq_len", 2048),
-                getattr(train_cfg, "eval_batch_size", 8),
-                train_cfg.eval_steps, device,
+            _run_configured_eval(
+                model, train_cfg, tokenizer_name, device,
+                step=0, label="step 0", use_wandb=use_wandb,
             )
-            if (
-                getattr(train_cfg, "assistant_only_loss", False)
-                and callable(getattr(train_cfg, "holdout_datasets", None))
-            ):
-                sft_m0 = run_sft_eval(
-                    model, tokenizer_name, train_cfg.holdout_datasets(),
-                    getattr(
-                        train_cfg, "sft_eval_seq_len",
-                        getattr(train_cfg, "eval_seq_len", 4096),
-                    ),
-                    getattr(
-                        train_cfg, "sft_eval_batch_size",
-                        getattr(train_cfg, "eval_batch_size", 6),
-                    ),
-                    getattr(train_cfg, "sft_eval_steps", 16),
-                    device,
-                    pack_eos_boundaries=bool(
-                        getattr(train_cfg, "pack_doc_boundaries", False)
-                    ),
-                )
-                m0.update(sft_m0)
-                print(
-                    f"  EVAL step 0 | fineweb {m0['eval/loss']:.4f} | "
-                    f"sft holdout {sft_m0['sft/holdout_loss']:.4f}",
-                    flush=True,
-                )
-            else:
-                print(f"  EVAL step 0 | loss {m0['eval/loss']:.4f} | "
-                      f"ppl {math.exp(m0['eval/loss']):.1f}", flush=True)
-            if use_wandb:
-                wandb.log(m0, step=0)
             model.train()
     if start_step >= train_cfg.total_steps:
         print(
@@ -1757,6 +1995,14 @@ def run_training(
         if use_wandb:
             wandb.finish()
         return "already_complete"
+    if start_step > 0 and getattr(train_cfg, "eval_on_resume", False):
+        _run_configured_eval(
+            model, train_cfg, tokenizer_name, device,
+            step=start_step,
+            label=f"resume step {start_step}",
+            use_wandb=use_wandb,
+        )
+        model.train()
 
     # ------------------------------------------------------------------
     # Training loop
@@ -2322,57 +2568,14 @@ def run_training(
         # slow eval can never again cost a checkpoint (2026-09-02 trunk).
         # Fixed context/batch so the cached set is the same in every phase.
         if step > 0 and step % train_cfg.eval_interval == 0:
-            try:
-                eval_metrics = run_eval(
-                    model, tokenizer_name,
-                    getattr(train_cfg, "eval_seq_len", current_seq_len),
-                    getattr(train_cfg, "eval_batch_size", current_batch_size),
-                    train_cfg.eval_steps, device,
-                )
-                if (
-                    getattr(train_cfg, "assistant_only_loss", False)
-                    and callable(getattr(train_cfg, "holdout_datasets", None))
-                ):
-                    eval_metrics.update(run_sft_eval(
-                        model, tokenizer_name, train_cfg.holdout_datasets(),
-                        getattr(
-                            train_cfg, "sft_eval_seq_len",
-                            getattr(train_cfg, "eval_seq_len", current_seq_len),
-                        ),
-                        getattr(
-                            train_cfg, "sft_eval_batch_size",
-                            getattr(train_cfg, "eval_batch_size", current_batch_size),
-                        ),
-                        getattr(train_cfg, "sft_eval_steps", 16),
-                        device,
-                        pack_eos_boundaries=bool(
-                            getattr(train_cfg, "pack_doc_boundaries", False)
-                        ),
-                    ))
-            except DataSourceDead as e:
-                # An outage of the (single-source) held-out stream is not a
-                # reason to end production training: the numbered checkpoint
-                # is already saved, the DataSourceDead handler above covers
-                # only training batches, and an escaping exception would
-                # leave the launcher without a status. Skip this eval; the
-                # next interval retries because nothing was cached.
-                print(f"  [warn] EVAL step {step} skipped: held-out data "
-                      f"unavailable ({e})", flush=True)
-                if use_wandb:
-                    wandb.log({"eval/skipped": 1}, step=step)
-            else:
-                sft_str = (
-                    f" | sft_holdout {eval_metrics['sft/holdout_loss']:.4f}"
-                    if "sft/holdout_loss" in eval_metrics else ""
-                )
-                print(
-                    f"  EVAL step {step} | "
-                    f"loss {eval_metrics['eval/loss']:.4f} | "
-                    f"ppl {eval_metrics['eval/perplexity']:.1f}{sft_str}",
-                    flush=True,
-                )
-                if use_wandb:
-                    wandb.log(eval_metrics, step=step)
+            _run_configured_eval(
+                model, train_cfg, tokenizer_name, device,
+                step=step,
+                label=f"step {step}",
+                use_wandb=use_wandb,
+                default_seq_len=current_seq_len,
+                default_batch_size=current_batch_size,
+            )
         # --- 23h Modal safety (rescue checkpoint + clean exit) ---
         # Rescue filename includes the step so resume scanner can rank it
         # against numbered checkpoints. OSRT_RESCUE_AFTER_SEC overrides the

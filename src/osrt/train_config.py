@@ -164,6 +164,7 @@ class PretrainConfig:
     # continued pretraining from a finished run). Fresh optimizer, step 0.
     init_weights_path: str = ""
     eval_at_start: bool = False  # held-out eval before step 1 (midtrain: the soup)
+    eval_on_resume: bool = False  # held-out eval once on resume before stepping
 
     # ── Loop-collapse floor (roadmap §17.3) ────────────────────────────
     # Per-effective-layer residual update ||Δx||/||x||. Two independent groups
@@ -201,11 +202,13 @@ class PretrainConfig:
     log_interval: int = 50
     eval_interval: int = 1_000
     eval_steps: int = 20  # number of batches per eval
+    eval_suite_steps: int = 8  # batches per additional eval suite pillar
     # Held-out eval runs at a FIXED context and batch so the cached eval set is
     # the same set in every phase and eval/loss is comparable across the run
     # (keyed on the phase's seq_len it changed at every phase boundary).
     eval_seq_len: int = 2048
     eval_batch_size: int = 8
+    eval_suites: dict[str, list[dict]] = {}  # noqa: RUF012
     # Frequent ckpts protect against budget-driven Modal kills: with a
     # capped credit pool, the function dies hard (no clean shutdown,
     # no rescue ckpt) when the wallet hits zero. 500-step intervals
@@ -611,6 +614,7 @@ class PretrainConfig:
         # Instance-private copy: the spec is a class attribute, and resolving
         # boundaries in place on a shared dict would leak between configs.
         self.phases = copy.deepcopy(type(self)._phase_spec)
+        self.eval_suites = copy.deepcopy(type(self).eval_suites)
         for k, v in overrides.items():
             if not hasattr(type(self), k) and k != "total_steps":
                 raise TypeError(f"unknown PretrainConfig field {k!r}")
@@ -687,6 +691,30 @@ class PretrainConfig:
                 f"WSD decay would start at step {decay_start}, inside warmup "
                 f"({self.warmup_steps}) — no stable phase exists"
             )
+        self._validate_eval_suites()
+
+    def _validate_eval_suites(self) -> None:
+        if not self.eval_suites:
+            return
+        if self.eval_suite_steps < 1:
+            raise ValueError(
+                f"eval_suite_steps must be >= 1, got {self.eval_suite_steps}"
+            )
+        for suite_name, ds in self.eval_suites.items():
+            if not ds:
+                raise ValueError(f"eval suite {suite_name!r} has no datasets")
+            for d in ds:
+                if "hf_id" not in d or "weight" not in d:
+                    raise ValueError(
+                        f"eval suite {suite_name!r}: dataset entry needs "
+                        f"hf_id and weight: {d}"
+                    )
+            wsum = sum(d["weight"] for d in ds)
+            if abs(wsum - 1.0) > 1e-6:
+                raise ValueError(
+                    f"eval suite {suite_name!r}: dataset weights sum to "
+                    f"{wsum:.4f}, not 1.0"
+                )
 
     def scale_micro_batches(self, scale: float) -> None:
         """Re-shape every phase for a smaller (or larger) card at constant
@@ -1392,6 +1420,169 @@ _KNOWLEDGE_MIDTRAIN_DATASETS: list[dict] = [
 ]
 
 
+_KNOWLEDGE_EVAL_SUITES: dict[str, list[dict]] = {
+    "math": [
+        dict(
+            name="automath-web",
+            hf_id="math-ai/AutoMathText",
+            hf_config="web-0.80-to-1.00",
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.35,
+        ),
+        dict(
+            name="megamath-qa",
+            hf_id="LLM360/MegaMath",
+            data_files="megamath-qa/llama-3.3/*.parquet",
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.30,
+        ),
+        dict(
+            name="nemotron-math-medium",
+            hf_id="nvidia/Nemotron-Math-v2",
+            split="medium",
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.35,
+        ),
+    ],
+    "code": [
+        dict(
+            name="codeparrot-python-valid",
+            hf_id="codeparrot/codeparrot-clean-valid",
+            filter={
+                "license": [
+                    "mit",
+                    "apache-2.0",
+                    "bsd-3-clause",
+                    "bsd-2-clause",
+                    "isc",
+                ],
+            },
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.25,
+        ),
+        dict(
+            name="pytorch-code",
+            hf_id="Monster-Code/Pytorch-Code-10K",
+            format="stack_code",
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.15,
+        ),
+        dict(
+            name="stack-rust-test",
+            hf_id="ammarnasr/the-stack-rust-clean",
+            split="test",
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.25,
+        ),
+        dict(
+            name="stack-go-test",
+            hf_id="lqdunxgx2005/golang-test-from-the-stack",
+            split="test",
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.25,
+        ),
+        dict(
+            name="synthetic-sql-test",
+            hf_id="gretelai/synthetic_text_to_sql",
+            split="test",
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.10,
+        ),
+    ],
+    "science": [
+        dict(
+            name="libretexts-stem",
+            hf_id="common-pile/libretexts_filtered",
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.35,
+        ),
+        dict(
+            name="arxiv-latex",
+            hf_id="bigcode/starcoder2data-extras",
+            hf_config="arxiv",
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.30,
+        ),
+        dict(
+            name="medical-textbooks",
+            hf_id="MedRAG/textbooks",
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.20,
+        ),
+        dict(
+            name="open-access-books",
+            hf_id="common-pile/doab_filtered",
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.15,
+        ),
+    ],
+    "uk_regulated": [
+        dict(
+            name="uk-legislation-val",
+            hf_id="santoshtyss/uk_legislation",
+            split="validation",
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.25,
+        ),
+        dict(
+            name="govuk-policy-val",
+            hf_id="i-dot-ai/govuk-policy-qa-pairs",
+            split="val",
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.20,
+        ),
+        dict(
+            name="lexglue-eurlex-val",
+            hf_id="coastalcph/lex_glue",
+            hf_config="eurlex",
+            split="validation",
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.15,
+        ),
+        dict(
+            name="lexglue-ledgar-val",
+            hf_id="coastalcph/lex_glue",
+            hf_config="ledgar",
+            split="validation",
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.15,
+        ),
+        dict(
+            name="flare-finqa-test",
+            hf_id="ChanceFocus/flare-finqa",
+            split="test",
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.15,
+        ),
+        dict(
+            name="nemotron-pii-test",
+            hf_id="nvidia/Nemotron-PII",
+            split="test",
+            max_tokens=8192,
+            shuffle_buffer_size=128,
+            weight=0.10,
+        ),
+    ],
+}
+
+
 class KnowledgeMidtrainConfig(MidtrainV5Config):
     """Five-pillar, 43-stream commercial-clean knowledge extension midtrain.
 
@@ -1412,6 +1603,8 @@ class KnowledgeMidtrainConfig(MidtrainV5Config):
     eval_at_start: bool = True
     eval_interval: int = 500
     ckpt_interval: int = 500
+    eval_suite_steps: int = 8
+    eval_suites: dict[str, list[dict]] = _KNOWLEDGE_EVAL_SUITES  # noqa: RUF012
     dataloader_num_workers: int = 0
     wandb_run_name: str = "osrt-knowledge-midtrain"
 

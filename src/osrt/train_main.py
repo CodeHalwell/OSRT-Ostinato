@@ -186,6 +186,7 @@ def apply_micro_batch_size(train_cfg, micro_batch_size: int) -> None:
         train_cfg.phases[name]["grad_accum_steps"] = new_ga
     eval_bs = getattr(train_cfg, "eval_batch_size", None)
     eval_steps = getattr(train_cfg, "eval_steps", None)
+    eval_suite_steps = getattr(train_cfg, "eval_suite_steps", None)
     if eval_bs is not None and eval_steps is not None and eval_bs > micro_batch_size:
         total_eval_seqs = eval_bs * eval_steps
         new_eval_bs = next(
@@ -193,6 +194,14 @@ def apply_micro_batch_size(train_cfg, micro_batch_size: int) -> None:
         )
         train_cfg.eval_batch_size = new_eval_bs
         train_cfg.eval_steps = total_eval_seqs // new_eval_bs
+        if eval_suite_steps is not None and eval_suite_steps > 0:
+            total_suite_seqs = eval_bs * eval_suite_steps
+            if total_suite_seqs % new_eval_bs == 0:
+                train_cfg.eval_suite_steps = total_suite_seqs // new_eval_bs
+            else:
+                train_cfg.eval_suite_steps = max(
+                    1, round(total_suite_seqs / new_eval_bs)
+                )
 
 
 def _resolve_micro_batch_scale(
@@ -227,12 +236,19 @@ def apply_runtime_overrides(
         train_cfg.total_steps = args.total_steps
     if args.grad_ckpt:
         train_cfg.gradient_checkpointing = True
+    if getattr(args, "eval_on_resume", False):
+        train_cfg.eval_on_resume = True
     if args.micro_batch_size is not None:
         apply_micro_batch_size(train_cfg, args.micro_batch_size)
+        suite_info = (
+            f", eval_suite_steps={train_cfg.eval_suite_steps}"
+            if getattr(train_cfg, "eval_suites", None)
+            else ""
+        )
         print(
             f"micro-batch size {args.micro_batch_size} (exact; "
             f"eval_batch_size={train_cfg.eval_batch_size}, "
-            f"eval_steps={train_cfg.eval_steps})",
+            f"eval_steps={train_cfg.eval_steps}{suite_info})",
             flush=True,
         )
     else:
@@ -370,6 +386,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "Enable activation/gradient checkpointing on the recursive blocks "
             "(required on 24 GB GPUs such as RTX 3090)."
+        ),
+    )
+    p.add_argument(
+        "--eval-on-resume",
+        action="store_true",
+        default=False,
+        help=(
+            "Run held-out evaluation once immediately after resuming from a "
+            "checkpoint (logged at start_step) before entering the loop."
         ),
     )
     p.add_argument(
